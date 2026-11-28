@@ -133,6 +133,7 @@ import {
 } from './channel-helpers';
 import {
 	captureSpliceOutQuote,
+	priceSpliceOut,
 	spliceCommitmentCost,
 	spliceCommitmentRefusal,
 	spliceReserveAt
@@ -13927,7 +13928,9 @@ export class Channel {
 	// channel_ready and revoke_and_ack already compute our next public point.
 	// Retain one per channel so capturing a quote normally just copies bytes.
 	private _quotePoint?: { seed: Buffer; number: bigint; point: Buffer };
-	private _publicCommitmentPoint(number: bigint): Buffer {
+	private _publicCommitmentPoint(
+		number = this._state.localCommitmentNumber + 1n
+	): Buffer {
 		const seed = this._state.localPerCommitmentSeed;
 		if (this._quotePoint?.number !== number || this._quotePoint.seed !== seed) {
 			this._quotePoint = {
@@ -13958,13 +13961,20 @@ export class Channel {
 		return captureSpliceOutQuote(s, feeSats, point);
 	}
 
+	/** The commitment cost stays fixed while a synchronous quote probes withdrawals. */
+	quoteSpliceOut(feeSats: bigint) {
+		return priceSpliceOut(
+			this._state,
+			feeSats,
+			this.spliceOutCommitmentCostSats(),
+			() => this._publicCommitmentPoint()
+		);
+	}
+
 	/** Commitment cost the opener retains through a splice, without the HTLC fee-spike buffer. */
 	spliceOutCommitmentCostSats(): bigint {
 		return spliceCommitmentCost(this._state, () =>
-			getPerCommitmentPoint(
-				this._state.localPerCommitmentSeed,
-				this._state.localCommitmentNumber + 1n
-			)
+			this._publicCommitmentPoint()
 		);
 	}
 
@@ -13974,11 +13984,7 @@ export class Channel {
 			this._state,
 			withdrawSats,
 			this.spliceOutCommitmentCostSats(),
-			() =>
-				getPerCommitmentPoint(
-					this._state.localPerCommitmentSeed,
-					this._state.localCommitmentNumber + 1n
-				)
+			() => this._publicCommitmentPoint()
 		);
 	}
 

@@ -51,7 +51,11 @@ export type SocketFactory = ((target: TransportTarget) => SocketLike) & {
 	fixedUpstream?: boolean;
 };
 export interface PortableRuntimeOptions {
-	/** Price the channel's public snapshot on a host worker. Defaults to pricing locally. */
+	/**
+	 * Price a public channel snapshot on a host worker. Each worker call has
+	 * 15 seconds to settle before the quote fails with QUOTE_EXPIRED. A change
+	 * to the channel can request one fresh snapshot. Defaults to local pricing.
+	 */
 	runSpliceOutQuote?(snapshot: SpliceOutQuoteSnapshot): Promise<SpliceOutQuoteResult>;
 	/** Optional local development diagnostics; never persisted or sent to the relay. */
 	onDiagnostic?(error: {

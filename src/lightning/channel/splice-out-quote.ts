@@ -102,7 +102,7 @@ export function priceSpliceOut(
 	view: SpliceCommitmentView,
 	feeSats: bigint,
 	commitmentCost: bigint,
-	admitsDebit: (debit: bigint) => boolean
+	localPoint: () => Buffer
 ): SpliceOutQuote {
 	const stored = view.remoteConfig?.channelReserveSatoshis ?? 0n;
 	const local = view.localBalanceMsat / 1000n;
@@ -113,9 +113,18 @@ export function priceSpliceOut(
 		);
 	const fitsBalance = (amount: bigint) =>
 		amount + feeSats <= local - reserveAt(amount) - commitmentCost;
-	const fitsCommitments = (amount: bigint) => admitsDebit(amount + feeSats);
-	const largestPassing = (hi: bigint, fits: (amount: bigint) => boolean) => {
-		let lo = 0n;
+	const fitsCommitments = (amount: bigint) =>
+		spliceCommitmentRefusal(
+			view,
+			amount + feeSats,
+			commitmentCost,
+			localPoint
+		) === null;
+	const largestPassing = (
+		lo: bigint,
+		hi: bigint,
+		fits: (amount: bigint) => boolean
+	) => {
 		while (lo < hi) {
 			const mid = (lo + hi + 1n) / 2n;
 			if (fits(mid)) lo = mid;
@@ -126,10 +135,23 @@ export function priceSpliceOut(
 	let max = 0n;
 	if (fitsBalance(0n) && fitsCommitments(0n)) {
 		// The post-splice reserve falls no faster than the withdrawal grows.
-		max = largestPassing(local - feeSats, fitsBalance);
+		max = largestPassing(0n, local - feeSats, fitsBalance);
 		if (max > 0n && !fitsCommitments(max)) {
-			// Withdrawals below this boundary already fit the balance.
-			max = largestPassing(max - 1n, fitsCommitments);
+			// On a one-sided channel the last untrimmed output can limit the
+			// withdrawal. Probe its dust boundary and its neighbor. Only the
+			// real commitments decide which side of either probe to search.
+			const dust = bigIntMax(
+				view.localConfig.dustLimitSatoshis,
+				view.remoteConfig.dustLimitSatoshis
+			);
+			let lo = 0n;
+			let hi = max - 1n;
+			for (const probe of [max - dust, max - dust + 1n]) {
+				if (probe <= lo || probe > hi) continue;
+				if (fitsCommitments(probe)) lo = probe;
+				else hi = probe - 1n;
+			}
+			max = largestPassing(lo, hi, fitsCommitments);
 		}
 	}
 	const reserve = reserveAt(max);
@@ -278,10 +300,5 @@ export function calculateSpliceOutQuote(snapshot: string): SpliceOutQuote {
 		return point;
 	};
 	const cost = spliceCommitmentCost(view, localPoint);
-	return priceSpliceOut(
-		view,
-		BigInt(s.feeSats),
-		cost,
-		(debit) => spliceCommitmentRefusal(view, debit, cost, localPoint) === null
-	);
+	return priceSpliceOut(view, BigInt(s.feeSats), cost, localPoint);
 }

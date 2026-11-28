@@ -134,3 +134,61 @@ test('a restored channel only needs the public points used in its current commit
 	assert.equal(direct().maxAmountSats, 0);
 	assert.deepEqual(price(), direct());
 });
+
+test('live quotes build the fixed commitment cost once and prove the one-sided dust boundary', () => {
+	const { node, state } = funded();
+	const channel = node.channelManager.getChannel(state.channelId);
+	const cost = channel.spliceOutCommitmentCostSats.bind(channel);
+	const point = channel._publicCommitmentPoint.bind(channel);
+	let costs = 0;
+	let localBuilds = 0;
+	channel.spliceOutCommitmentCostSats = () => { costs++; return cost(); };
+	channel._publicCommitmentPoint = (...args) => { localBuilds++; return point(...args); };
+
+	for (const [waived, local, commitmentFeerate, expectedBuilds] of [
+		[false, 300_000n, 253, 1], [true, 300_000n, 253, 3],
+		[true, 1_000_000n, 253, 5], [true, 1_000_000n, 10_000, 5]
+	]) {
+		state.localBalanceMsat = local * 1000n;
+		state.remoteBalanceMsat = (state.fundingSatoshis - local) * 1000n;
+		state.localReserveWaived = waived;
+		state.remoteReserveWaived = waived;
+		state.localConfig.feeratePerKw = commitmentFeerate;
+		state.remoteConfig.channelReserveSatoshis = 0n;
+		costs = 0;
+		localBuilds = 0;
+		const live = node.spliceQuote(state.channelId, 'out', 253, destination);
+		assert.equal(costs, 1);
+		assert.equal(localBuilds, expectedBuilds, 'only the required local commitment views are built');
+		assert.deepEqual(calculateSpliceOutQuote(node.prepareSpliceOutQuote(state.channelId, 253, destination)), live);
+		const accepted = (amount) => {
+			const debit = amount + BigInt(live.feeSats);
+			return debit + channel.spliceReserveWeKeepSats(state.fundingSatoshis - debit) +
+				BigInt(live.commitmentCostSats) <= local && channel.spliceOutCommitmentRefusal(debit) === null;
+		};
+		assert.equal(accepted(BigInt(live.maxAmountSats)), true);
+		assert.equal(accepted(BigInt(live.maxAmountSats) + 1n), false);
+		assert.ok(costs > 1, 'execution preflights price the current channel again');
+		if (commitmentFeerate === 10_000) assert.equal(live.maxAmountSats, 992_222);
+	}
+});
+
+test('different dust limits and a staged fee update can leave the exact maximum above the dust probe', () => {
+	const { state, node } = funded();
+	state.localBalanceMsat = state.fundingSatoshis * 1000n;
+	state.remoteBalanceMsat = 0n;
+	state.localReserveWaived = true;
+	state.remoteReserveWaived = true;
+	state.remoteConfig.channelReserveSatoshis = 0n;
+	state.localConfig.dustLimitSatoshis = 1_000n;
+	state.remoteConfig.dustLimitSatoshis = 354n;
+	state.pendingFeeratePerKw = 10_000;
+	const live = node.spliceQuote(state.channelId, 'out', 253, destination);
+	const dustProbe = live.spendableSats - live.feeSats - Number(state.localConfig.dustLimitSatoshis);
+	assert.ok(live.maxAmountSats > dustProbe + 1);
+	const channel = node.channelManager.getChannel(state.channelId);
+	const debit = BigInt(live.maxAmountSats + live.feeSats);
+	assert.equal(channel.spliceOutCommitmentRefusal(debit), null);
+	assert.ok(channel.spliceOutCommitmentRefusal(debit + 1n));
+	assert.deepEqual(calculateSpliceOutQuote(node.prepareSpliceOutQuote(state.channelId, 253, destination)), live);
+});

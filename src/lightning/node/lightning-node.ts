@@ -86,7 +86,6 @@ import { ChannelManager, txInputOutpoints } from '../channel/channel-manager';
 import type { ChannelResult } from '../channel/types';
 import type { ISpliceWalletInput } from '../channel/channel';
 import { Channel } from '../channel/channel';
-import { priceSpliceOut } from '../channel/splice-out-quote';
 import { isValidShutdownScript } from '../channel/validation';
 import {
 	estimateSpliceTxWeight,
@@ -14894,12 +14893,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				fundingFeeratePerkw,
 				destinationScript
 			);
-			return priceSpliceOut(
-				channel.getFullState(),
-				fee,
-				channel.spliceOutCommitmentCostSats(),
-				(debit) => channel.spliceOutCommitmentRefusal(debit) === null
-			);
+			return channel.quoteSpliceOut(fee);
 		}
 
 		if (!this.fundingProvider?.quoteSpliceIn) {

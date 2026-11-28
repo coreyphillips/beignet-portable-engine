@@ -75,6 +75,7 @@ const sleep = (milliseconds: number) =>
  * never returns strands every later wallet in the process.
  */
 const STOP_DEADLINE_MS = 15000;
+const SPLICE_QUOTE_TIMEOUT_MS = 15000;
 const clone = (v: any) =>
 	JSON.parse(
 		JSON.stringify(v, (_key, value) =>
@@ -147,7 +148,7 @@ export async function createPortableRuntime(options: any) {
 	let activity: any[] = load('/wallet/activity.json', []);
 	let startPromise: Promise<any> | undefined;
 	let stopPromise: Promise<any> | undefined;
-	// A stop or close releases requests waiting for graph restore or primary transport.
+	// Register before invoking a host callback. It can stop or close the wallet synchronously.
 	const stopWaits = new Set<() => void>();
 	const endWaits = () => {
 		activeWatchdog?.close();
@@ -155,16 +156,32 @@ export async function createPortableRuntime(options: any) {
 		for (const end of stopWaits) end();
 		stopWaits.clear();
 	};
-	const waitWhileRunning = async <T>(work: Promise<T>) => {
+	const waitWhileRunning = async <T>(start: () => Promise<T>) => {
 		let end!: () => void;
 		const ended = new Promise<void>((resolve) => { end = resolve; });
 		stopWaits.add(end);
 		try {
-			return await Promise.race([work, ended]);
+			return await Promise.race([start(), ended]);
 		} finally {
 			stopWaits.delete(end);
 		}
 	};
+	const runSpliceOutQuote = options.runSpliceOutQuote && (async (snapshot: string) => {
+		let timeout: ReturnType<typeof setTimeout> | undefined;
+		try {
+			return await waitWhileRunning(() => Promise.race([
+				options.runSpliceOutQuote(snapshot),
+				new Promise<never>((_, reject) => {
+					timeout = setTimeout(() => reject(Object.assign(
+						new Error('Pricing this payment timed out. Review it again.'),
+						{ code: 'QUOTE_EXPIRED', status: 409 }
+					)), SPLICE_QUOTE_TIMEOUT_MS);
+				})
+			]));
+		} finally {
+			clearTimeout(timeout);
+		}
+	});
 	let drainGeneration = 0;
 	// The home channel's last splice conflict or revert (beignet #760), and
 	// whether a payer this wallet has not paired with is growing the channel
@@ -635,7 +652,7 @@ export async function createPortableRuntime(options: any) {
 			if (!held) configurePrimaryTrust(owner, entry, p.pubkey);
 			try {
 				if (options.preparePrimaryDial) {
-					await waitWhileRunning(options.preparePrimaryDial(p.host));
+					await waitWhileRunning(() => options.preparePrimaryDial(p.host));
 					if (!currentEntry()) return;
 					if (!held && recoveryHold()) return;
 				}
@@ -645,7 +662,7 @@ export async function createPortableRuntime(options: any) {
 				if (p.transport?.type === 'ws' && options.socketFactory?.fixedUpstream === true)
 					failure('PORCH_UNSUPPORTED', PORCH_NEEDS_NATIVE);
 				await waitWhileRunning(
-					owner.connectPeer(p.pubkey, p.connectHost, p.connectPort, p.transport)
+					() => owner.connectPeer(p.pubkey, p.connectHost, p.connectPort, p.transport)
 				);
 			} catch (error) {
 				if (!currentEntry() || nodeUnavailable()) return;
@@ -1412,7 +1429,7 @@ export async function createPortableRuntime(options: any) {
 		if (ROUTE_FINDING.has(route) && n.isGraphRestoring?.()) {
 			// A stop already under way has ended the waits it found.
 			if (stopPromise) failure('WALLET_STOPPED', 'Start your wallet first', 409);
-			await waitWhileRunning(n.whenGraphRestored());
+			await waitWhileRunning(() => n.whenGraphRestored());
 			// The wallet may have closed, stopped or been held for recovery
 			// while this waited, and its node with it.
 			if (closed) failure('WALLET_CLOSED', 'Wallet runtime closed', 409);
@@ -1441,8 +1458,7 @@ export async function createPortableRuntime(options: any) {
 			node: n,
 			channelsWithFunding,
 			failure,
-			runSpliceOutQuote: options.runSpliceOutQuote && ((snapshot: string) =>
-				waitWhileRunning(options.runSpliceOutQuote(snapshot))),
+			runSpliceOutQuote,
 			assertQuoteWallet: () => {
 				if (closed) failure('WALLET_CLOSED', 'Wallet runtime closed', 409);
 				if (stopPromise || node !== n)

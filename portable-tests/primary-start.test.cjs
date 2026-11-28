@@ -130,6 +130,77 @@ for (const action of ['stop', 'close']) {
 	});
 }
 
+test('a stuck quote worker times out while a drain can still be reviewed', async t => {
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	const worker = deferred();
+	const f = await fixture({ hosts: ['peer.test'], runSpliceOutQuote: () => worker.promise });
+	try {
+		const started = f.start();
+		f.attempts[0].resolve();
+		await started;
+		let captures = 0;
+		Object.assign(f.node, {
+			prepareSpliceOutQuote() { captures++; return 'snapshot'; },
+			getNode: () => ({ getDirectFundingRequests() {}, getDirectFundingReceiver() {} }),
+			listPayments: () => [], fforEpochs: () => [],
+			listUtxos: () => [{ txid: 'ab'.repeat(32), vout: 0, valueSats: 10000 }],
+			getFeeEstimates: async () => ({ normal: 2 }),
+			quoteOnchain: async () => ({ maxSendSats: 9700, feeSats: 300 }),
+			closeQuote() {}, closeChannel() {}, prepareOnchainSweep() {},
+			submitOnchainSweep() {}, cancelOnchainSweep() {}, getOnchainSweep() {}
+		});
+		const pending = f.request({ method: 'POST', path: '/wallets/test/api/channel/splice-quote',
+			body: { channelId: 'home', direction: 'out' } });
+		const timedOut = assert.rejects(pending, { code: 'QUOTE_EXPIRED', status: 409 });
+		assert.equal(captures, 1);
+		const review = await f.request({ method: 'POST', path: '/wallets/test/api/drain/quote',
+			body: { requestId: 'drain-quote-test', address: 'destination' } });
+		assert.equal(review.phase, 'review');
+		assert.equal(review.amountSats, 9700);
+		t.mock.timers.tick(15000);
+		await timedOut;
+		worker.resolve({ maxAmountSats: 500 });
+		await settle();
+		assert.equal(captures, 1);
+	} finally {
+		worker.resolve({});
+		await f.close();
+	}
+});
+
+test('a worker can close the wallet synchronously during a quote retry', async () => {
+	const blocked = deferred();
+	const closing = deferred();
+	let calls = 0;
+	const f = await fixture({ hosts: ['peer.test'], runSpliceOutQuote() {
+		if (++calls === 1) return Promise.resolve({ maxAmountSats: 500 });
+		closing.resolve(f.close());
+		return blocked.promise;
+	} });
+	try {
+		const started = f.start();
+		f.attempts[0].resolve();
+		await started;
+		let captures = 0;
+		f.node.prepareSpliceOutQuote = () => String(++captures);
+		const request = f.request({ method: 'POST', path: '/wallets/test/api/channel/splice-quote',
+			body: { channelId: 'home', direction: 'out' } });
+		const refusal = assert.rejects(request, { code: 'WALLET_CLOSED' });
+		let closed = false;
+		closing.promise.then(() => { closed = true; });
+		await settle();
+		assert.equal(closed, true, 'closing must complete without a worker reply');
+		await refusal;
+		blocked.resolve({ maxAmountSats: 500 });
+		await settle();
+		assert.equal(calls, 2);
+		assert.equal(captures, 2);
+	} finally {
+		blocked.resolve({});
+		await f.close();
+	}
+});
+
 test('first ready primary releases the start while a failed secondary retains its own state and retry', async t => {
 	t.mock.timers.enable({ apis: ['setTimeout'] });
 	const f = await fixture();
