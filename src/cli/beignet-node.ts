@@ -14088,6 +14088,22 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		);
 	}
 
+	prepareSpliceOutQuote(
+		channelId: ChannelIdHex,
+		feeratePerkw: number,
+		destinationAddress?: string
+	): string {
+		const idBuf = requireChannelIdHex(channelId);
+		requireU32(feeratePerkw, 'feeratePerkw', 1, MAX_SPLICE_FEERATE_PERKW);
+		return fundingOrRefuse(() =>
+			this.node.prepareSpliceOutQuote(
+				idBuf,
+				feeratePerkw,
+				this._decodeSpliceDestination(destinationAddress)
+			)
+		);
+	}
+
 	spliceIn(
 		channelId: ChannelIdHex,
 		amountSats: number,

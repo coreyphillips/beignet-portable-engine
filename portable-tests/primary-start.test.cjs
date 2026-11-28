@@ -40,7 +40,7 @@ function deferred() {
 	return { promise, resolve, reject };
 }
 
-async function fixture({ preparePrimaryDial, recovery, hosts = ['a.test', 'b.test'] } = {}) {
+async function fixture({ preparePrimaryDial, runSpliceOutQuote, recovery, hosts = ['a.test', 'b.test'] } = {}) {
 	const rows = hosts.map((host, index) => {
 		const pubkey = ['02' + 'ab'.repeat(32), '03' + 'cd'.repeat(32)][index];
 		return { pubkey, uri: `${pubkey}@${host}:9735`, rank: index + 1, setup: 'ready', trusted: index === 0 };
@@ -84,14 +84,15 @@ async function fixture({ preparePrimaryDial, recovery, hosts = ['a.test', 'b.tes
 		mnemonic: 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
 	}))]]);
 	const runtime = await createPortableRuntime({
-		nodeOptions: { testNode: node }, preparePrimaryDial,
+		nodeOptions: { testNode: node }, preparePrimaryDial, runSpliceOutQuote,
 		volume: { read: key => storage.get(key) ?? null, write: (key, value) => storage.set(key, value) },
 		onDiagnostic: event => seen.push(event),
 		databaseFactory() { throw Error('Unexpected database open'); },
 		socketFactory() { throw Error('Unexpected socket'); }
 	});
 	return {
-		attempts, dialled, seen, storage, channels, fundingPolicies, trustChanges,
+		attempts, dialled, seen, storage, channels, fundingPolicies, trustChanges, node,
+		request: runtime.request,
 		finishRecovery() { restoring = false; node.emit('recovery:restored'); },
 		setAppBackgrounded: backgrounded => runtime.setAppBackgrounded(backgrounded),
 		start: () => runtime.request({ method: 'POST', path: '/api/wallets/test/start' }),
@@ -100,6 +101,34 @@ async function fixture({ preparePrimaryDial, recovery, hosts = ['a.test', 'b.tes
 	};
 }
 const settle = () => new Promise(resolve => setImmediate(resolve));
+
+for (const action of ['stop', 'close']) {
+	test(`a pending quote cannot outlive wallet ${action} or keep its storage open`, async () => {
+		const quoted = deferred();
+		const enteredWorker = deferred();
+		const f = await fixture({ hosts: ['peer.test'], runSpliceOutQuote(snapshot) {
+			enteredWorker.resolve(snapshot);
+			return quoted.promise;
+		} });
+		try {
+			const started = f.start();
+			f.attempts[0].resolve();
+			await started;
+			let captures = 0;
+			f.node.prepareSpliceOutQuote = () => { captures++; return 'public snapshot'; };
+			const pending = f.request({ method: 'POST', path: '/wallets/test/api/channel/splice-quote',
+				body: { channelId: 'home', direction: 'out', feeratePerkw: 253 } });
+			const refusal = assert.rejects(pending, { code: action === 'close' ? 'WALLET_CLOSED' : 'WALLET_STOPPED' });
+			assert.equal(await enteredWorker.promise, 'public snapshot');
+			if (action === 'close') await f.close();
+			else await f.request({ method: 'POST', path: '/api/wallets/test/stop' });
+			await refusal;
+			quoted.resolve({ maxAmountSats: 500 });
+			await settle();
+			assert.equal(captures, 1);
+		} finally { await f.close(); }
+	});
+}
 
 test('first ready primary releases the start while a failed secondary retains its own state and retry', async t => {
 	t.mock.timers.enable({ apis: ['setTimeout'] });

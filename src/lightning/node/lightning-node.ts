@@ -86,6 +86,7 @@ import { ChannelManager, txInputOutpoints } from '../channel/channel-manager';
 import type { ChannelResult } from '../channel/types';
 import type { ISpliceWalletInput } from '../channel/channel';
 import { Channel } from '../channel/channel';
+import { priceSpliceOut } from '../channel/splice-out-quote';
 import { isValidShutdownScript } from '../channel/validation';
 import {
 	estimateSpliceTxWeight,
@@ -14887,78 +14888,18 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		commitmentCostSats?: number;
 		inputCount?: number;
 	} {
-		const cidErr = validateBuffer(channelId, 32, 'channelId');
-		if (cidErr) throw new InvalidSpliceError(cidErr);
-		const feeErr = validateU32(fundingFeeratePerkw, 'fundingFeeratePerkw', {
-			min: 1,
-			max: MAX_SPLICE_FEERATE_PERKW
-		});
-		if (feeErr) throw new InvalidSpliceError(feeErr);
-		const channel = this.channelManager.getChannel(channelId);
-		if (!channel) {
-			throw new ChannelFundingUnavailableError(
-				ChannelFundingUnavailableCode.CHANNEL_NOT_FOUND,
-				`Channel not found: ${channelId.toString('hex')}`
-			);
-		}
-
+		const channel = this._spliceQuoteChannel(channelId, fundingFeeratePerkw);
 		if (direction === 'out') {
-			const destination = this._spliceOutDestination(destinationScript);
-			const feeSats = spliceFeeSats(
-				estimateSpliceTxWeight({
-					walletInputCount: 0,
-					destinationScriptLen: destination.length
-				}),
-				fundingFeeratePerkw
+			const fee = this._spliceOutQuoteFee(
+				fundingFeeratePerkw,
+				destinationScript
 			);
-			const state = channel.getFullState();
-			const stored = state.remoteConfig?.channelReserveSatoshis ?? 0n;
-			const local = channel.getBalances().localMsat / 1000n;
-			const commitmentCost = channel.spliceOutCommitmentCostSats();
-			const reserveAt = (amountSats: bigint): bigint => {
-				const derived = channel.spliceReserveWeKeepSats(
-					state.fundingSatoshis - amountSats - feeSats
-				);
-				return derived > stored ? derived : stored;
-			};
-			const fitsBalance = (amount: bigint) =>
-				amount + feeSats <= local - reserveAt(amount) - commitmentCost;
-			const fitsCommitments = (amount: bigint) =>
-				channel.spliceOutCommitmentRefusal(amount + feeSats) === null;
-			const largestPassing = (
-				hi: bigint,
-				fits: (amount: bigint) => boolean
-			) => {
-				let lo = 0n;
-				while (lo < hi) {
-					const mid = (lo + hi + 1n) / 2n;
-					if (fits(mid)) lo = mid;
-					else hi = mid - 1n;
-				}
-				return lo;
-			};
-			let max = 0n;
-			if (fitsBalance(0n) && fitsCommitments(0n)) {
-				// The reserve falls no faster than the withdrawal grows. Find its
-				// exact post-splice balance limit before building commitments.
-				max = largestPassing(local - feeSats, fitsBalance);
-				if (max > 0n && !fitsCommitments(max)) {
-					// Every smaller amount fits the balance. Search the original
-					// commitment check only when it sets a tighter limit.
-					max = largestPassing(max - 1n, fitsCommitments);
-				}
-			}
-			const reserve = reserveAt(max);
-			const kept = reserve + commitmentCost;
-			const spendable = local > kept ? local - kept : 0n;
-			return {
-				direction,
-				feeSats: Number(feeSats),
-				spendableSats: Number(spendable),
-				maxAmountSats: Number(max),
-				reserveSats: Number(reserve),
-				commitmentCostSats: Number(commitmentCost)
-			};
+			return priceSpliceOut(
+				channel.getFullState(),
+				fee,
+				channel.spliceOutCommitmentCostSats(),
+				(debit) => channel.spliceOutCommitmentRefusal(debit) === null
+			);
 		}
 
 		if (!this.fundingProvider?.quoteSpliceIn) {
@@ -14975,6 +14916,52 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			maxAmountSats: Number(q.maxAmountSats),
 			inputCount: q.inputCount
 		};
+	}
+
+	/** Validate on the owning node and capture a single point-in-time public view. */
+	prepareSpliceOutQuote(
+		channelId: Buffer,
+		fundingFeeratePerkw = 253,
+		destinationScript?: Buffer
+	): string {
+		const channel = this._spliceQuoteChannel(channelId, fundingFeeratePerkw);
+		const fee = this._spliceOutQuoteFee(fundingFeeratePerkw, destinationScript);
+		return channel.captureSpliceOutQuote(fee);
+	}
+
+	private _spliceQuoteChannel(
+		channelId: Buffer,
+		fundingFeeratePerkw: number
+	): Channel {
+		const cidErr = validateBuffer(channelId, 32, 'channelId');
+		if (cidErr) throw new InvalidSpliceError(cidErr);
+		const feeErr = validateU32(fundingFeeratePerkw, 'fundingFeeratePerkw', {
+			min: 1,
+			max: MAX_SPLICE_FEERATE_PERKW
+		});
+		if (feeErr) throw new InvalidSpliceError(feeErr);
+		const channel = this.channelManager.getChannel(channelId);
+		if (!channel) {
+			throw new ChannelFundingUnavailableError(
+				ChannelFundingUnavailableCode.CHANNEL_NOT_FOUND,
+				`Channel not found: ${channelId.toString('hex')}`
+			);
+		}
+		return channel;
+	}
+
+	private _spliceOutQuoteFee(
+		fundingFeeratePerkw: number,
+		destinationScript?: Buffer
+	): bigint {
+		const destination = this._spliceOutDestination(destinationScript);
+		return spliceFeeSats(
+			estimateSpliceTxWeight({
+				walletInputCount: 0,
+				destinationScriptLen: destination.length
+			}),
+			fundingFeeratePerkw
+		);
 	}
 
 	private _spliceOutDestination(destinationScript?: Buffer): Buffer {

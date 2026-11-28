@@ -155,12 +155,12 @@ export async function createPortableRuntime(options: any) {
 		for (const end of stopWaits) end();
 		stopWaits.clear();
 	};
-	const waitWhileRunning = async (work: Promise<unknown>) => {
+	const waitWhileRunning = async <T>(work: Promise<T>) => {
 		let end!: () => void;
 		const ended = new Promise<void>((resolve) => { end = resolve; });
 		stopWaits.add(end);
 		try {
-			await Promise.race([work, ended]);
+			return await Promise.race([work, ended]);
 		} finally {
 			stopWaits.delete(end);
 		}
@@ -1437,7 +1437,19 @@ export async function createPortableRuntime(options: any) {
 			};
 		const b = body ?? {};
 		const q = url.searchParams;
-		const sendRoute = sendRoutes({ node: n, channelsWithFunding, failure })[route];
+		const sendRoute = sendRoutes({
+			node: n,
+			channelsWithFunding,
+			failure,
+			runSpliceOutQuote: options.runSpliceOutQuote && ((snapshot: string) =>
+				waitWhileRunning(options.runSpliceOutQuote(snapshot))),
+			assertQuoteWallet: () => {
+				if (closed) failure('WALLET_CLOSED', 'Wallet runtime closed', 409);
+				if (stopPromise || node !== n)
+					failure('WALLET_STOPPED', 'Start your wallet first', 409);
+				requireRecoveryReady();
+			}
+		})[route];
 		if (sendRoute) return sendRoute(b, q);
 		const primariesRoute = primariesRoutes({
 			node: n,

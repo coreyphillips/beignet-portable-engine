@@ -21,6 +21,43 @@ test('omitting the quote destination retains the engine wallet destination', () 
 	assert.equal(api['POST /channel/splice-quote']({ channelId: 'home', direction: 'out', feeratePerkw: 253 }), quote);
 });
 
+test('an outgoing quote retries with the live channel if its first snapshot changes', async () => {
+	const body = { channelId: 'home', feeratePerkw: 253, direction: 'out', address: 'destination' };
+	let snapshot = 'first';
+	const priced = [];
+	const node = {
+		prepareSpliceOutQuote(...args) {
+			assert.deepEqual(args, ['home', 253, 'destination']);
+			return snapshot;
+		}
+	};
+	const api = sendRoutes({ node, failure, assertQuoteWallet() {}, runSpliceOutQuote: async (input) => {
+		priced.push(input);
+		snapshot = 'second';
+		return { maxAmountSats: input === 'first' ? 1000 : 500 };
+	} });
+	assert.deepEqual(await api['POST /channel/splice-quote'](body), { maxAmountSats: 500 });
+	assert.deepEqual(priced, ['first', 'second']);
+});
+
+test('a changing channel expires its quote and a failed worker does not run on the caller', async () => {
+	let reads = 0;
+	const node = { prepareSpliceOutQuote: () => String(++reads) };
+	const body = { direction: 'out' };
+	const route = (runSpliceOutQuote) => sendRoutes({ node, failure, assertQuoteWallet() {}, runSpliceOutQuote })['POST /channel/splice-quote'];
+	await assert.rejects(route(async () => ({}))(body), { code: 'QUOTE_EXPIRED' });
+	assert.equal(reads, 3);
+	const error = new Error('Worker unavailable');
+	await assert.rejects(route(async () => { throw error; })(body), (e) => e === error);
+});
+
+test('a splice-in still consults the live funding provider when a worker is installed', () => {
+	const node = { spliceQuote: (...args) => args };
+	const api = sendRoutes({ node, failure, runSpliceOutQuote: () => assert.fail('unexpected splice-out worker') });
+	assert.deepEqual(api['POST /channel/splice-quote']({ channelId: 'home', direction: 'in', feeratePerkw: 500 }),
+		['home', 'in', 500, undefined]);
+});
+
 test('drain quotes price the external address and accept only the strict stale-state acknowledgement', async () => {
 	const closeCalls = [];
 	const api = routes({

@@ -1,6 +1,8 @@
 const esbuild = require('esbuild');
 const path = require('node:path');
 const fs = require('node:fs');
+const { createHash } = require('node:crypto');
+const { transformSync } = require('@babel/core');
 // The portable bundle reports the upstream Beignet release it was cut from.
 // Recorded once in package.json so /api/config cannot drift from the source.
 const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
@@ -38,8 +40,51 @@ const httpsPerImporter = {
 		}));
 	}
 };
+// A Worklets runtime has no module loader. Place the calculator and its
+// dependencies inside a single worklet so the host only transfers its input.
+async function buildSpliceOutWorker() {
+	const bundle = await esbuild.build({
+		stdin: {
+			contents: "export { calculateSpliceOutQuote } from './src/lightning/channel/splice-out-quote';",
+			resolveDir: process.cwd()
+		},
+		bundle: true,
+		platform: 'browser',
+		format: 'iife',
+		globalName: 'quoteKernel',
+		target: 'es2020',
+		minify: true,
+		alias: { crypto: aliases.crypto },
+		inject: ['portable/quote-globals.ts'],
+		define: { global: 'globalThis', process: 'globalThis.process', 'process.env.NODE_ENV': '"production"' },
+		write: false
+	});
+	// Hermes' runtime compiler gives loop-captured bindings a shared slot.
+	// This affects the getters in esbuild's CommonJS interop and dependencies
+	// that close over a loop variable. Emit a closure for each iteration.
+	const kernel = transformSync(bundle.outputFiles[0].text, {
+		babelrc: false,
+		configFile: false,
+		plugins: [require.resolve('@babel/plugin-transform-block-scoping')],
+		compact: true
+	}).code;
+	// Keep curve tables in the worker between reviews and replace them if
+	// a fresh bundle loads into that runtime during development.
+	const key = '__beignetSpliceOutQuote_' + createHash('sha256').update(kernel).digest('hex').slice(0, 16);
+	fs.writeFileSync('dist/splice-out-quote.js', `function calculateSpliceOutQuote(snapshot) {
+	'worklet';
+	if (!globalThis.${key}) {
+		${kernel}
+		globalThis.${key} = quoteKernel.calculateSpliceOutQuote;
+	}
+	return globalThis.${key}(snapshot);
+}
+exports.calculateSpliceOutQuote = calculateSpliceOutQuote;
+`);
+}
 (async () => {
 	fs.mkdirSync('dist', { recursive: true });
+	await buildSpliceOutWorker();
 	for (const format of ['esm', 'cjs'])
 		await esbuild
 			.build({

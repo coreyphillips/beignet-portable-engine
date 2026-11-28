@@ -1,8 +1,21 @@
 'use strict';
 
+async function backgroundSpliceOutQuote(capture, run, failure) {
+	let snapshot = capture();
+	// A peer can change the channel while the worker prices it. Retry one
+	// fresh snapshot and leave a busy channel for the payer to review again.
+	for (let attempt = 0; attempt < 2; attempt++) {
+		const quote = await run(snapshot);
+		const current = capture();
+		if (current === snapshot) return quote;
+		snapshot = current;
+	}
+	failure('QUOTE_EXPIRED', 'The channel changed while pricing this payment. Review it again.', 409);
+}
+
 // Keep exact engine amounts and errors at the portable boundary. The engine
 // owns validation, payment journaling, retry budgets and commitment admission.
-function sendRoutes({ node, channelsWithFunding, failure }) {
+function sendRoutes({ node, channelsWithFunding, failure, runSpliceOutQuote, assertQuoteWallet }) {
 	return {
 		'GET /channels': () => channelsWithFunding(node.listChannels()),
 		'GET /liquidity': () => node.getLiquiditySnapshot(),
@@ -15,7 +28,12 @@ function sendRoutes({ node, channelsWithFunding, failure }) {
 			return payment;
 		},
 		'POST /channel/splice-quote': (body) =>
-			node.spliceQuote(body.channelId, body.direction, body.feeratePerkw, body.address),
+			body.direction === 'out' && runSpliceOutQuote
+				? backgroundSpliceOutQuote(() => {
+					assertQuoteWallet();
+					return node.prepareSpliceOutQuote(body.channelId, body.feeratePerkw, body.address);
+				}, runSpliceOutQuote, failure)
+				: node.spliceQuote(body.channelId, body.direction, body.feeratePerkw, body.address),
 		'POST /channel/close-quote': (body) => {
 			if (!body.channelId) failure('INVALID_PARAMS', 'channelId required');
 			return node.closeQuote(body.channelId, body.address, body.acceptStaleStateRisk === true);

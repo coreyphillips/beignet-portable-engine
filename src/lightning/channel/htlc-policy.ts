@@ -12,7 +12,7 @@ import {
 	HtlcState,
 	isAnchorChannel
 } from './types';
-import type { IBuiltCommitment } from './commitment-builder';
+import type { CommitmentView, IBuiltCommitment } from './commitment-builder';
 import {
 	buildLocalCommitment,
 	buildRemoteCommitment,
@@ -91,8 +91,10 @@ export function computeChannelReserve(
 export function v2ReserveWeKeep(
 	fundingSatoshis: bigint,
 	ourDustLimitSatoshis: bigint,
-	peerDustLimitSatoshis: bigint
+	peerDustLimitSatoshis: bigint,
+	waived = false
 ): bigint {
+	if (waived) return 0n;
 	return bigIntMax(
 		bigIntMax(fundingSatoshis / 100n, MIN_CHANNEL_RESERVE_SATOSHIS),
 		bigIntMax(ourDustLimitSatoshis, peerDustLimitSatoshis)
@@ -309,17 +311,34 @@ export function initialWaivedCommitmentRefusal(
 }
 
 export function waivedCommitmentRefusal(view: IChannelState): string | null {
+	return waivedCommitmentRefusalAt(view, () =>
+		getPerCommitmentPoint(
+			view.localPerCommitmentSeed,
+			view.localCommitmentNumber + 1n
+		)
+	);
+}
+
+export type SpliceCommitmentView = CommitmentView &
+	Pick<
+		IChannelState,
+		| 'localReserveWaived'
+		| 'remoteReserveWaived'
+		| 'remoteNextPerCommitmentPoint'
+		| 'remoteCurrentPerCommitmentPoint'
+	>;
+
+export function waivedCommitmentRefusalAt(
+	view: SpliceCommitmentView,
+	localPoint: () => Buffer
+): string | null {
 	if (!view.localReserveWaived && !view.remoteReserveWaived) return null;
 	if (view.localBalanceMsat < 0n || view.remoteBalanceMsat < 0n) {
 		return 'Splice would leave a negative channel balance';
 	}
 	try {
 		const n = view.localCommitmentNumber + 1n;
-		const local = buildLocalCommitment(
-			view,
-			getPerCommitmentPoint(view.localPerCommitmentSeed, n),
-			n
-		);
+		const local = buildLocalCommitment(view, localPoint(), n);
 		const remote = buildRemoteCommitment(
 			view,
 			view.remoteNextPerCommitmentPoint ??
@@ -342,7 +361,7 @@ export function waivedCommitmentRefusal(view: IChannelState): string | null {
 }
 
 function waivedCommitmentFundingRefusal(
-	view: IChannelState,
+	view: CommitmentView,
 	built: IBuiltCommitment,
 	side: 'local' | 'remote'
 ): string | null {
@@ -1128,7 +1147,7 @@ export function remoteFunderCeilingMsat(
 	return trimmedCapMsat < spendableMsat ? trimmedCapMsat : spendableMsat;
 }
 
-export function countActiveHtlcs(state: Readonly<IChannelState>): number {
+export function countActiveHtlcs(state: Pick<CommitmentView, 'htlcs'>): number {
 	let count = 0;
 	for (const entry of state.htlcs.values()) {
 		if (

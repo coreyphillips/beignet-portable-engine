@@ -58,6 +58,65 @@ import {
 	aggregateCommitmentSig
 } from './commitment-musig';
 
+/** Public channel data consumed when constructing either commitment. */
+export type CommitmentHtlc = Pick<
+	IHtlcEntry,
+	| 'id'
+	| 'amountMsat'
+	| 'paymentHash'
+	| 'cltvExpiry'
+	| 'direction'
+	| 'state'
+	| 'addRemoteCommitted'
+	| 'addRemoteSigned'
+	| 'addLocallyRevoked'
+	| 'removalRemoteCommitted'
+	| 'removalLocallyRevoked'
+>;
+export type CommitmentBasepoints = Pick<
+	IChannelState['localBasepoints'],
+	| 'fundingPubkey'
+	| 'revocationBasepoint'
+	| 'paymentBasepoint'
+	| 'delayedPaymentBasepoint'
+	| 'htlcBasepoint'
+>;
+export type CommitmentConfig = Pick<
+	IChannelState['localConfig'],
+	| 'dustLimitSatoshis'
+	| 'channelReserveSatoshis'
+	| 'feeratePerKw'
+	| 'toSelfDelay'
+>;
+export type CommitmentView = Pick<
+	IChannelState,
+	| 'role'
+	| 'fundingSatoshis'
+	| 'fundingTxid'
+	| 'fundingOutputIndex'
+	| 'localCommitmentNumber'
+	| 'remoteCommitmentNumber'
+	| 'channelType'
+	| 'localBalanceMsat'
+	| 'remoteBalanceMsat'
+	| 'pendingFeeratePerKw'
+	| 'pendingFeerateSignable'
+	| 'lastSignedCommitFeeratePerKw'
+	| 'isLessor'
+	| 'leaseExpiry'
+	| 'leaseCommitBlockheight'
+	| 'pendingLeaseBlockheight'
+	| 'pendingLeaseBlockheightSignable'
+	| 'lastSignedCommitLeaseBlockheight'
+> & {
+	localBasepoints: CommitmentBasepoints;
+	remoteBasepoints: CommitmentBasepoints | null;
+	localConfig: CommitmentConfig;
+	remoteConfig: CommitmentConfig;
+	htlcs: ReadonlyMap<string, CommitmentHtlc>;
+	signedLocalRemovals?: readonly CommitmentHtlc[];
+};
+
 /**
  * option_taproot: build the P2TR scriptPubKey for an HTLC output (or undefined
  * for non-taproot channels). `kind` is the script class actually used for this
@@ -273,7 +332,7 @@ export function filterUntrimmedHtlcs<
  * does not hold (issue #657), which drops the retention with them.
  */
 function signedLocalCarriesRemoval(
-	entry: IHtlcEntry,
+	entry: CommitmentHtlc,
 	signedLocal: boolean
 ): boolean {
 	return (
@@ -302,14 +361,14 @@ function signedLocalCarriesRemoval(
  * its revoke_and_ack left us no unilateral exit at all.
  */
 function signedLocalRetainedRemovals(
-	state: IChannelState,
+	state: CommitmentView,
 	signedLocal: boolean
-): IHtlcEntry[] {
+): readonly CommitmentHtlc[] {
 	return signedLocal ? state.signedLocalRemovals ?? [] : [];
 }
 
 /** The last COMMITTED channel feerate (fee rounds fully finalized). */
-function committedFeeRate(state: IChannelState): number {
+function committedFeeRate(state: CommitmentView): number {
 	return state.role === ChannelRole.OPENER
 		? state.localConfig.feeratePerKw
 		: state.remoteConfig.feeratePerKw;
@@ -361,7 +420,7 @@ export function getCommitmentFeeRate(
  * are over the OLD rate.
  */
 export function getLocalCommitmentFeeRate(
-	state: IChannelState,
+	state: CommitmentView,
 	signedLocal = false
 ): number {
 	if (signedLocal && state.lastSignedCommitFeeratePerKw !== undefined) {
@@ -390,7 +449,7 @@ export function getLocalCommitmentFeeRate(
  * signature would be rejected ("Bad commit_sig" at CLN) — the exact live
  * failure this gates against.
  */
-export function getRemoteCommitmentFeeRate(state: IChannelState): number {
+export function getRemoteCommitmentFeeRate(state: CommitmentView): number {
 	if (state.pendingFeeratePerKw !== undefined) {
 		if (
 			state.role === ChannelRole.OPENER ||
@@ -411,7 +470,7 @@ export function getRemoteCommitmentFeeRate(state: IChannelState): number {
  * getLocalCommitmentFeeRate machine exactly.
  */
 export function getLocalCommitmentLeaseBlockheight(
-	state: IChannelState,
+	state: CommitmentView,
 	signedLocal = false
 ): number | undefined {
 	if (signedLocal && state.lastSignedCommitLeaseBlockheight !== undefined) {
@@ -434,7 +493,7 @@ export function getLocalCommitmentLeaseBlockheight(
  * signature, exactly like the update_fee case.
  */
 export function getRemoteCommitmentLeaseBlockheight(
-	state: IChannelState
+	state: CommitmentView
 ): number | undefined {
 	if (
 		state.pendingLeaseBlockheight !== undefined &&
@@ -564,7 +623,7 @@ export interface IBuiltCommitment {
  * broadcast witness does not verify (issue #643).
  */
 function localCommitmentCarriesAdd(
-	entry: IHtlcEntry,
+	entry: CommitmentHtlc,
 	signedLocal: boolean
 ): boolean {
 	if (entry.addRemoteCommitted === false) {
@@ -593,7 +652,7 @@ function localCommitmentCarriesAdd(
  * rolls such an add back, which is why the refusal went with it.
  */
 function signedLocalLacksReceivedAdd(
-	entry: IHtlcEntry,
+	entry: CommitmentHtlc,
 	signedLocal: boolean
 ): boolean {
 	return (
@@ -613,7 +672,7 @@ function signedLocalLacksReceivedAdd(
  * - received HTLCs = HTLCs we received (we can claim with preimage)
  */
 export function buildLocalCommitment(
-	state: IChannelState,
+	state: CommitmentView,
 	perCommitmentPoint: Buffer,
 	commitmentNumber?: bigint,
 	signedLocal = false
@@ -845,7 +904,7 @@ export function buildLocalCommitment(
  * - Offered/received HTLCs are swapped relative to local
  */
 export function buildRemoteCommitment(
-	state: IChannelState,
+	state: CommitmentView,
 	remotePerCommitmentPoint: Buffer,
 	commitmentNumber?: bigint
 ): IBuiltCommitment {
@@ -1647,7 +1706,7 @@ export function verifyRemoteHtlcSignatures(
  * - Received HTLCs use buildReceivedHtlcScript (we received, we can claim)
  */
 function buildHtlcOutputsForLocal(
-	state: IChannelState,
+	state: CommitmentView,
 	keys: ICommitmentKeys,
 	signedLocal = false
 ): (IHtlcOutput & { direction: HtlcDirection; amountMsat: bigint })[] {
@@ -1718,9 +1777,9 @@ function buildHtlcOutputsForLocal(
 
 /** One entry's HTLC output on the local commitment. */
 function buildLocalHtlcOutput(
-	state: IChannelState,
+	state: CommitmentView,
 	keys: ICommitmentKeys,
-	entry: IHtlcEntry
+	entry: CommitmentHtlc
 ): IHtlcOutput & { direction: HtlcDirection; amountMsat: bigint } {
 	const useAnchors = isAnchorChannel(state.channelType);
 	const isTaproot = isTaprootChannel(state.channelType);
@@ -1788,7 +1847,7 @@ export interface IHtlcOutputWithMeta extends IHtlcOutput {
  * Returns metadata (htlcId, direction) for HTLC transaction signing.
  */
 function buildHtlcOutputsForRemote(
-	state: IChannelState,
+	state: CommitmentView,
 	keys: ICommitmentKeys
 ): IHtlcOutputWithMeta[] {
 	const outputs: IHtlcOutputWithMeta[] = [];

@@ -51,6 +51,8 @@ export type SocketFactory = ((target: TransportTarget) => SocketLike) & {
 	fixedUpstream?: boolean;
 };
 export interface PortableRuntimeOptions {
+	/** Price the channel's public snapshot on a host worker. Defaults to pricing locally. */
+	runSpliceOutQuote?(snapshot: SpliceOutQuoteSnapshot): Promise<SpliceOutQuoteResult>;
 	/** Optional local development diagnostics; never persisted or sent to the relay. */
 	onDiagnostic?(error: {
 		phase: string;
@@ -68,6 +70,15 @@ export interface PortableRuntimeOptions {
 		discovery?: boolean;
 	};
 	electrum?: TransportTarget;
+}
+export type SpliceOutQuoteSnapshot = string;
+export interface SpliceOutQuoteResult {
+	direction: 'out';
+	feeSats: number;
+	spendableSats: number;
+	maxAmountSats: number;
+	reserveSats: number;
+	commitmentCostSats: number;
 }
 export interface PortableRuntime {
 	/** Notify synchronously at background and foreground transitions so peer deadlines survive suspension. */
