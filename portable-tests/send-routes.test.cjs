@@ -21,7 +21,7 @@ test('omitting the quote destination retains the engine wallet destination', () 
 	assert.equal(api['POST /channel/splice-quote']({ channelId: 'home', direction: 'out', feeratePerkw: 253 }), quote);
 });
 
-test('an outgoing quote retries with the live channel if its first snapshot changes', async () => {
+test('an outgoing quote retries with live channel state and the original request parameters', async () => {
 	const body = { channelId: 'home', feeratePerkw: 253, direction: 'out', address: 'destination' };
 	let snapshot = 'first';
 	const priced = [];
@@ -33,10 +33,12 @@ test('an outgoing quote retries with the live channel if its first snapshot chan
 	};
 	const api = sendRoutes({ node, failure, assertQuoteWallet() {}, runSpliceOutQuote: async (input) => {
 		priced.push(input);
-		snapshot = 'second';
 		return { maxAmountSats: input === 'first' ? 1000 : 500 };
 	} });
-	assert.deepEqual(await api['POST /channel/splice-quote'](body), { maxAmountSats: 500 });
+	const pending = api['POST /channel/splice-quote'](body);
+	Object.assign(body, { channelId: 'other', direction: 'in', feeratePerkw: 2000, address: 'changed' });
+	snapshot = 'second';
+	assert.deepEqual(await pending, { maxAmountSats: 500 });
 	assert.deepEqual(priced, ['first', 'second']);
 });
 

@@ -27,13 +27,13 @@ function sendRoutes({ node, channelsWithFunding, failure, runSpliceOutQuote, ass
 			if (!payment) failure('NOT_FOUND', 'Payment not found', 404);
 			return payment;
 		},
-		'POST /channel/splice-quote': (body) =>
-			body.direction === 'out' && runSpliceOutQuote
+		'POST /channel/splice-quote': ({ channelId, direction, feeratePerkw, address }) =>
+			direction === 'out' && runSpliceOutQuote
 				? backgroundSpliceOutQuote(() => {
 					assertQuoteWallet();
-					return node.prepareSpliceOutQuote(body.channelId, body.feeratePerkw, body.address);
+					return node.prepareSpliceOutQuote(channelId, feeratePerkw, address);
 				}, runSpliceOutQuote, failure)
-				: node.spliceQuote(body.channelId, body.direction, body.feeratePerkw, body.address),
+				: node.spliceQuote(channelId, direction, feeratePerkw, address),
 		'POST /channel/close-quote': (body) => {
 			if (!body.channelId) failure('INVALID_PARAMS', 'channelId required');
 			return node.closeQuote(body.channelId, body.address, body.acceptStaleStateRisk === true);
