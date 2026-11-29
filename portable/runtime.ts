@@ -167,10 +167,11 @@ export async function createPortableRuntime(options: any) {
 		}
 	};
 	const runSpliceOutQuote = options.runSpliceOutQuote && (async (snapshot: string) => {
+		const controller = new AbortController();
 		let timeout: ReturnType<typeof setTimeout> | undefined;
 		try {
 			return await waitWhileRunning(() => Promise.race([
-				options.runSpliceOutQuote(snapshot),
+				options.runSpliceOutQuote(snapshot, controller.signal),
 				new Promise<never>((_, reject) => {
 					timeout = setTimeout(() => reject(Object.assign(
 						new Error('Pricing this payment timed out. Review it again.'),
@@ -180,6 +181,7 @@ export async function createPortableRuntime(options: any) {
 			]));
 		} finally {
 			clearTimeout(timeout);
+			controller.abort();
 		}
 	});
 	let drainGeneration = 0;

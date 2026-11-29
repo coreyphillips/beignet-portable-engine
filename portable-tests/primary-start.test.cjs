@@ -106,8 +106,8 @@ for (const action of ['stop', 'close']) {
 	test(`a pending quote cannot outlive wallet ${action} or keep its storage open`, async () => {
 		const quoted = deferred();
 		const enteredWorker = deferred();
-		const f = await fixture({ hosts: ['peer.test'], runSpliceOutQuote(snapshot) {
-			enteredWorker.resolve(snapshot);
+		const f = await fixture({ hosts: ['peer.test'], runSpliceOutQuote(snapshot, signal) {
+			enteredWorker.resolve({ snapshot, signal });
 			return quoted.promise;
 		} });
 		try {
@@ -119,10 +119,13 @@ for (const action of ['stop', 'close']) {
 			const pending = f.request({ method: 'POST', path: '/wallets/test/api/channel/splice-quote',
 				body: { channelId: 'home', direction: 'out', feeratePerkw: 253 } });
 			const refusal = assert.rejects(pending, { code: action === 'close' ? 'WALLET_CLOSED' : 'WALLET_STOPPED' });
-			assert.equal(await enteredWorker.promise, 'public snapshot');
+			const { snapshot, signal } = await enteredWorker.promise;
+			assert.equal(snapshot, 'public snapshot');
+			assert.equal(signal.aborted, false);
 			if (action === 'close') await f.close();
 			else await f.request({ method: 'POST', path: '/api/wallets/test/stop' });
 			await refusal;
+			assert.equal(signal.aborted, true);
 			quoted.resolve({ maxAmountSats: 500 });
 			await settle();
 			assert.equal(captures, 1);
@@ -133,7 +136,11 @@ for (const action of ['stop', 'close']) {
 test('a stuck quote worker times out while a drain can still be reviewed', async t => {
 	t.mock.timers.enable({ apis: ['setTimeout'] });
 	const worker = deferred();
-	const f = await fixture({ hosts: ['peer.test'], runSpliceOutQuote: () => worker.promise });
+	let aborted = 0;
+	const f = await fixture({ hosts: ['peer.test'], runSpliceOutQuote(_snapshot, signal) {
+		signal.addEventListener('abort', () => { aborted++; });
+		return worker.promise;
+	} });
 	try {
 		const started = f.start();
 		f.attempts[0].resolve();
@@ -157,8 +164,10 @@ test('a stuck quote worker times out while a drain can still be reviewed', async
 			body: { requestId: 'drain-quote-test', address: 'destination' } });
 		assert.equal(review.phase, 'review');
 		assert.equal(review.amountSats, 9700);
+		assert.equal(aborted, 0);
 		t.mock.timers.tick(15000);
 		await timedOut;
+		assert.equal(aborted, 1);
 		worker.resolve({ maxAmountSats: 500 });
 		await settle();
 		assert.equal(captures, 1);
@@ -171,9 +180,12 @@ test('a stuck quote worker times out while a drain can still be reviewed', async
 test('a worker can close the wallet synchronously during a quote retry', async () => {
 	const blocked = deferred();
 	const closing = deferred();
-	let calls = 0;
-	const f = await fixture({ hosts: ['peer.test'], runSpliceOutQuote() {
-		if (++calls === 1) return Promise.resolve({ maxAmountSats: 500 });
+	const signals = [];
+	const f = await fixture({ hosts: ['peer.test'], runSpliceOutQuote(_snapshot, signal) {
+		assert.equal(signal.aborted, false);
+		signals.push(signal);
+		if (signals.length === 1) return Promise.resolve({ maxAmountSats: 500 });
+		assert.equal(signals[0].aborted, true);
 		closing.resolve(f.close());
 		return blocked.promise;
 	} });
@@ -193,7 +205,9 @@ test('a worker can close the wallet synchronously during a quote retry', async (
 		await refusal;
 		blocked.resolve({ maxAmountSats: 500 });
 		await settle();
-		assert.equal(calls, 2);
+		assert.equal(signals.length, 2);
+		assert.notEqual(signals[0], signals[1]);
+		assert.equal(signals[1].aborted, true);
 		assert.equal(captures, 2);
 	} finally {
 		blocked.resolve({});
