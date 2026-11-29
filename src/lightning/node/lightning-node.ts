@@ -14887,74 +14887,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		commitmentCostSats?: number;
 		inputCount?: number;
 	} {
-		const cidErr = validateBuffer(channelId, 32, 'channelId');
-		if (cidErr) throw new InvalidSpliceError(cidErr);
-		const feeErr = validateU32(fundingFeeratePerkw, 'fundingFeeratePerkw', {
-			min: 1,
-			max: MAX_SPLICE_FEERATE_PERKW
-		});
-		if (feeErr) throw new InvalidSpliceError(feeErr);
-		const channel = this.channelManager.getChannel(channelId);
-		if (!channel) {
-			throw new ChannelFundingUnavailableError(
-				ChannelFundingUnavailableCode.CHANNEL_NOT_FOUND,
-				`Channel not found: ${channelId.toString('hex')}`
-			);
-		}
-
+		const channel = this._spliceQuoteChannel(channelId, fundingFeeratePerkw);
 		if (direction === 'out') {
-			const destination = this._spliceOutDestination(destinationScript);
-			const feeSats = spliceFeeSats(
-				estimateSpliceTxWeight({
-					walletInputCount: 0,
-					destinationScriptLen: destination.length
-				}),
-				fundingFeeratePerkw
+			const fee = this._spliceOutQuoteFee(
+				fundingFeeratePerkw,
+				destinationScript
 			);
-			const state = channel.getFullState();
-			const stored = state.remoteConfig?.channelReserveSatoshis ?? 0n;
-			const local = channel.getBalances().localMsat / 1000n;
-			const commitmentCost = channel.spliceOutCommitmentCostSats();
-			// spliceOut prices the kept reserve at the POST-splice capacity, so
-			// the advertised maximum must be solved against that same predicate:
-			// pricing at the current capacity understates it whenever the stored
-			// reserve sits below the derived one (issue #423 review). The
-			// predicate is monotone in the amount (the derived reserve only
-			// shrinks as more is withdrawn, and never faster than the
-			// withdrawal grows), so binary search finds the boundary.
-			const admits = (amountSats: bigint): boolean => {
-				const derived = channel.spliceReserveWeKeepSats(
-					state.fundingSatoshis - amountSats - feeSats
-				);
-				const reserve = derived > stored ? derived : stored;
-				return (
-					amountSats + feeSats <= local - reserve - commitmentCost &&
-					channel.spliceOutCommitmentRefusal(amountSats + feeSats) === null
-				);
-			};
-			let lo = 0n;
-			let hi = local > feeSats ? local - feeSats : 0n;
-			if (!admits(0n)) hi = 0n;
-			while (lo < hi) {
-				const mid = (lo + hi + 1n) / 2n;
-				if (admits(mid)) lo = mid;
-				else hi = mid - 1n;
-			}
-			const max = lo;
-			const derivedAtMax = channel.spliceReserveWeKeepSats(
-				state.fundingSatoshis - max - feeSats
-			);
-			const reserve = derivedAtMax > stored ? derivedAtMax : stored;
-			const kept = reserve + commitmentCost;
-			const spendable = local > kept ? local - kept : 0n;
-			return {
-				direction,
-				feeSats: Number(feeSats),
-				spendableSats: Number(spendable),
-				maxAmountSats: Number(max),
-				reserveSats: Number(reserve),
-				commitmentCostSats: Number(commitmentCost)
-			};
+			return channel.quoteSpliceOut(fee);
 		}
 
 		if (!this.fundingProvider?.quoteSpliceIn) {
@@ -14971,6 +14910,52 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			maxAmountSats: Number(q.maxAmountSats),
 			inputCount: q.inputCount
 		};
+	}
+
+	/** Validate on the owning node and capture a single point-in-time public view. */
+	prepareSpliceOutQuote(
+		channelId: Buffer,
+		fundingFeeratePerkw = 253,
+		destinationScript?: Buffer
+	): string {
+		const channel = this._spliceQuoteChannel(channelId, fundingFeeratePerkw);
+		const fee = this._spliceOutQuoteFee(fundingFeeratePerkw, destinationScript);
+		return channel.captureSpliceOutQuote(fee);
+	}
+
+	private _spliceQuoteChannel(
+		channelId: Buffer,
+		fundingFeeratePerkw: number
+	): Channel {
+		const cidErr = validateBuffer(channelId, 32, 'channelId');
+		if (cidErr) throw new InvalidSpliceError(cidErr);
+		const feeErr = validateU32(fundingFeeratePerkw, 'fundingFeeratePerkw', {
+			min: 1,
+			max: MAX_SPLICE_FEERATE_PERKW
+		});
+		if (feeErr) throw new InvalidSpliceError(feeErr);
+		const channel = this.channelManager.getChannel(channelId);
+		if (!channel) {
+			throw new ChannelFundingUnavailableError(
+				ChannelFundingUnavailableCode.CHANNEL_NOT_FOUND,
+				`Channel not found: ${channelId.toString('hex')}`
+			);
+		}
+		return channel;
+	}
+
+	private _spliceOutQuoteFee(
+		fundingFeeratePerkw: number,
+		destinationScript?: Buffer
+	): bigint {
+		const destination = this._spliceOutDestination(destinationScript);
+		return spliceFeeSats(
+			estimateSpliceTxWeight({
+				walletInputCount: 0,
+				destinationScriptLen: destination.length
+			}),
+			fundingFeeratePerkw
+		);
 	}
 
 	private _spliceOutDestination(destinationScript?: Buffer): Buffer {

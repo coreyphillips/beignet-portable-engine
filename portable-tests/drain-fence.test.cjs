@@ -43,3 +43,16 @@ test('an admitted mutation is counted before awaiting and released on either res
 	await assert.rejects(fence.run({ method: 'PATCH', path: '/api/wallets/w' }, () => { throw new Error('write failed'); }), /write failed/);
 	assert.equal(fence.pending(), 0);
 });
+
+test('a drain can supersede a pending splice-out review and refuses new reviews during its hold', async () => {
+	let held = false;
+	const fence = drainFence({ active: () => held, failure });
+	const input = { method: 'POST', path: '/wallets/w/api/channel/splice-quote?fee=1', body: { direction: 'out' } };
+	let finish;
+	const quote = fence.run(input, () => new Promise(resolve => { finish = resolve; }));
+	assert.equal(fence.pending(), 0);
+	held = true;
+	await assert.rejects(fence.run(input, () => assert.fail('drain is active')), { code: 'DRAIN_IN_PROGRESS' });
+	finish({ maxAmountSats: 500 });
+	await assert.rejects(quote, { code: 'DRAIN_IN_PROGRESS' });
+});

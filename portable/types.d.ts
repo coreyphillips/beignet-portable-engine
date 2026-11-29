@@ -51,6 +51,13 @@ export type SocketFactory = ((target: TransportTarget) => SocketLike) & {
 	fixedUpstream?: boolean;
 };
 export interface PortableRuntimeOptions {
+	/**
+	 * Price a public channel snapshot on a host worker. Each worker call has
+	 * 15 seconds to settle before the quote fails with QUOTE_EXPIRED. A change
+	 * to the channel can request one fresh snapshot. Each attempt gets its own
+	 * signal, aborted on settlement, timeout or wallet shutdown. Defaults to local pricing.
+	 */
+	runSpliceOutQuote?(snapshot: SpliceOutQuoteSnapshot, signal: AbortSignal): Promise<SpliceOutQuoteResult>;
 	/** Optional local development diagnostics; never persisted or sent to the relay. */
 	onDiagnostic?(error: {
 		phase: string;
@@ -68,6 +75,15 @@ export interface PortableRuntimeOptions {
 		discovery?: boolean;
 	};
 	electrum?: TransportTarget;
+}
+export type SpliceOutQuoteSnapshot = string;
+export interface SpliceOutQuoteResult {
+	direction: 'out';
+	feeSats: number;
+	spendableSats: number;
+	maxAmountSats: number;
+	reserveSats: number;
+	commitmentCostSats: number;
 }
 export interface PortableRuntime {
 	/** Notify synchronously at background and foreground transitions so peer deadlines survive suspension. */

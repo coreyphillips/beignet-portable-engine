@@ -131,6 +131,13 @@ import {
 	getPerCommitmentSecret,
 	sendMsg
 } from './channel-helpers';
+import {
+	captureSpliceOutQuote,
+	priceSpliceOut,
+	spliceCommitmentCost,
+	spliceCommitmentRefusal,
+	spliceReserveAt
+} from './splice-out-quote';
 import type { IPendingSpliceView } from './htlc-policy';
 import {
 	computeChannelReserve,
@@ -1445,9 +1452,12 @@ export class Channel {
 		ourDust: bigint,
 		peerDust: bigint
 	): bigint {
-		return this._state.localReserveWaived
-			? 0n
-			: v2ReserveWeKeep(capacity, ourDust, peerDust);
+		return v2ReserveWeKeep(
+			capacity,
+			ourDust,
+			peerDust,
+			this._state.localReserveWaived
+		);
 	}
 
 	private _reserveWeEnforce(
@@ -3085,10 +3095,7 @@ export class Channel {
 		// finish straight to NORMAL in this same batch.
 		this._applyEarlyV2ChannelReady();
 
-		const secondPoint = getPerCommitmentPoint(
-			this._state.localPerCommitmentSeed,
-			1n
-		);
+		const secondPoint = this._publicCommitmentPoint(1n);
 
 		// Generate SCID alias for private channels
 		let scidAlias = this._state.scidAlias;
@@ -5717,8 +5724,7 @@ export class Channel {
 		// the next point is localCommitmentNumber + 1, NOT the just-adopted
 		// commitment's own point. Sending localCommitmentNumber here stalled the
 		// point chain so every commitment after the first failed verification.
-		const nextPoint = getPerCommitmentPoint(
-			this._state.localPerCommitmentSeed,
+		const nextPoint = this._publicCommitmentPoint(
 			this._state.localCommitmentNumber + 1n
 		);
 
@@ -12348,10 +12354,7 @@ export class Channel {
 					a.messageType === MessageType.CHANNEL_READY
 			)
 		) {
-			const secondPoint = getPerCommitmentPoint(
-				this._state.localPerCommitmentSeed,
-				1n
-			);
+			const secondPoint = this._publicCommitmentPoint(1n);
 			const readyMsg: IChannelReadyMessage = {
 				channelId: this._state.channelId!,
 				secondPerCommitmentPoint: secondPoint,
@@ -13922,65 +13925,67 @@ export class Channel {
 		);
 	}
 
-	/** Commitment cost the opener retains through a splice, without the HTLC fee-spike buffer. */
-	spliceOutCommitmentCostSats(): bigint {
-		if (this._state.role !== ChannelRole.OPENER) return 0n;
-		if (this._state.remoteBasepoints && this._state.fundingTxid) {
-			const n = this._state.localCommitmentNumber + 1n;
-			const local = buildLocalCommitment(
-				this._state,
-				getPerCommitmentPoint(this._state.localPerCommitmentSeed, n),
-				n
-			);
-			const remote = buildRemoteCommitment(
-				this._state,
-				this._state.remoteNextPerCommitmentPoint ??
-					this._state.remoteCurrentPerCommitmentPoint!,
-				this._state.remoteCommitmentNumber + 1n
-			);
-			return this._builtCommitmentCostSats(this._state, local, remote);
+	// channel_ready and revoke_and_ack already compute our next public point.
+	// Retain one per channel so capturing a quote normally just copies bytes.
+	private _quotePoint?: { seed: Buffer; number: bigint; point: Buffer };
+	private _publicCommitmentPoint(
+		number = this._state.localCommitmentNumber + 1n
+	): Buffer {
+		const seed = this._state.localPerCommitmentSeed;
+		if (this._quotePoint?.number !== number || this._quotePoint.seed !== seed) {
+			this._quotePoint = {
+				seed,
+				number,
+				point: getPerCommitmentPoint(seed, number)
+			};
 		}
-		return funderCommitmentCostSats(
-			Math.max(
-				getLocalCommitmentFeeRate(this._state),
-				getRemoteCommitmentFeeRate(this._state)
-			),
-			countActiveHtlcs(this._state),
-			this._state.channelType
+		return this._quotePoint.point;
+	}
+
+	/** An immutable public snapshot for a quote reader on another thread. */
+	captureSpliceOutQuote(feeSats: bigint): string {
+		const s = this._state;
+		let point: Buffer | null = null;
+		if (s.remoteBasepoints && s.fundingTxid) {
+			if (s.role === ChannelRole.OPENER) {
+				point = this._publicCommitmentPoint(s.localCommitmentNumber + 1n);
+			} else if (s.localReserveWaived || s.remoteReserveWaived) {
+				// The waiver check treats an unbuildable commitment as a refusal.
+				try {
+					point = this._publicCommitmentPoint(s.localCommitmentNumber + 1n);
+				} catch {
+					point = null;
+				}
+			}
+		}
+		return captureSpliceOutQuote(s, feeSats, point);
+	}
+
+	/** The commitment cost stays fixed while a synchronous quote probes withdrawals. */
+	quoteSpliceOut(feeSats: bigint) {
+		return priceSpliceOut(
+			this._state,
+			feeSats,
+			this.spliceOutCommitmentCostSats(),
+			() => this._publicCommitmentPoint()
 		);
 	}
 
-	private _builtCommitmentCostSats(
-		view: IChannelState,
-		local: IBuiltCommitment,
-		remote: IBuiltCommitment
-	): bigint {
-		return bigIntMax(
-			funderCommitmentCostSats(
-				getLocalCommitmentFeeRate(view),
-				local.htlcOutputs.length,
-				view.channelType
-			),
-			funderCommitmentCostSats(
-				getRemoteCommitmentFeeRate(view),
-				remote.htlcOutputs.length,
-				view.channelType
-			)
+	/** Commitment cost the opener retains through a splice, without the HTLC fee-spike buffer. */
+	spliceOutCommitmentCostSats(): bigint {
+		return spliceCommitmentCost(this._state, () =>
+			this._publicCommitmentPoint()
 		);
 	}
 
 	/** Shared preflight for a withdrawal, including its transaction fee. */
 	spliceOutCommitmentRefusal(withdrawSats: bigint): string | null {
-		const localBalanceMsat =
-			this._state.localBalanceMsat - withdrawSats * 1000n;
-		if (localBalanceMsat < this.spliceOutCommitmentCostSats() * 1000n) {
-			return 'Splice-out would leave the opener unable to pay its commitment cost';
-		}
-		return waivedCommitmentRefusal({
-			...this._state,
-			localBalanceMsat,
-			fundingSatoshis: this._state.fundingSatoshis - withdrawSats
-		});
+		return spliceCommitmentRefusal(
+			this._state,
+			withdrawSats,
+			this.spliceOutCommitmentCostSats(),
+			() => this._publicCommitmentPoint()
+		);
 	}
 
 	/**
@@ -13991,11 +13996,7 @@ export class Channel {
 	 * output is one the peer MUST tx_abort (BOLT 2, issue #423).
 	 */
 	spliceReserveWeKeepSats(capacitySats: bigint): bigint {
-		return this._reserveWeKeep(
-			capacitySats,
-			this._state.localConfig.dustLimitSatoshis,
-			this._state.remoteConfig.dustLimitSatoshis
-		);
+		return spliceReserveAt(this._state, capacitySats);
 	}
 
 	/**
