@@ -40,7 +40,7 @@ function deferred() {
 	return { promise, resolve, reject };
 }
 
-async function fixture({ preparePrimaryDial, recovery, hosts = ['a.test', 'b.test'] } = {}) {
+async function fixture({ preparePrimaryDial, recovery, hosts = ['a.test', 'b.test'], initialSync, electrumConnected = true } = {}) {
 	const rows = hosts.map((host, index) => {
 		const pubkey = ['02' + 'ab'.repeat(32), '03' + 'cd'.repeat(32)][index];
 		return { pubkey, uri: `${pubkey}@${host}:9735`, rank: index + 1, setup: 'ready', trusted: index === 0 };
@@ -53,13 +53,15 @@ async function fixture({ preparePrimaryDial, recovery, hosts = ['a.test', 'b.tes
 	const seen = [];
 	const fundingPolicies = [], trustChanges = [];
 	let restoring = recovery;
+	let destroyed = 0;
+	let registryWrites = 0;
 	const policy = { primaries: rows, receiveTarget: rows[0].pubkey, fillThresholdSat: null };
 	Object.assign(node, {
-		getHealth: () => ({ electrumConnected: true }),
+		getHealth: () => ({ electrumConnected }),
 		getInfo: () => ({ nodeId: rows[0].pubkey }),
 		getNode: () => ({ getPeerManager: () => undefined }),
 		getRecoverySurfaceStatus: () => restoring ? { state: 'restore-required' } : {},
-		waitForInitialSync: async () => {},
+		waitForInitialSync: initialSync ?? (async () => {}),
 		listPrimaries: () => policy,
 		listPeers: () => [...peers].map(pubkey => ({ pubkey, state: 'connected' })),
 		listChannels: () => channels,
@@ -67,7 +69,7 @@ async function fixture({ preparePrimaryDial, recovery, hosts = ['a.test', 'b.tes
 		addTrustedPeer: key => trustChanges.push([key, true]),
 		removeTrustedPeer: key => trustChanges.push([key, false]),
 		gracefulShutdown: async () => {},
-		destroy: async () => {},
+		destroy: async () => { destroyed++; },
 		connectPeer: async (pubkey, host) => {
 			const index = rows.findIndex(row => row.pubkey === pubkey);
 			dialled.push(host);
@@ -78,20 +80,28 @@ async function fixture({ preparePrimaryDial, recovery, hosts = ['a.test', 'b.tes
 	});
 	const storage = new Map([['/wallet/registry.json', Buffer.from(JSON.stringify({
 		record: {
-			id: 'test', network: 'regtest', electrum: { host: 'electrum.test', port: 60001 },
+			id: 'test', nodeId: rows[0].pubkey, network: 'regtest', electrum: { host: 'electrum.test', port: 60001 },
 			lfbw: { enabled: true, mode: 'external', primariesSyncedAt: 1, primaries: rows, primaryUri: rows[0].uri }
 		},
 		mnemonic: 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
 	}))]]);
 	const runtime = await createPortableRuntime({
 		nodeOptions: { testNode: node }, preparePrimaryDial,
-		volume: { read: key => storage.get(key) ?? null, write: (key, value) => storage.set(key, value) },
+		volume: {
+			read: key => storage.get(key) ?? null,
+			write: (key, value) => {
+				if (key === '/wallet/registry.json') registryWrites++;
+				storage.set(key, value);
+			}
+		},
 		onDiagnostic: event => seen.push(event),
 		databaseFactory() { throw Error('Unexpected database open'); },
 		socketFactory() { throw Error('Unexpected socket'); }
 	});
 	return {
 		attempts, dialled, seen, storage, channels, fundingPolicies, trustChanges,
+		get destroyed() { return destroyed; },
+		get registryWrites() { return registryWrites; },
 		finishRecovery() { restoring = false; node.emit('recovery:restored'); },
 		setAppBackgrounded: backgrounded => runtime.setAppBackgrounded(backgrounded),
 		start: () => runtime.request({ method: 'POST', path: '/api/wallets/test/start' }),
@@ -233,5 +243,44 @@ test('the runtime gives a reestablish reply buffered during suspension time to a
 		t.mock.timers.tick(1);
 		assert.deepEqual(f.seen.filter(event => event.phase === 'primary-redial'), []);
 		assert.deepEqual(f.dialled, ['peer.test']);
+	} finally { await f.close(); }
+});
+
+test('primary dials overlap initial Electrum sync instead of waiting behind it', async () => {
+	const sync = deferred();
+	const f = await fixture({ hosts: ['primary.test'], initialSync: () => sync.promise });
+	try {
+		let startedDone = false;
+		const started = f.start().then(record => { startedDone = true; return record; });
+		await settle();
+		assert.deepEqual(f.dialled, ['primary.test']);
+		f.attempts[0].resolve();
+		await settle();
+		assert.equal(startedDone, false);
+		sync.resolve();
+		const record = await started;
+		assert.equal(record.lfbw.setup, 'ready');
+		assert.equal(record.lfbw.primaries[0].connected, true);
+	} finally { await f.close(); }
+});
+
+test('an Electrum failure after initial sync fails startup without waiting for a pending primary dial', async () => {
+	const f = await fixture({ hosts: ['slow.test'], electrumConnected: false });
+	try {
+		await assert.rejects(f.start(), { code: 'ELECTRUM_UNAVAILABLE', status: 503 });
+		assert.equal(f.destroyed, 1);
+	} finally { await f.close(); }
+});
+
+test('a cold start with unchanged electrum, nodeId and primary policy avoids redundant registry writes', async () => {
+	const f = await fixture({ hosts: ['peer.test'] });
+	try {
+		const started = f.start();
+		await settle();
+		f.attempts[0].resolve();
+		const record = await started;
+		assert.equal(record.lfbw.setup, 'ready');
+		// Only runSetup's pending transition and peer:connect's ready transition write the registry.
+		assert.ok(f.registryWrites <= 3, `expected at most 3 registry writes, got ${f.registryWrites}`);
 	} finally { await f.close(); }
 });

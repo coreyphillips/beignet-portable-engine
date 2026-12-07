@@ -618,8 +618,9 @@ export async function createPortableRuntime(options: any) {
 			}
 		}));
 		if (closed || stopPromise || node !== owner) return;
+		const before = JSON.stringify(record.lfbw);
 		Object.assign(record.lfbw, rules.aggregateSetup(primaries()));
-		persist();
+		if (JSON.stringify(record.lfbw) !== before) persist();
 	};
 	const setupEntry = async (entry: any, held: any) => {
 		const owner = node;
@@ -660,9 +661,11 @@ export async function createPortableRuntime(options: any) {
 			}
 			entry = currentEntry();
 			if (!entry) return;
-			entry.setup = 'ready';
-			entry.setupError = null;
-			entry.setupAt = Date.now();
+			if (entry.setup !== 'ready' || entry.setupError) {
+				entry.setup = 'ready';
+				entry.setupError = null;
+				entry.setupAt = Date.now();
+			}
 		} catch (error: any) {
 			entry = currentEntry();
 			if (!entry) return;
@@ -702,6 +705,7 @@ export async function createPortableRuntime(options: any) {
 			});
 			return;
 		}
+		const before = JSON.stringify(record.lfbw);
 		if (record.lfbw.primariesSyncedAt == null) {
 			let failed = false;
 			const ops = planPrimariesSync(
@@ -750,7 +754,7 @@ export async function createPortableRuntime(options: any) {
 		} else {
 			mirrorFromEngine(policy);
 		}
-		persist();
+		if (JSON.stringify(record.lfbw) !== before) persist();
 	};
 	/** The record's mirror from the engine's list, rank 1's fields under the scalar names. */
 	const mirrorFromEngine = (policy: any) => {
@@ -911,8 +915,15 @@ export async function createPortableRuntime(options: any) {
 					socketFactory: options.socketFactory
 				});
 				if (closed) failure('WALLET_CLOSED', 'Wallet runtime closed', 409);
-				record.electrum = e;
-				persist();
+				if (
+					!record.electrum ||
+					record.electrum.host !== e.host ||
+					record.electrum.port !== e.port ||
+					record.electrum.tls !== e.tls
+				) {
+					record.electrum = e;
+					persist();
+				}
 				node = await enginePerf.time('create', () => BeignetNode.create({
 					...options.nodeOptions,
 					mnemonic,
@@ -1062,15 +1073,11 @@ export async function createPortableRuntime(options: any) {
 					}, 2000);
 					pendingTimers.add(pending);
 				});
-				await enginePerf.time('initial-sync', () => node!.waitForInitialSync());
-				if (!node.getHealth().electrumConnected)
-					failure(
-						'ELECTRUM_UNAVAILABLE',
-						'The wallet could not connect to Electrum. Check its transport and retry setup.',
-						503
-					);
-				record.nodeId = node.getInfo().nodeId;
-				persist();
+				const nodeId = node.getInfo().nodeId;
+				if (record.nodeId !== nodeId) {
+					record.nodeId = nodeId;
+					persist();
+				}
 				offlineReceive = new OfflineReceive(
 					node,
 					(jobs) => save(`/wallet/offline-receive-${record.id}.json`, jobs),
@@ -1084,13 +1091,24 @@ export async function createPortableRuntime(options: any) {
 				const setupNode = node;
 				let ready!: () => void;
 				const firstReady = new Promise<void>((resolve) => { ready = resolve; });
-				// Finish startup after the first usable primary. The full setup keeps
-				// running and owns the retry for any peer whose dial later fails.
+				// Dial primaries concurrently with initial Electrum sync so an
+				// Iroh or clearnet primary handshake overlaps chain sync instead
+				// of waiting behind it. Finish startup once Electrum is synced
+				// and the first usable primary has connected (or all have settled).
 				const allSettled = setup(ready).then(() => {
 					if (!closed && !stopPromise && node === setupNode && anySetupFailed())
 						retrySetupSoon();
 				});
-				await Promise.race([firstReady, allSettled]);
+				const primaryReady = Promise.race([firstReady, allSettled]);
+				await enginePerf.time('initial-sync', () => node!.waitForInitialSync());
+				if (closed || stopPromise) return publicRecord();
+				if (!node.getHealth().electrumConnected)
+					failure(
+						'ELECTRUM_UNAVAILABLE',
+						'The wallet could not connect to Electrum. Check its transport and retry setup.',
+						503
+					);
+				await primaryReady;
 				if (closed || stopPromise) return publicRecord();
 				// The engine's own reconnect can bring a primary up before the
 				// coordinator exists, and setup() joins a dial already in flight,
@@ -1192,6 +1210,8 @@ export async function createPortableRuntime(options: any) {
 				return publicRecord();
 			} catch (error) {
 				if (receiveTimer) clearInterval(receiveTimer);
+				for (const pending of pendingTimers) clearTimeout(pending);
+				pendingTimers.clear();
 				offlineReceive?.stop();
 				// Cleared before the destroy, so no request waiting for the
 				// network map resumes onto the node being torn down.
