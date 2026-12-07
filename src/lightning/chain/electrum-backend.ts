@@ -174,16 +174,24 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	): Promise<void> {
 		this.headerCallback = onNewBlock;
 
-		let result = await this.withTimeout(
-			this.electrum.subscribeToHeader(),
-			'subscribeToHeaders'
-		);
+		// The watcher can start before the wallet's first refresh. With no
+		// client, rn-electrum-client tries random peers and can overwrite the
+		// wallet's socket mid-handshake. Share its dial on both attempts.
+		const subscribe = async () => {
+			const source = this.electrum;
+			if (source.connectedToElectrum === false && !source.isDisconnected) {
+				const connection = await source.connectToElectrum({});
+				if (connection.isErr()) return connection;
+			}
+			return source.subscribeToHeader();
+		};
+		let result = await this.withTimeout(subscribe(), 'subscribeToHeaders');
 		// Retry once after a short delay — the wallet's own header subscription
 		// (fire-and-forget in connectToElectrum) may still be in-flight.
 		if (result.isErr()) {
 			await new Promise((r) => setTimeout(r, 1000));
 			result = await this.withTimeout(
-				this.electrum.subscribeToHeader(),
+				subscribe(),
 				'subscribeToHeaders(retry)'
 			);
 		}

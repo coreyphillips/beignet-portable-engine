@@ -155,24 +155,28 @@ test('unsupported names fail before transport; disconnected and refused servers 
 	}
 });
 
+function memoryVolume() {
+	const files = new Map();
+	return {
+		read: (name) => files.get(name) ?? null,
+		write: (name, bytes) => files.set(name, Uint8Array.from(bytes)),
+		remove: (name) => files.delete(name),
+		rename: (from, to) => {
+			files.set(to, files.get(from));
+			files.delete(from);
+		}
+	};
+}
+
 test('actual runtime refuses a mismatched server before opening its database or contacting a peer', async () => {
 	const {
 		createPortableRuntime,
 		DEFAULT_PRIMARY
 	} = require('../dist/portable.cjs');
-	const files = new Map();
 	let databaseOpens = 0;
 	const { socketFactory, state } = fixture(headers.mainnet);
 	const runtime = await createPortableRuntime({
-		volume: {
-			read: (name) => files.get(name) ?? null,
-			write: (name, bytes) => files.set(name, Uint8Array.from(bytes)),
-			remove: (name) => files.delete(name),
-			rename: (from, to) => {
-				files.set(to, files.get(from));
-				files.delete(from);
-			}
-		},
+		volume: memoryVolume(),
 		databaseFactory() {
 			databaseOpens++;
 			throw new Error('The engine must not open before network verification');
@@ -208,6 +212,99 @@ test('actual runtime refuses a mismatched server before opening its database or 
 				(request) => request.method === 'blockchain.block.header'
 			)
 		);
+	} finally {
+		await runtime.close();
+	}
+});
+
+test('a saved mainnet wallet reopens using only its configured Electrum server', async () => {
+	const { createPortableRuntime } = require('../dist/portable.cjs');
+	const { createSqlJsDatabaseFactory } = require('../dist/sqljs.cjs');
+	const volume = memoryVolume();
+	const databaseFactory = await createSqlJsDatabaseFactory({
+		load: volume.read,
+		save: volume.write
+	});
+	const replies = {
+		'blockchain.block.header': headers.mainnet,
+		'server.version': ['fixture', '1.4'],
+		'server.ping': null,
+		'blockchain.headers.subscribe': { height: 1, hex: headers.mainnet },
+		'blockchain.scripthash.get_balance': { confirmed: 0, unconfirmed: 0 },
+		'blockchain.scripthash.subscribe': null,
+		'blockchain.scripthash.get_history': [],
+		'blockchain.scripthash.listunspent': [],
+		'blockchain.estimatefee': 0.00001
+	};
+	const dials = [];
+	const methods = new Set();
+	function answer({ id, method }) {
+		methods.add(method);
+		assert.ok(Object.hasOwn(replies, method), method);
+		return { jsonrpc: '2.0', id, result: replies[method] };
+	}
+	function socketFactory(target) {
+		dials.push(target);
+		assert.deepEqual(target, electrum);
+		const socket = new EventEmitter();
+		socket.end = socket.destroy = () => {
+			if (socket.destroyed) return;
+			socket.destroyed = true;
+			queueMicrotask(() => socket.emit('close'));
+		};
+		socket.write = (bytes, callback) => {
+			const request = JSON.parse(Buffer.from(bytes).toString());
+			const result = Array.isArray(request)
+				? request.map(answer)
+				: answer(request);
+			const reply = Buffer.from(JSON.stringify(result) + '\n');
+			setImmediate(() => socket.emit('data', reply));
+			callback?.();
+			return true;
+		};
+		// Leave the handshake pending until the startup microtasks have run.
+		setImmediate(() => {
+			socket.emit('connect');
+			socket.emit('secureConnect');
+		});
+		return socket;
+	}
+	const options = {
+		volume,
+		databaseFactory,
+		electrum,
+		socketFactory,
+		nodeOptions: { rapidGossipSync: false },
+		async preparePrimaryDial() {
+			throw new Error('Primary offline for this test');
+		}
+	};
+	// Saved address indexes let the refresh reach Electrum while the chain
+	// watcher is still starting. A fresh wallet alone misses that race.
+	let runtime = await createPortableRuntime(options);
+	try {
+		const { record } = await runtime.request({
+			method: 'POST',
+			path: '/api/wallets',
+			body: { network: 'mainnet' }
+		});
+		assert.equal(record.status, 'running', record.lfbw.setupError);
+		await runtime.close();
+		methods.clear();
+		dials.length = 0;
+		runtime = await createPortableRuntime(options);
+		await runtime.request({
+			method: 'POST',
+			path: `/api/wallets/${record.id}/start`
+		});
+		const health = await runtime.request({
+			path: `/wallets/${record.id}/api/health`
+		});
+		assert.equal(health.electrumConnected, true);
+		assert.ok(methods.has('server.version'));
+		assert.ok(methods.has('blockchain.headers.subscribe'));
+		// Genesis check, then the shared wallet connection.
+		assert.deepEqual(dials, [electrum, electrum]);
 	} finally {
 		await runtime.close();
 	}
