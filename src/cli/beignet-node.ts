@@ -3399,17 +3399,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		// 5c. Derive a wallet-owned address for on-chain force-close sweeps, so
 		// recovered funds land in the tracked wallet balance and are spendable
 		// (rather than at the LN funding key, which the wallet does not scan).
-		// This can fail if Electrum isn't connected yet at startup; if so we keep
-		// retrying in the background (see scheduleSweepAddressRefresh) and redirect
-		// sweeps to the wallet once an address resolves, instead of being stuck on
-		// the funding-key fallback for the whole session.
-		// Bounded: the fresh-address leg can enter the untimed Electrum
-		// handshake, and unbounded it hangs create() itself (issue #548
-		// review). scheduleSweepAddressRefresh below keeps retrying.
-		const sweepDestinationScript = await this.raceWithTimeout(
-			this.resolveWalletSweepScript().catch(() => undefined),
-			BeignetNode.STARTUP_ADDRESS_LOOKUP_TIMEOUT_MS
-		);
+		// Read the stored/local change address here without blocking startup on
+		// a duplicate Electrum gap scan; initialSync below scans Electrum once
+		// and updates the sweep destination to the fresh unused change address.
+		const sweepDestinationScript = await this.resolveLocalWalletSweepScript();
 		if (sweepDestinationScript) {
 			this.sweepDestinationScript = sweepDestinationScript;
 		}
@@ -4527,6 +4520,67 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			}
 		}
 
+		// 9b. Initial wallet sync, in the background so create() keeps its
+		// historical timing (issue #548) and overlaps with listener binds such
+		// as Iroh endpoint startup. Without this the wallet never calls
+		// subscribeToAddresses, so incoming on-chain deposits are invisible
+		// until someone manually refreshes. Await waitForInitialSync() when
+		// the balance and live deposit events must be reliable. The promise
+		// settles on failure too (Electrum down at boot is normal); the
+		// wallet's own reconnect-and-refresh machinery catches up later. The
+		// wait is BOUNDED: an Electrum server that accepts the socket but
+		// never answers server_version has no timeout of its own, and an
+		// unbounded refresh would leave the documented settling guarantee a
+		// lie (issue #548 review). On the bound the promise settles while the
+		// refresh keeps running in the background.
+		this._initialSync = (async (): Promise<void> => {
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const deadline = new Promise<'timeout'>((resolve) => {
+				timer = setTimeout(
+					() => resolve('timeout'),
+					BeignetNode.INITIAL_SYNC_TIMEOUT_MS
+				);
+				timer.unref?.();
+			});
+			const attempt = refreshLiveWallet(this.wallet)
+				.then(async (res) => {
+					if (res.isErr()) {
+						this.log('warn', 'Initial wallet refresh failed', {
+							error: res.error.message
+						});
+						if (!this.destroyed) this.scheduleSweepAddressRefresh();
+						return;
+					}
+					if (this.destroyed) return;
+					const fresh = await this.resolveLocalWalletSweepScript();
+					if (
+						fresh &&
+						!this.destroyed &&
+						(!this.sweepDestinationScript ||
+							!this.sweepDestinationScript.equals(fresh))
+					) {
+						this.sweepDestinationScript = fresh;
+						this.node.setSweepDestinationScript(fresh);
+					}
+				})
+				.catch((err) => {
+					this.log('warn', 'Initial wallet refresh failed', {
+						error: err instanceof Error ? err.message : String(err)
+					});
+					if (!this.destroyed) this.scheduleSweepAddressRefresh();
+				});
+			const winner = await Promise.race([attempt, deadline]);
+			if (timer) clearTimeout(timer);
+			if (winner === 'timeout') {
+				this.log(
+					'warn',
+					'Initial wallet refresh still running at the startup bound; ' +
+						'continuing in the background',
+					{ boundMs: BeignetNode.INITIAL_SYNC_TIMEOUT_MS }
+				);
+			}
+		})();
+
 		// 10. Start listening if port specified. Non-fatal: a refused bind is
 		// recorded, and a guardian mode's startup quarantine holds the bind
 		// until writer ownership is confirmed (bindHeldListeners). The reset
@@ -4635,52 +4689,6 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		if (this._recoveryRun) {
 			this.startRecoveryConfirmLoop();
 		}
-
-		// 15. Initial wallet sync, in the background so create() keeps its
-		// historical timing (issue #548). Without this the wallet never calls
-		// subscribeToAddresses, so incoming on-chain deposits are invisible
-		// until someone manually refreshes. Await waitForInitialSync() when
-		// the balance and live deposit events must be reliable. The promise
-		// settles on failure too (Electrum down at boot is normal); the
-		// wallet's own reconnect-and-refresh machinery catches up later. The
-		// wait is BOUNDED: an Electrum server that accepts the socket but
-		// never answers server_version has no timeout of its own, and an
-		// unbounded refresh would leave the documented settling guarantee a
-		// lie (issue #548 review). On the bound the promise settles while the
-		// refresh keeps running in the background.
-		this._initialSync = (async (): Promise<void> => {
-			let timer: ReturnType<typeof setTimeout> | undefined;
-			const deadline = new Promise<'timeout'>((resolve) => {
-				timer = setTimeout(
-					() => resolve('timeout'),
-					BeignetNode.INITIAL_SYNC_TIMEOUT_MS
-				);
-				timer.unref?.();
-			});
-			const attempt = refreshLiveWallet(this.wallet)
-				.then((res) => {
-					if (res.isErr()) {
-						this.log('warn', 'Initial wallet refresh failed', {
-							error: res.error.message
-						});
-					}
-				})
-				.catch((err) => {
-					this.log('warn', 'Initial wallet refresh failed', {
-						error: err instanceof Error ? err.message : String(err)
-					});
-				});
-			const winner = await Promise.race([attempt, deadline]);
-			if (timer) clearTimeout(timer);
-			if (winner === 'timeout') {
-				this.log(
-					'warn',
-					'Initial wallet refresh still running at the startup bound; ' +
-						'continuing in the background',
-					{ boundMs: BeignetNode.INITIAL_SYNC_TIMEOUT_MS }
-				);
-			}
-		})();
 	}
 
 	/**
@@ -7305,6 +7313,26 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * the wallet scans, so the payout sits in the balance and in the
 	 * transaction list as its own received row.
 	 */
+	/**
+	 * Read the wallet's stored or derived local change address as an output
+	 * script without making an Electrum call.
+	 */
+	private async resolveLocalWalletSweepScript(): Promise<Buffer | undefined> {
+		const bitcoin = require('bitcoinjs-lib');
+		try {
+			const change = await this.wallet.getChangeAddress();
+			if (change.isOk() && change.value?.address) {
+				return bitcoin.address.toOutputScript(
+					change.value.address,
+					this.getBitcoinNetwork()
+				);
+			}
+		} catch {
+			// give up: caller keeps the funding-key fallback + background refresh
+		}
+		return undefined;
+	}
+
 	private async resolveWalletSweepScript(): Promise<Buffer | undefined> {
 		// Preferred: the next unused change address. This requires Electrum
 		// to gap-scan for the next unused change index.
@@ -7325,19 +7353,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		// index, so the sweep can share the address with it. That is a
 		// privacy tradeoff only; both outputs are the wallet's. recoverFallbackFunds
 		// remains a safety net for funds stranded by older sessions.
-		const bitcoin = require('bitcoinjs-lib');
-		try {
-			const change = await this.wallet.getChangeAddress();
-			if (change.isOk() && change.value?.address) {
-				return bitcoin.address.toOutputScript(
-					change.value.address,
-					this.getBitcoinNetwork()
-				);
-			}
-		} catch {
-			// give up: caller keeps the funding-key fallback + background refresh
-		}
-		return undefined;
+		return this.resolveLocalWalletSweepScript();
 	}
 
 	/**
