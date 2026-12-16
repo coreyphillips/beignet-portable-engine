@@ -74,6 +74,8 @@ import {
 	SUPERSEDED_ON_REVOKE_MESSAGE_TYPES
 } from './channel-actions';
 import * as bitcoin from 'bitcoinjs-lib';
+import { classifyCommitmentTx, classifyOutputs } from '../chain/output-resolver';
+import { csvFromToLocalScript } from '../script/commitment';
 import { ChainMonitor } from '../chain/chain-monitor';
 import type {
 	ChainAction,
@@ -434,6 +436,8 @@ export interface IChannelManagerConfig {
 	 * every open is allowed exactly as before.
 	 */
 	newChannelsRefused?: () => string | null;
+	/** A reviewed drain may not spend additional wallet coins on an anchor. */
+	skipAnchorCpfp?: (channelId: string) => boolean;
 	/**
 	 * Custom {@link ISigner} factory (e.g. a remote/external signer). When
 	 * set, it replaces the internal ChannelSigner construction for every
@@ -3154,6 +3158,42 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		for (const monitor of this.monitors.values()) {
 			monitor.setDestinationScript(destinationScript);
 		}
+	}
+
+	/**
+	 * Inspect the current local commitment without applying the plan. Leave
+	 * the signer and the witnessed transaction inside the channel manager.
+	 * A drain may only pay out of the current settled funding outpoint.
+	 */
+	previewForceClose(channelId: Buffer) {
+		const id = channelId.toString('hex');
+		const channel = this.channels.get(id);
+		if (!channel) return null;
+		const monitor = this.monitors.get(id);
+		const plan = channel.prepareForceClose(this.signerFor(channel, true), {
+			fundingSpendConfirmed: monitor?.isCommitmentConfirmed() ?? false,
+			fundingSpendReverifyPending: monitor?.isCommitmentReverifyPending() ?? false
+		});
+		if (!plan.ok || plan.spliceAdoption || plan.provisionalSpliceClose || plan.v2Adoption)
+			return null;
+		const state = channel.getFullState();
+		const tx = bitcoin.Transaction.fromBuffer(plan.commitmentTx);
+		const { type, commitmentNumber } = classifyCommitmentTx(tx, state);
+		if (type !== CommitmentType.OUR_COMMITMENT || tx.ins.length !== 1 || state.isLessor)
+			return null;
+		const local = classifyOutputs(tx, state, type, commitmentNumber)
+			.find(output => output.outputType === OutputType.TO_LOCAL);
+		if (!local) return null;
+		const csv = local.witnessScript && csvFromToLocalScript(local.witnessScript);
+		return {
+			fundingTxid: Buffer.from(tx.ins[0].hash).reverse().toString('hex'),
+			fundingOutputIndex: tx.ins[0].index,
+			commitmentTxid: tx.getId(),
+			vout: local.outputIndex,
+			script: tx.outs[local.outputIndex].script,
+			valueSats: Number(local.amount),
+			delayBlocks: csv ?? state.remoteConfig.toSelfDelay
+		};
 	}
 
 	/**
@@ -11568,6 +11608,7 @@ export class ChannelManager extends TypedEmitter<ChannelManagerEvents> {
 		feeRatePerVbyte: number
 	): void {
 		if (!isAnchorChannel(state.channelType)) return;
+		if (this.config.skipAnchorCpfp?.(channelId.toString('hex'))) return;
 		if (!this.fundingProvider?.selectFeeBumpInputs) return;
 		// channel.forceClose() emits the commitment as a BROADCAST_TX action.
 		const fc = actions.find(

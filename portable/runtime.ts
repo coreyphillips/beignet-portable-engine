@@ -24,6 +24,7 @@ import {
 	planPrimariesSync
 } from './primaries-record.cjs';
 import { channelizePause } from './channelize-pause.cjs';
+import { forceDrain } from './force-drain';
 import { drainCoordinator } from './drain.cjs';
 import { drainFence } from './drain-fence.cjs';
 import { closeNotStarted } from './drain-close-state.cjs';
@@ -224,6 +225,11 @@ export async function createPortableRuntime(options: any) {
 	);
 	const healthy = () => !!node && !nodeUnavailable() && node.getHealth().electrumConnected;
 	const drain = drainCoordinator({
+		force: forceDrain({
+			failure,
+			query: (method, params) =>
+				queryElectrum(options.socketFactory, options.electrum ?? record.electrum, method, params)
+		}),
 		lifecycle: () => drainGeneration,
 		operational: () => !closed && !stopPromise,
 		read: () => load('/wallet/drains.json', null),
@@ -948,6 +954,7 @@ export async function createPortableRuntime(options: any) {
 					recoveryAutoApply: recoveryImport.autoApply,
 					autoReconnect: true,
 					forwardingEnabled: false,
+					skipAnchorCpfp: (id: string) => drain.ownsForceClose(id),
 					newChannelsRefused: () => drain.blocksWallet()
 						? 'New funding is paused while this wallet is being emptied'
 						: options.nodeOptions?.newChannelsRefused?.() ?? null,
@@ -1322,6 +1329,8 @@ export async function createPortableRuntime(options: any) {
 			const index = channel.fundingOutputIndex ?? 0;
 			refreshFunding(channel.fundingTxid, index);
 			const known = fundingSeen.get(channel.fundingTxid);
+			if (known && channel.state === 'AWAITING_REESTABLISH' && drain.canForce(channel.channelId))
+				return { ...channel, fundingConfirmed: true, forceCloseAvailable: true };
 			// Absent means not yet known, which is not the same as unconfirmed.
 			return known === undefined
 				? channel
@@ -1470,7 +1479,7 @@ export async function createPortableRuntime(options: any) {
 			case 'POST /drain/quote':
 				return drain.quote(b);
 			case 'POST /drain/send':
-				return drain.send(b.requestId);
+				return drain.send(b.requestId, b.forceCloseChannelId);
 			case 'POST /drain/cancel':
 				return drain.cancel(b.requestId);
 			case 'GET /drain':

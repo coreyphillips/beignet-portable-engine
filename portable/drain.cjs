@@ -81,6 +81,7 @@ function drainCoordinator({
 	restoreReceive,
 	observe,
 	closeNotStarted,
+	force,
 	sweepDepth = () => 0,
 	lifecycle = () => 0,
 	operational = () => true,
@@ -141,6 +142,24 @@ function drainCoordinator({
 				!sats(row.amountSats) ||
 				!sats(row.feeSats) ||
 				!sats(row.debitSats) ||
+				(row.force !== undefined &&
+					(!row.channelId ||
+						!/^[a-f0-9]{64}$/.test(row.force?.commitmentTxid) ||
+						!/^[a-f0-9]{64}$/.test(row.force.scriptHash) ||
+						!sats(row.force.vout) ||
+						!sats(row.force.valueSats) ||
+						!sats(row.force.balanceSats) ||
+						!sats(row.force.claimFeeSats) ||
+						!sats(row.force.delayBlocks) ||
+						!row.force.delayBlocks ||
+						row.force.delayBlocks > 65535 ||
+						!sats(row.capacitySats) ||
+						!sats(row.force.confirmationHeight ?? 0) ||
+						!sats(row.force.feeCapSats) ||
+						(row.force.claim &&
+							(!/^[a-f0-9]{64}$/.test(row.force.claim.txid) ||
+								row.force.claim.vout !== 0 ||
+								!sats(row.force.claim.valueSats))))) ||
 				(row.fundsCommitted !== undefined &&
 					(typeof row.fundsCommitted !== 'boolean' ||
 						(row.fundsCommitted &&
@@ -235,9 +254,23 @@ function drainCoordinator({
 		closeFeeSats: row.close?.feeSats ?? 0,
 		sweepAmountSats: row.sweep?.amountSats ?? 0,
 		sweepFeeSats: row.sweep?.feeSats ?? 0,
-		txids: [row.close?.txid ?? signedClose(row), row.sweep?.txid].filter(
-			Boolean
-		),
+		...(row.force
+			? {
+					forceClose: {
+						channelId: row.channelId,
+						delayBlocks: row.force.delayBlocks,
+						confirmationHeight: row.force.confirmationHeight ?? 0,
+						claimConfirmed: !!row.force.claim
+					}
+			  }
+			: {}),
+		txids: [
+			row.close?.txid ?? signedClose(row),
+			row.sweep?.txid,
+			row.force?.claim?.txid,
+			(row.force?.started || row.force?.confirmationHeight) &&
+				row.force.commitmentTxid
+		].filter(Boolean),
 		createdAt: row.createdAt,
 		expiresAt: row.expiresAt,
 		...(row.startedAt !== undefined ? { startedAt: row.startedAt } : {}),
@@ -254,7 +287,7 @@ function drainCoordinator({
 				409
 			);
 	};
-	const snapshot = (owner) => {
+	const snapshot = (owner, forceId = owner?.force && owner.channelId) => {
 		checkLifecycle();
 		if (!available())
 			failure(
@@ -281,16 +314,33 @@ function drainCoordinator({
 			channels.length === 1 && configured.includes(channels[0].peerPubkey)
 				? channels[0].peerPubkey
 				: configured[0];
-		if (
-			!engine
-				.listPeers()
-				.some(
-					(entry) =>
-						entry.pubkey === peer &&
-						(entry.connected === true ||
-							['ready', 'connected'].includes(entry.state))
-				)
-		)
+		const connected = engine
+			.listPeers()
+			.some(
+				(entry) =>
+					entry.pubkey === peer &&
+					(entry.connected === true ||
+						['ready', 'connected'].includes(entry.state))
+			);
+		if (forceId) {
+			const home = channels[0];
+			if (
+				!force ||
+				connected ||
+				channels.length !== 1 ||
+				home.channelId !== forceId ||
+				home.state !== 'AWAITING_REESTABLISH' ||
+				home.preReestablishState !== 'NORMAL' ||
+				home.htlcCount !== 0 ||
+				!closeNotStarted(forceId) ||
+				!force.eligible(engine, home)
+			)
+				failure(
+					'DRAIN_UNAVAILABLE',
+					'Review again. Force close requires one settled channel with its primary offline',
+					409
+				);
+		} else if (!connected)
 			failure(
 				'PRIMARY_OFFLINE',
 				'Connect to your primary before emptying the wallet',
@@ -349,8 +399,8 @@ function drainCoordinator({
 		const channel = channels[0] ?? null;
 		if (
 			channel &&
-			(channel.state !== 'NORMAL' ||
-				channel.htlcUsable !== true ||
+			((!forceId &&
+				(channel.state !== 'NORMAL' || channel.htlcUsable !== true)) ||
 				channel.htlcCount > 0 ||
 				channel.pendingSpliceTxid ||
 				channel.payThroughSplice !== undefined ||
@@ -365,7 +415,9 @@ function drainCoordinator({
 		)
 			failure(
 				'DRAIN_BUSY',
-				'The home channel is not ready for a cooperative close',
+				forceId
+					? 'The home channel is not ready for a force close'
+					: 'The home channel is not ready for a cooperative close',
 				409
 			);
 		const coins = engine.listUtxos();
@@ -458,6 +510,56 @@ function drainCoordinator({
 		checkLifecycle();
 		return true;
 	};
+	// The monitor recovers to a wallet-owned output. Reserve and forward
+	// just that output under a separate, stable sweep identity. Persist
+	// the input before signing so a restart can resume even if it is frozen.
+	const recover = async (row) => {
+		const engine = node();
+		const terms = row.force;
+		if (!terms.claim) {
+			const height = terms.confirmationHeight ?? 0;
+			const claim = await force.findClaim(engine, terms);
+			checkLifecycle();
+			if (!claim) {
+				if (height !== terms.confirmationHeight) save(row);
+				return null;
+			}
+			terms.claim = claim;
+			save(row);
+		}
+		ready();
+		const claim = terms.claim;
+		const requestId = 'claim-' + row.requestId;
+		const prepared = await engine.prepareOnchainSweep({
+			requestId,
+			address: row.address,
+			satsPerVbyte: row.satsPerVbyte,
+			inputOutpoints: [{ txid: claim.txid, vout: claim.vout }],
+			debitSats: claim.valueSats,
+			maxFeeSats: terms.feeCapSats
+		});
+		checkLifecycle();
+		const sent = await engine.submitOnchainSweep(requestId);
+		checkLifecycle();
+		if (
+			sent.requestId !== requestId ||
+			sent.txid !== prepared.txid ||
+			sent.address !== row.address ||
+			!['submitted', 'confirmed'].includes(sent.status)
+		)
+			failure(
+				'DRAIN_SWEEP_MISMATCH',
+				'Could not verify the recovery payment',
+				503
+			);
+		return {
+			txid: sent.txid,
+			amountSats: sent.amountSats,
+			feeSats: terms.balanceSats - sent.amountSats,
+			confirmed: sent.status === 'confirmed',
+			depth: sweepDepth(sent.txid)
+		};
+	};
 	const reconcile = async (row) => {
 		checkLifecycle();
 		if (
@@ -467,7 +569,14 @@ function drainCoordinator({
 			return row;
 		const engine = node();
 		let sweepSubmitted = !row.coins.length;
-		if (row.channelId) {
+		if (row.force) {
+			const payout = await recover(row);
+			if (!payout) return row;
+			row.close = payout;
+			row.phase = row.coins.length ? 'sweeping' : 'pending';
+			recalculate(row);
+			save(row);
+		} else if (row.channelId) {
 			const payout = payoutFor(engine, row);
 			let seen;
 			try {
@@ -581,7 +690,36 @@ function drainCoordinator({
 				save(row);
 			}
 			if (row.phase === 'closing') {
-				if (closeNotStarted(row.channelId) === true) {
+				if (row.force && !row.force.started && closeNotStarted(row.channelId)) {
+					if (now() > row.expiresAt)
+						failure(
+							'DRAIN_REVIEW_EXPIRED',
+							'Review the force close again',
+							409
+						);
+					await force.funding(row);
+					const current = snapshot(row);
+					unchanged(row, current, true);
+					if (now() > row.expiresAt)
+						failure(
+							'DRAIN_REVIEW_EXPIRED',
+							'Review the force close again',
+							409
+						);
+					const result = force.start(
+						current.engine,
+						current.channel,
+						row.force
+					);
+					if (!result.ok || result.commitmentTxid !== row.force.commitmentTxid)
+						failure(
+							'CLOSE_UNAVAILABLE',
+							'Could not verify the force close',
+							409
+						);
+					row.force.started = true;
+					save(row);
+				} else if (!row.force && closeNotStarted(row.channelId) === true) {
 					unchanged(row, snapshot(row), true);
 					const result = await node().closeChannel(
 						row.channelId,
@@ -600,8 +738,22 @@ function drainCoordinator({
 		} catch (error) {
 			// An exception or missing txid cannot prove that shutdown was unsent.
 			// Only the engine's authoritative channel state can release this phase.
-			if (row.phase === 'closing' && closeNotStarted(row.channelId) === true)
+			if (
+				row.phase === 'closing' &&
+				!row.force?.started &&
+				closeNotStarted(row.channelId) === true
+			)
 				row.phase = 'preparing';
+			// A refused manual close must not become a standing instruction.
+			// Only unwind before broadcast, with the original channel intact.
+			if (
+				row.force &&
+				row.phase === 'preparing' &&
+				closeNotStarted(row.channelId) === true
+			) {
+				await cancel(row);
+				throw error;
+			}
 			row.error = String(error.message ?? error).slice(0, 300);
 			save(row);
 			throw error;
@@ -615,7 +767,9 @@ function drainCoordinator({
 		if (!['review', 'preparing', 'cancelling'].includes(row.phase))
 			failure(
 				'DRAIN_ALREADY_COMMITTED',
-				'The cooperative close may have started. Keep waiting for its outcome',
+				row.force
+					? 'The force close may have started. Keep waiting for its outcome'
+					: 'The cooperative close may have started. Keep waiting for its outcome',
 				409
 			);
 		row.phase = 'cancelling';
@@ -631,6 +785,20 @@ function drainCoordinator({
 
 	return {
 		available,
+		canForce: (id) => {
+			try {
+				return !!id && !active() && !!snapshot(null, id).channel;
+			} catch {
+				return false;
+			}
+		},
+		ownsForceClose: (id) =>
+			records().some(
+				(row) =>
+					row.force &&
+					row.channelId === id &&
+					(ACTIVE.has(row.phase) || row.phase === 'completed')
+			),
 		blocksWallet: () => records().some(needsHold),
 		active: () => {
 			const row = active();
@@ -654,7 +822,11 @@ function drainCoordinator({
 					(entry) => entry.requestId === input.requestId
 				);
 				if (existing) {
-					if (existing.address !== input.address)
+					if (
+						existing.address !== input.address ||
+						(existing.force ? existing.channelId : undefined) !==
+							input.forceCloseChannelId
+					)
 						failure(
 							'REQUEST_ID_CONFLICT',
 							'This drain requestId already names another destination',
@@ -662,7 +834,18 @@ function drainCoordinator({
 						);
 					return publicInfo(existing);
 				}
-				const initial = snapshot();
+				// Recovery sweeps use a separate identity from the reviewed loose coins.
+				if (input.requestId.startsWith('claim-'))
+					failure('INVALID_PARAMS', 'Reserved drain requestId');
+				const forceId = input.forceCloseChannelId;
+				if (
+					forceId !== undefined &&
+					(typeof forceId !== 'string' ||
+						!/^[a-f0-9]{64}$/.test(forceId) ||
+						input.requestId.length > 122)
+				)
+					failure('INVALID_PARAMS', 'Select a channel to force close');
+				const initial = snapshot(null, forceId);
 				const fees = await initial.engine.getFeeEstimates();
 				const rate = fees.normal;
 				if (!Number.isFinite(rate) || rate <= 0)
@@ -671,7 +854,14 @@ function drainCoordinator({
 						'A current network fee estimate is required',
 						409
 					);
-				const close = initial.channel
+				const close = forceId
+					? await force.quote(
+							initial.engine,
+							initial.channel,
+							input.address,
+							rate
+					  )
+					: initial.channel
 					? await initial.engine.closeQuote(
 							initial.channel.channelId,
 							input.address,
@@ -713,6 +903,9 @@ function drainCoordinator({
 					primary: initial.peer,
 					channelId: initial.channel?.channelId ?? null,
 					channelIdentity: channelIdentity(initial.channel),
+					...(close?.force
+						? { force: close.force, capacitySats: initial.channel.capacitySats }
+						: {}),
 					fundingTxid: initial.channel?.fundingTxid ?? null,
 					fundingOutputIndex: initial.channel?.fundingOutputIndex ?? null,
 					coins: initial.coins,
@@ -732,25 +925,31 @@ function drainCoordinator({
 					createdAt: now(),
 					expiresAt: now() + 120_000
 				};
-				unchanged(row, snapshot());
+				unchanged(row, snapshot(null, forceId));
 				recalculate(row);
 				save(row);
 				return publicInfo(row);
 			}),
-		send: (id) =>
+		send: (id, forceId) =>
 			locked(async () => {
 				const row = find(id);
 				if (row.phase === 'completed') return publicInfo(await reconcile(row));
 				if (row.phase === 'cancelled') return publicInfo(row);
 				otherActive(id);
 				if (row.phase === 'review') {
+					if ((row.force ? row.channelId : undefined) !== forceId)
+						failure(
+							'DRAIN_REVIEW_EXPIRED',
+							'Confirm the reviewed close method',
+							409
+						);
 					if (now() > row.expiresAt)
 						failure(
 							'DRAIN_REVIEW_EXPIRED',
 							'The wallet drain review expired',
 							409
 						);
-					unchanged(row, snapshot(), true);
+					unchanged(row, snapshot(null, forceId), true);
 					row.phase = 'preparing';
 					row.startedAt = now();
 					save(row);

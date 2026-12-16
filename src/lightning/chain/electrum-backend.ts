@@ -600,8 +600,20 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	}
 
 	async broadcastTransaction(rawTxHex: string): Promise<string> {
+		// A restored channel can rebroadcast before the first subscription.
+		// Join the configured connection and never revive a stopped wallet.
+		const source = this.electrum;
+		if (source.isDisconnected) throw new Error('Wallet disconnected');
+		if (source.connectedToElectrum === false) {
+			const connection = await this.withTimeout(
+				source.connectToElectrum({}),
+				'broadcastConnect'
+			);
+			if (connection.isErr() || source.isDisconnected || source !== this.electrum)
+				throw new Error('Wallet connection unavailable');
+		}
 		const result = await this.withTimeout(
-			this.electrum.broadcastTransaction({
+			source.broadcastTransaction({
 				rawTx: rawTxHex,
 				subscribeToOutputAddress: false
 			}),

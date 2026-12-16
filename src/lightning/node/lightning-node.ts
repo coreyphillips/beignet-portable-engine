@@ -2123,6 +2123,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// crash hand the index out a second time.
 			onChannelIndexAllocated: (channelIndex: number): void =>
 				this.recordChannelIndexAllocation(channelIndex),
+			skipAnchorCpfp: config.skipAnchorCpfp,
 			newChannelsRefused: config.newChannelsRefused,
 			signerFactory: config.signerFactory,
 			// Recovery 5.8: in quorum mode this holds a batch's remaining
@@ -30508,7 +30509,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * with a fee estimator never force-closes at a fee a routine mempool spike would
 	 * strand (H2), while nodes without one behave exactly as before.
 	 */
-	private resolveForceCloseFeeRatePerVbyte(): number {
+	resolveForceCloseFeeRatePerVbyte(): number {
 		const live = this.feeAdvisor.getCurrentRate();
 		if (live <= 0) return FORCE_CLOSE_DEFAULT_SAT_PER_VBYTE;
 		return Math.max(

@@ -781,6 +781,8 @@ export interface INodeConfig {
 	 * opens at a nonzero height. Unset, opens are never fenced.
 	 */
 	newChannelsRefused?: () => string | null;
+	/** A reviewed drain may not spend additional wallet coins on an anchor. */
+	skipAnchorCpfp?: (channelId: string) => boolean;
 	/** Per-peer rate limit config */
 	rateLimitConfig?: {
 		/** HTLCs per second per peer (default 30). */
