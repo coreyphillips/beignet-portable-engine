@@ -96,7 +96,7 @@
     "@types/node": "22.18.0",
     "esbuild": "0.25.9",
     "typescript": "5.9.2",
-    "ws": "8.21.3"
+    "ws": "8.23.3"
   },
   "private": true,
   "module": "dist/portable.mjs"
