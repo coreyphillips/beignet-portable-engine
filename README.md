@@ -67,6 +67,12 @@ The relay handshake sends protocols `beignet.v1` and `auth.<raw-base64url-token>
 
 Address sends durably record a request ID before dispatch. Retrying the same ID does not resubmit. Accepted splices remain pending until chain evidence proves the transaction spends the recorded prior funding outpoint and pays the requested destination and amount. A positive matching Electrum history height marks completion. Missing evidence remains pending/uncertain; a channel balance change alone never proves a payment.
 
+## Unified payment requests
+
+`GET /api/config` reports `directFundingPaymentGuardAvailable: true`. When a request contains both a Lightning invoice and a direct funding envelope, include the decoded invoice's `paymentHash` in `POST /direct-funding/send`. The runtime refuses a direct funding if the invoice is paid or can still settle. It also checks `/invoice/pay-safe` and `/invoice/pay-all` against the funding journal. A pending, uncertain or completed funding blocks the matching invoice with `DUPLICATE_PAYMENT`. Other invoices remain independent. The envelope's receipt hash is separate from the invoice hash, so older submissions saved without this association cannot protect the invoice.
+
+The runtime saves the wallet's request ID before dispatch. If saving the engine's answer fails, the caller gets `RESULT_UNCERTAIN`. Reopen the wallet and check Activity. The runtime matches the envelope request ID against the engine's durable payment records without resubmitting the payment. An unknown outcome can still settle. Do not pay the invoice or the fallback address while it remains unresolved.
+
 ## Send max and reserve waivers
 
 The embedded wallet advertises and accepts the optional zero-reserve feature. It never waives the primary's reserve. A supporting primary must explicitly grant a waiver when a new private channel opens; existing channels retain their original terms. `GET /channels` exposes both waiver directions and reserve amounts. `GET /liquidity` and each channel report `maxSendableSats` separately from the unchanged balance figures.

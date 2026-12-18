@@ -66,6 +66,16 @@ test('only one runtime owns an engine realm until successful shutdown', async ()
 	await second.close();
 });
 
+test('both portable bundles advertise guarded direct funding', async () => {
+	for (const createRuntime of [createPortableRuntime, (await import('../dist/portable.mjs')).createPortableRuntime]) {
+		const runtime = await createRuntime(options(memory()));
+		try {
+			const config = await runtime.request({ path: '/api/config' });
+			assert.equal(config.directFundingPaymentGuardAvailable, true);
+		} finally { await runtime.close(); }
+	}
+});
+
 test('explicit backup works while offline and ordinary records never expose the phrase', async () => {
 	const volume = memory();
 	const mnemonic =
