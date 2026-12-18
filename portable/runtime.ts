@@ -1,6 +1,7 @@
 import { OfflineReceive } from './offline-receive';
 import { explainNoRoute } from './no-route';
 import { BeignetNode } from '../src/cli/beignet-node';
+import { decodeRequestEnvelope } from '../src/lightning/direct-funding/envelope';
 import { generateMnemonic, validateMnemonic } from 'bip39';
 import { Buffer } from 'buffer';
 import { configure, release } from './state';
@@ -189,7 +190,7 @@ export async function createPortableRuntime(options: any) {
 	// Channelize backoff after a failed pass, and a hold while this wallet is
 	// itself paying a direct funding, so the two never contend for one coin.
 	let channelizeRetryAt = 0;
-	let directFundingInFlight = 0;
+	const directFundingInFlight = new Set<string>();
 	// Boot timings (phase engine-perf) for the client's diagnostic hook;
 	// nothing is timed or listened to without one.
 	const enginePerf = engineDiagnostics({ onDiagnostic: options.onDiagnostic });
@@ -244,7 +245,7 @@ export async function createPortableRuntime(options: any) {
 		busy: () => {
 			const engine = node?.getNode();
 			const requests = engine?.getDirectFundingRequests();
-			return busy || !!setupRunning || directFundingInFlight > 0 ||
+			return busy || !!setupRunning || directFundingInFlight.size > 0 ||
 				mutations.pending() > 0 ||
 				(engine?.getDirectFundingReceiver()?.inflightCount() ?? 0) > 0 ||
 				(requests?.activeFundings().length ?? 0) > 0 ||
@@ -870,7 +871,7 @@ export async function createPortableRuntime(options: any) {
 			channelizeHold.status().paused ||
 			drain.blocksWallet() ||
 			busy ||
-			directFundingInFlight > 0
+			directFundingInFlight.size > 0
 		)
 			return null;
 		// Funds move toward the primary a receive would go to, once that
@@ -1353,22 +1354,52 @@ export async function createPortableRuntime(options: any) {
 					  status === 'OFFERED'
 					? 'failed'
 					: null;
+	// A direct funding and the Lightning invoice in one URI have independent
+	// hashes. Persist their association before sending so the other payment
+	// path stays blocked after a restart, even if the final write failed.
+	const fundingForInvoice = (hash: string) =>
+		activity.some((row) => row.method === 'direct-funding' &&
+			row.lightningPaymentHash === hash && row.status !== 'failed');
+	// The engine journals by envelope request ID. The offer ID can repeat
+	// when a refused attempt releases a coin to a new request of equal size.
+	const fundingRecordOf = (
+		fundings: ReturnType<BeignetNode['listDirectFundingPayments']>,
+		row: any
+	) => {
+		if (!row.envelope && row.offerId) {
+			const matches = fundings.filter((f) => f.offerId === row.offerId);
+			return matches.length === 1 ? matches[0] : undefined;
+		}
+		try {
+			const id = decodeRequestEnvelope(row.envelope).requestId.toString('hex');
+			return fundings.find((f) => f.requestId === id);
+		} catch {
+			// A damaged envelope cannot reliably identify the payment.
+			return undefined;
+		}
+	};
 	const reconcileActivity = async () => {
 		if (!node || reconciling || durabilityFailed || recoveryHold()) return;
 		reconciling = true;
 		try {
 			let changed = false;
 			const channels = node.listChannels();
-			let fundings: any[] | undefined;
+			let fundings: ReturnType<BeignetNode['listDirectFundingPayments']> | undefined;
 			for (const row of activity) {
 				if (!['pending', 'uncertain'].includes(row.status)) continue;
 				if (row.method === 'direct-funding') {
 					// A direct funding pays into the recipient's channel, so there
 					// is no output at an address to look for. The engine keeps its
 					// own durable record of the attempt; its state is the truth.
+					// CREATED and OFFERED can still progress while the call is out.
+					if (directFundingInFlight.has(row.requestId)) continue;
 					fundings ??= node.listDirectFundingPayments();
-					const rec = fundings.find((f) => f.offerId === row.offerId);
+					const rec = fundingRecordOf(fundings, row);
 					if (!rec) continue;
+					if (!row.offerId && rec.offerId) {
+						row.offerId = rec.offerId;
+						changed = true;
+					}
 					const next = directFundingStatus(rec.status);
 					if (rec.fundingTxid && !row.txid) {
 						row.txid = rec.fundingTxid;
@@ -1466,6 +1497,12 @@ export async function createPortableRuntime(options: any) {
 			};
 		const b = body ?? {};
 		const q = url.searchParams;
+		// Check the invoice itself after any graph wait and immediately before
+		// dispatch. Both normal and pay-all sends must respect a prior funding.
+		if ((route === 'POST /invoice/pay-safe' || route === 'POST /invoice/pay-all') &&
+			activity.some((row) => row.lightningPaymentHash) &&
+			fundingForInvoice(n.decodeInvoice(b.bolt11).paymentHash.toLowerCase()))
+			failure('DUPLICATE_PAYMENT', 'This request has already been submitted for direct funding', 409);
 		const sendRoute = sendRoutes({ node: n, channelsWithFunding, failure })[route];
 		if (sendRoute) return sendRoute(b, q);
 		const primariesRoute = primariesRoutes({
@@ -1787,6 +1824,17 @@ export async function createPortableRuntime(options: any) {
 						fundingTxid: existing.txid
 					};
 				}
+				// The node checks live HTLCs as well as the payment record. Even
+				// a failed payment can have an HTLC that may still settle.
+				if (b.paymentHash !== undefined &&
+					(typeof b.paymentHash !== 'string' || !/^[0-9a-f]{64}$/i.test(b.paymentHash)))
+					failure('INVALID_PARAMS', 'A 32-byte hexadecimal payment hash is required');
+				const lightningPaymentHash: string | undefined = b.paymentHash?.toLowerCase();
+				if (lightningPaymentHash) {
+					if (n.paymentOutcome(lightningPaymentHash) !== 'gone' ||
+						fundingForInvoice(lightningPaymentHash))
+						failure('DUPLICATE_PAYMENT', 'This invoice is paid or still in progress', 409);
+				}
 				const headroom = Number.isSafeInteger(b.feeHeadroomSats)
 					? b.feeHeadroomSats
 					: 1000;
@@ -1809,23 +1857,26 @@ export async function createPortableRuntime(options: any) {
 					createdAt: Date.now(),
 					address: typeof b.address === 'string' ? b.address : undefined,
 					envelope: b.request,
+					lightningPaymentHash,
 					description: String(b.description ?? '').slice(0, 300),
 					statusNote: 'Direct funding submitted.'
 				};
 				activity.push(row);
 				try {
 					save('/wallet/activity.json', activity);
-				} catch (error) {
+				} catch {
 					activity.pop();
-					throw error;
+					failure('PERSISTENCE_ERROR', 'The wallet could not save the direct funding');
 				}
-				directFundingInFlight += 1;
+				directFundingInFlight.add(row.requestId);
+				let answered = false;
 				try {
 					const result = await n.sendDirectFunding({
 						request: b.request,
 						...(b.amountSats !== undefined ? { amountSats: b.amountSats } : {}),
 						feeHeadroomSats: headroom
 					});
+					answered = true;
 					row.offerId = result.offerId;
 					if (result.fundingTxid) {
 						row.txid = result.fundingTxid;
@@ -1844,15 +1895,21 @@ export async function createPortableRuntime(options: any) {
 					save('/wallet/activity.json', activity);
 					return { ...result, operationId: row.id, status: row.status };
 				} catch (error: any) {
-					// The engine rejects only before the witness leaves, so a throw
-					// means nothing of ours was spent. Say so and pass the refusal
-					// on with its code intact.
-					row.status = 'failed';
-					row.statusNote = String(error?.message ?? 'Direct funding refused');
-					save('/wallet/activity.json', activity);
-					throw error;
+					// A coded engine refusal precedes signing. An error saving its
+					// answer can follow signing, even when storage has an error code.
+					if (!answered && error?.code && error.code !== 'RESULT_UNCERTAIN') {
+						row.status = 'failed';
+						row.statusNote = String(error?.message ?? 'Direct funding refused');
+						try {
+							save('/wallet/activity.json', activity);
+						} catch {
+							// A failed write fences the runtime. Preserve the refusal.
+						}
+						throw error;
+					}
+					failure('RESULT_UNCERTAIN', 'Check Activity after reopening the wallet to verify this direct funding');
 				} finally {
-					directFundingInFlight -= 1;
+					directFundingInFlight.delete(row.requestId);
 				}
 			}
 			default:
@@ -1875,6 +1932,7 @@ export async function createPortableRuntime(options: any) {
 		if (path === '/api/config' && method === 'GET')
 			return {
 				lfbwAvailable: true,
+				directFundingPaymentGuardAvailable: true,
 				defaultPrimaryNode: DEFAULT_PRIMARY,
 				defaultNetwork: record?.network ?? 'mainnet',
 				defaultElectrum: options.electrum ?? record?.electrum ?? null,
@@ -2002,7 +2060,7 @@ export async function createPortableRuntime(options: any) {
 				await reconcileActivity();
 				await syncDrain().catch(() => {});
 				return clone(
-					[...drainActivity(), ...activity.map((row) => ({
+					[...drainActivity(), ...activity.map(({ lightningPaymentHash: _, ...row }) => ({
 						...row,
 						title:
 							row.status === 'completed'
