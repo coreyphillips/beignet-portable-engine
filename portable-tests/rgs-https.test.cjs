@@ -79,14 +79,16 @@ test('the timeout aborts the fetch and rejects once', () =>
 		() => assert.rejects(download('https://x/snapshot/0', 20), /timed out/)
 	));
 
-test('only the snapshot download gets fetch; every other https import still fails', () => {
+test('only the snapshot download and guardian client get fetch; every other http/https import still fails', () => {
 	const meta = JSON.parse(fs.readFileSync(path.join(__dirname, '../dist/meta.json'), 'utf8'));
 	const users = {};
 	for (const [file, input] of Object.entries(meta.inputs))
 		for (const imported of input.imports || [])
-			if (/portable\/(rgs-https|unsupported)\.ts$/.test(imported.path))
+			if (/portable\/(rgs-https|guardian-http|unsupported)\.ts$/.test(imported.path))
 				(users[imported.path] ||= new Set()).add(file);
 	assert.deepEqual([...(users['portable/rgs-https.ts'] || [])], ['src/lightning/gossip/rapid-sync.ts']);
-	assert.ok(users['portable/unsupported.ts'].has('src/lightning/recovery/guardian-client.ts'));
+	assert.deepEqual([...(users['portable/guardian-http.ts'] || [])], ['src/lightning/recovery/guardian-client.ts']);
+	assert.ok(!users['portable/unsupported.ts']?.has('src/lightning/recovery/guardian-client.ts'));
+	assert.ok(users['portable/unsupported.ts']?.has('src/lightning/recovery/guardian-http.ts'));
 	assert.throws(() => https.request('https://x'), /unavailable in an embedded wallet/);
 });

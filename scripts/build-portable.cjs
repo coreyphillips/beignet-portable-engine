@@ -11,7 +11,6 @@ const aliases = {
 	net: 'net',
 	tls: 'tls',
 	dns: 'unsupported',
-	http: 'unsupported',
 	os: 'unsupported',
 	zlib: 'zlib',
 	'better-sqlite3': 'better-sqlite3'
@@ -20,22 +19,26 @@ for (const k in aliases)
 	aliases[k] = path.resolve('portable', aliases[k] + '.ts');
 aliases.path = require.resolve('path-browserify');
 aliases.stream = require.resolve('stream-browserify');
-// `https` resolves per importer: the Rapid Gossip Sync download gets a
-// fetch-backed get (portable/rgs-https.ts), and every other importer keeps
-// the explicit failure, so no other HTTPS client is quietly switched on.
+// `http` and `https` resolve per importer: Rapid Gossip Sync gets the
+// fetch-backed GET shim (portable/rgs-https.ts), the Recovery Protocol
+// guardian client gets the fetch-backed request shim (portable/guardian-http.ts),
+// and every other importer keeps the explicit failure.
 const RGS_IMPORTER = path.resolve('src/lightning/gossip/rapid-sync.ts');
+const GUARDIAN_IMPORTER = path.resolve('src/lightning/recovery/guardian-client.ts');
 const httpsPerImporter = {
 	name: 'https-per-importer',
 	setup(build) {
 		build.onResolve({ filter: /(?:^|\/)iroh-node$/ }, () => ({ path: path.resolve('portable/iroh-node.ts') }));
-		build.onResolve({ filter: /^https$/ }, (args) => ({
-			path: path.resolve(
-				'portable',
-				path.resolve(args.importer) === RGS_IMPORTER
-					? 'rgs-https.ts'
-					: 'unsupported.ts'
-			)
-		}));
+		build.onResolve({ filter: /^https?$/ }, (args) => {
+			const importer = path.resolve(args.importer);
+			if (args.path === 'https' && importer === RGS_IMPORTER) {
+				return { path: path.resolve('portable', 'rgs-https.ts') };
+			}
+			if (importer === GUARDIAN_IMPORTER) {
+				return { path: path.resolve('portable', 'guardian-http.ts') };
+			}
+			return { path: path.resolve('portable', 'unsupported.ts') };
+		});
 	}
 };
 (async () => {
