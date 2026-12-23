@@ -175,7 +175,7 @@ async function createFixture({ restorePendingOnQuorum = false } = {}) {
 					retired: 3
 				};
 			},
-			getStaticChannelBackup: () => 'beignet-scb-v1:AAAA',
+			exportStaticChannelBackup: () => ({ encoded: 'beignet-scb-v1:AAAA', channelCount: 1, path: '' }),
 			restoreFromScb: async (encoded) => ({ recovering: [encoded], skipped: [] }),
 			getFforReceiveService: () => ({ receipts: async () => {} }),
 			fforEpochs: () => [],
@@ -305,6 +305,38 @@ test('capsule-discovered guardians can be adopted during recovery hold and resto
 		assert.equal(f.optionsSeen[1].recoveryGuardians[0].auth.token, 'secret-1');
 		assert.equal(f.node.restorePending, true);
 
+		const exported = await f.runtime.request({
+			method: 'GET',
+			path: `/api/wallets/${walletId}/recovery/export`
+		});
+		assert.equal(exported.mode, 'quorum');
+		assert.equal(exported.guardians[0].auth.token, 'secret-1');
+
+		// Sticky quorum and pinned guardians refuse non-rotation changes.
+		await assert.rejects(
+			f.runtime.request({
+				method: 'POST',
+				path: `/api/wallets/${walletId}/recovery`,
+				body: { recoveryMode: 'peer-storage' }
+			}),
+			(err) => err.code === 'RECOVERY_QUORUM_STICKY'
+		);
+		await assert.rejects(
+			f.runtime.request({
+				method: 'POST',
+				path: `/api/wallets/${walletId}/recovery`,
+				body: {
+					recoveryMode: 'quorum',
+					recoveryGuardians: [
+						`${'11'.repeat(32)}@https://next1.example`,
+						`${'22'.repeat(32)}@https://next2.example`,
+						`${'33'.repeat(32)}@https://next3.example`
+					]
+				}
+			}),
+			(err) => err.code === 'GUARDIANS_PINNED'
+		);
+
 		// Confirm guardian takeover restore -> activates live node without force-closing channels.
 		await assert.rejects(
 			f.runtime.request({
@@ -351,7 +383,129 @@ test('capsule-discovered guardians can be adopted during recovery hold and resto
 			path: `/wallets/${walletId}/api/backup/scb`
 		});
 		assert.equal(scb.encoded, 'beignet-scb-v1:AAAA');
+		assert.equal(scb.channelCount, 1);
 	} finally {
 		await f.runtime.close();
+	}
+});
+
+test('failed guardian enrollment rolls back recovery config and restarts in previous mode', async () => {
+	const f = await createFixture();
+	try {
+		const created = await f.runtime.request({
+			method: 'POST',
+			path: '/api/wallets/import',
+			body: {
+				mnemonic: PHRASE,
+				network: 'regtest',
+				recoveryAutoApply: true,
+				lfbw: { primaryUri: `${PK}@fixture.example:9735` }
+			}
+		});
+		const walletId = created.record.id;
+
+		// Clearing recoveryAutoApply exits peer-storage pending hold cleanly.
+		const cleared = await f.runtime.request({
+			method: 'POST',
+			path: `/api/wallets/${walletId}/recovery`,
+			body: { recoveryMode: 'peer-storage', recoveryAutoApply: false }
+		});
+		assert.equal(cleared.recovery.autoApply, false);
+		const statusAfterClear = await f.runtime.request({
+			method: 'GET',
+			path: `/wallets/${walletId}/api/recovery/status`
+		});
+		assert.equal(statusAfterClear.importPending, false);
+	} finally {
+		await f.runtime.close();
+	}
+});
+
+test('unreachable guardians during mode switch restore the previous working wallet', async () => {
+	const volume = memory();
+	const seenModes = [];
+	const control = {
+		verified: 0,
+		create: async (opts) => {
+			seenModes.push(opts.recoveryMode);
+			if (opts.recoveryMode === 'quorum') {
+				throw Object.assign(new Error('only 0 of 3 guardians answered'), {
+					code: 'RECOVERY_UNAVAILABLE'
+				});
+			}
+			const node = new EventEmitter();
+			Object.assign(node, {
+				restorePending: false,
+				getRecoverySurfaceStatus: () => ({
+					mode: opts.recoveryMode || 'peer-storage',
+					state: 'running',
+					autoApply: { enabled: false, phase: 'idle' },
+					node: { gate: 'confirmed', fenced: false, channels: [] }
+				}),
+				getStorage: () => ({ loadAllChannels: () => [] }),
+				getNode: () => ({ getPeerManager: () => ({ setAppBackgrounded: () => {} }) }),
+				getHealth: () => ({ electrumConnected: true }),
+				getInfo: () => ({ nodeId: PK, blockHeight: 100 }),
+				waitForInitialSync: async () => {},
+				listChannels: () => [],
+				listPeers: () => [],
+				listPrimaries: () => ({ primaries: [], fillThresholdSat: null, receiveTarget: null }),
+				addPrimary: () => {},
+				getBalance: () => ({ onchain: 0, lightning: 0 }),
+				listUtxos: () => [],
+				addTrustedPeer: () => {},
+				removeTrustedPeer: () => {},
+				configureDirectFunding: () => {},
+				connectPeer: async () => {},
+				disconnectPeer: () => {},
+				getFforReceiveService: () => ({ receipts: async () => {} }),
+				fforEpochs: () => [],
+				gracefulShutdown: async () => {},
+				destroy: async () => {}
+			});
+			return node;
+		}
+	};
+	const mod = { exports: {} };
+	new Function('module', 'exports', 'require', 'fixture', await compiled)(
+		mod,
+		mod.exports,
+		require,
+		control
+	);
+	const runtime = await mod.exports.createPortableRuntime({
+		volume,
+		electrum,
+		databaseFactory: () => { throw new Error('unexpected'); },
+		socketFactory: () => { throw new Error('unexpected'); }
+	});
+	try {
+		const created = await runtime.request({
+			method: 'POST',
+			path: '/api/wallets/import',
+			body: {
+				mnemonic: PHRASE,
+				network: 'regtest',
+				lfbw: { primaryUri: `${PK}@fixture.example:9735` }
+			}
+		});
+		const walletId = created.record.id;
+		await assert.rejects(
+			runtime.request({
+				method: 'POST',
+				path: `/api/wallets/${walletId}/recovery`,
+				body: { recoveryMode: 'quorum', recoveryGuardians: GUARDIANS }
+			}),
+			(err) => err.code === 'RECOVERY_UNAVAILABLE'
+		);
+		const status = await runtime.request({
+			method: 'GET',
+			path: `/wallets/${walletId}/api/recovery/status`
+		});
+		assert.equal(status.mode, 'peer-storage');
+		assert.equal(status.state, 'running');
+		assert.deepEqual(seenModes, ['peer-storage', 'quorum', 'peer-storage']);
+	} finally {
+		await runtime.close();
 	}
 });

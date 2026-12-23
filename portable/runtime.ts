@@ -1473,7 +1473,8 @@ export async function createPortableRuntime(options: any) {
 				failure('CONFIRM_REQUIRED', 'Confirm rotating the guardian set.', 400);
 			const next = normalizeRecoveryConfig(
 				{ recoveryMode: recoveryConfig.mode, recoveryGuardians: body?.guardians },
-				recoveryConfig
+				recoveryConfig,
+				{ allowReplaceGuardians: true }
 			);
 			const result = await n.rotateGuardians(next.guardians);
 			recoveryConfig = next;
@@ -1481,7 +1482,7 @@ export async function createPortableRuntime(options: any) {
 			return result;
 		}
 		if (route === 'GET /backup/scb') {
-			return { encoded: n.getStaticChannelBackup() };
+			return n.exportStaticChannelBackup();
 		}
 		if (route === 'POST /restore/scb') {
 			if (body?.confirm !== true)
@@ -2081,31 +2082,49 @@ export async function createPortableRuntime(options: any) {
 			}
 			if (action === '/start' && method === 'POST') return start();
 			if (action === '/stop' && method === 'POST') return stop();
-			if (action === '/recovery' && method === 'POST') {
-				const nextRecovery = normalizeRecoveryConfig(body ?? {}, recoveryConfig);
-				const previousRecovery = recoveryConfig;
+			if (action === '/recovery/export' && method === 'GET') {
+				return clone(recoveryConfig);
+			}
+			const applyRecoveryUpdate = async (input: any, allowRename = false) => {
+				const nextRecovery = normalizeRecoveryConfig(input ?? {}, recoveryConfig);
+				const previousRecovery = clone(recoveryConfig);
 				const previousImport = { ...recoveryImport };
+				const previousName = record.name;
+				const wasRunning = !!node;
 				recoveryConfig = nextRecovery;
 				if (nextRecovery.mode !== 'peer-storage') {
 					recoveryImport.autoApply = false;
 					recoveryImport.complete = false;
-				} else if (body?.recoveryAutoApply !== undefined) {
+				} else if (input?.recoveryAutoApply !== undefined) {
 					recoveryImport.autoApply = nextRecovery.autoApply === true;
 					if (!recoveryImport.autoApply) recoveryImport.complete = false;
 				}
+				if (allowRename && input?.name) record.name = input.name;
 				try {
 					persist();
+					if (wasRunning) {
+						await stop();
+						return await start();
+					}
+					return publicRecord();
 				} catch (error) {
 					recoveryConfig = previousRecovery;
 					recoveryImport.autoApply = previousImport.autoApply;
 					recoveryImport.complete = previousImport.complete;
+					record.name = previousName;
+					try {
+						persist();
+					} catch {}
+					if (wasRunning && !node) {
+						try {
+							await start();
+						} catch {}
+					}
 					throw error;
 				}
-				if (node) {
-					await stop();
-					return start();
-				}
-				return publicRecord();
+			};
+			if (action === '/recovery' && method === 'POST') {
+				return applyRecoveryUpdate(body, false);
 			}
 			if (
 				!action &&
@@ -2117,22 +2136,7 @@ export async function createPortableRuntime(options: any) {
 				body.primaryNodeUri === undefined &&
 				body.primaryUri === undefined
 			) {
-				const nextRecovery = normalizeRecoveryConfig(body, recoveryConfig);
-				recoveryConfig = nextRecovery;
-				if (nextRecovery.mode !== 'peer-storage') {
-					recoveryImport.autoApply = false;
-					recoveryImport.complete = false;
-				} else if (body.recoveryAutoApply !== undefined) {
-					recoveryImport.autoApply = nextRecovery.autoApply === true;
-					if (!recoveryImport.autoApply) recoveryImport.complete = false;
-				}
-				if (body.name) record.name = body.name;
-				persist();
-				if (node) {
-					await stop();
-					return start();
-				}
-				return publicRecord();
+				return applyRecoveryUpdate(body, true);
 			}
 			if (method !== 'GET') requireRecoveryReady();
 			if (

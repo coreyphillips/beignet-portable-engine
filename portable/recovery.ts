@@ -131,13 +131,35 @@ export function validateGuardianSet(list: unknown): GuardianConfigEntry[] {
 	return entries;
 }
 
+function sameGuardianSet(a: GuardianConfigEntry[], b: GuardianConfigEntry[]): boolean {
+	if (a.length !== b.length) return false;
+	const key = (g: GuardianConfigEntry) => `${g.guardianId}@${g.url}`;
+	const left = a.map(key).sort();
+	const right = b.map(key).sort();
+	return left.every((entry, idx) => entry === right[idx]);
+}
+
+function mergeExistingGuardianAuth(
+	incoming: GuardianConfigEntry[],
+	existing?: GuardianConfigEntry[]
+): GuardianConfigEntry[] {
+	if (!existing || existing.length === 0) return incoming;
+	const byKey = new Map(existing.map((g) => [`${g.guardianId}@${g.url}`, g]));
+	return incoming.map((entry) => {
+		if (entry.auth !== undefined) return entry;
+		const match = byKey.get(`${entry.guardianId}@${entry.url}`);
+		return match?.auth !== undefined ? { ...entry, auth: { ...match.auth } } : entry;
+	});
+}
+
 export function normalizeRecoveryConfig(
 	input: {
 		recoveryMode?: unknown;
 		recoveryGuardians?: unknown;
 		recoveryAutoApply?: unknown;
 	},
-	existing?: RecoveryConfig
+	existing?: RecoveryConfig,
+	options: { allowReplaceGuardians?: boolean } = {}
 ): RecoveryConfig {
 	const mode = input.recoveryMode === undefined
 		? (existing?.mode ?? 'peer-storage')
@@ -146,6 +168,12 @@ export function normalizeRecoveryConfig(
 		badRequest(
 			'INVALID_RECOVERY_MODE',
 			`Unsupported recoveryMode "${String(mode)}"; expected off, peer-storage, async-remote or quorum`
+		);
+	}
+	if (existing?.mode === 'quorum' && mode !== 'quorum') {
+		badRequest(
+			'RECOVERY_QUORUM_STICKY',
+			'Quorum recovery cannot be downgraded once enabled on this wallet.'
 		);
 	}
 	const autoApply = input.recoveryAutoApply === undefined
@@ -161,11 +189,26 @@ export function normalizeRecoveryConfig(
 		? input.recoveryGuardians
 		: (isGuardianMode(mode) ? (existing?.guardians ?? []) : []);
 	if (isGuardianMode(mode)) {
-		const guardians = validateGuardianSet(rawGuardians);
+		const guardians = mergeExistingGuardianAuth(
+			validateGuardianSet(rawGuardians),
+			existing?.guardians
+		);
 		if (guardians.length !== GUARDIAN_SET_SIZE) {
 			badRequest(
 				'BAD_GUARDIANS',
 				`recoveryMode "${mode}" requires ${GUARDIAN_SET_SIZE} distinct guardians`
+			);
+		}
+		if (
+			!options.allowReplaceGuardians &&
+			existing &&
+			isGuardianMode(existing.mode) &&
+			existing.guardians.length === GUARDIAN_SET_SIZE &&
+			!sameGuardianSet(existing.guardians, guardians)
+		) {
+			badRequest(
+				'GUARDIANS_PINNED',
+				'This wallet already has a pinned guardian set. Use guardian rotation to move to new guardians.'
 			);
 		}
 		return { mode, guardians, autoApply: false };
