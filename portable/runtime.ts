@@ -32,7 +32,16 @@ import { reconcileSpliceRow, watchBroadcastErrors } from './splice-status.cjs';
 import { engineDiagnostics } from './engine-diagnostics.cjs';
 import { peerDiagnostic } from './peer-diagnostics.cjs';
 import { reestablishWatchdog } from './reestablish-watchdog.cjs';
-import { readRecoveryImport, validateRecoveryImport, recoveryRefusal, hasInstalledRecovery } from './recovery';
+import {
+	readRecoveryImport,
+	readRecoveryConfig,
+	normalizeRecoveryConfig,
+	publicRecoveryConfig,
+	validateRecoveryImport,
+	isGuardianMode,
+	recoveryRefusal,
+	hasInstalledRecovery
+} from './recovery';
 export { createRelaySocketFactory } from './relay';
 export { IrohTransport, IROH_ALPN } from '../src/lightning/transport/iroh';
 export { parsePrimaryUri, parsePrimaryFallback } from './primary-uri.cjs';
@@ -122,7 +131,9 @@ export async function createPortableRuntime(options: any) {
 	const anySetupFailed = () => primaries().some((e) => e.setup === 'failed');
 	let storedMnemonic: string | null = registry?.mnemonic ?? null;
 	const recoveryImport = readRecoveryImport(registry?.recoveryImport);
-	const importPending = () => recoveryImport.autoApply && !recoveryImport.complete;
+	let recoveryConfig = readRecoveryConfig(registry?.recoveryConfig, recoveryImport);
+	const importPending = () =>
+		recoveryConfig.mode === 'peer-storage' && recoveryImport.autoApply && !recoveryImport.complete;
 	let receiveStore: ReceiveRequestStore | undefined;
 	const receiveRequests = () => {
 		if (!record) failure('NO_WALLET', 'Create or restore a wallet first', 404);
@@ -194,7 +205,7 @@ export async function createPortableRuntime(options: any) {
 	// nothing is timed or listened to without one.
 	const enginePerf = engineDiagnostics({ onDiagnostic: options.onDiagnostic });
 	const persist = () =>
-		save('/wallet/registry.json', { record, mnemonic: storedMnemonic, recoveryImport });
+		save('/wallet/registry.json', { record, mnemonic: storedMnemonic, recoveryImport, recoveryConfig });
 	if (migratedRecord) {
 		try {
 			persist();
@@ -410,6 +421,7 @@ export async function createPortableRuntime(options: any) {
 				lastOffer,
 				...offlineReceiveAvailability()
 			},
+			recovery: publicRecoveryConfig(recoveryConfig),
 			status: node ? 'running' : 'stopped',
 			healthy: healthy(),
 			runtime: {
@@ -902,6 +914,201 @@ export async function createPortableRuntime(options: any) {
 			busy = false;
 		}
 	};
+	let liveWiredNode: BeignetNode | undefined;
+	const activateLiveNode = async (liveNode: BeignetNode) => {
+		if (closed || stopPromise || node !== liveNode || liveNode.restorePending) return;
+		if (liveWiredNode === liveNode) return;
+		liveWiredNode = liveNode;
+		if (appBackgrounded) liveNode.getNode?.()?.getPeerManager?.()?.setAppBackgrounded(true);
+		// How the stored network map came back inside create().
+		enginePerf.graphRestored(liveNode);
+		// On mainnet create() starts the boot Rapid Gossip Sync in the
+		// background; it reports when its download and import are done.
+		enginePerf.watchGossip(liveNode);
+		// Native restore flags are durable before the swap finishes. They
+		// cover a crash between installing channels and our completion event.
+		if (importPending() && hasInstalledRecovery(liveNode)) completeRecoveryImport();
+		// Engine errors and peer changes are the only way to see why a
+		// peer went away or a funding did not broadcast; the client's
+		// diagnostic hook gets them. Registered before the primary is
+		// dialled, so the first connection is reported like every later
+		// one. BeignetNode emits each as one object; a disconnect names
+		// who closed it and why (peer-diagnostics.cjs). Since Beignet
+		// 0.37.0 a peer's BOLT 1 warning and a refused forward arrive as
+		// peer:warning and htlc:forward-refused instead of node:error.
+		const peerKey = (first: any): string =>
+			typeof first === 'string' ? first : String(first?.pubkey ?? '');
+		for (const event of [
+			'node:error',
+			'peer:error',
+			'peer:warning',
+			'peer:connect',
+			'peer:disconnect',
+			'htlc:forward-refused'
+		]) {
+			liveNode.on(event, (first: any, second: any) => {
+				options.onDiagnostic?.(peerDiagnostic(event, first, second));
+			});
+		}
+		watchBroadcastErrors({
+			node: liveNode,
+			activity,
+			save: () => save('/wallet/activity.json', activity)
+		});
+		const watchdog = reestablishWatchdog({
+			node: liveNode,
+			pendingTimers,
+			canRedial: (pubkey: string) =>
+				!closed && !stopPromise && node === liveNode &&
+				!recoveryHold() && peerConnected(pubkey),
+			redial: (pubkey: string, message: string) => {
+				options.onDiagnostic?.({ phase: 'primary-redial', message });
+				void redialPrimary(entryOf(pubkey), { force: true });
+			}
+		});
+		activeWatchdog = watchdog;
+		watchdog.setAppBackgrounded(appBackgrounded);
+		liveNode.on('peer:disconnect', (peer: any) => watchdog.disconnected(peerKey(peer)));
+		liveNode.on('peer:connect', (first: any) => {
+			if (closed || stopPromise || node !== liveNode) return;
+			const pubkey = peerKey(first);
+			const entry = entryOf(pubkey);
+			if (!entry) return;
+			if (entry.setup !== 'ready' || entry.setupError) {
+				entry.setup = 'ready';
+				entry.setupError = null;
+				entry.setupAt = Date.now();
+				Object.assign(
+					record.lfbw,
+					rules.primariesMirror(primaries()),
+					rules.aggregateSetup(primaries())
+				);
+				persist();
+			}
+			probeOfflineReceive(pubkey);
+			watchdog.connected(pubkey);
+		});
+		liveNode.on('peer:error', (first: any) => {
+			if (closed || stopPromise || node !== liveNode) return;
+			const pubkey = peerKey(first);
+			if (!entryOf(pubkey)) return;
+			const pending = setTimeout(() => {
+				pendingTimers.delete(pending);
+				void redialPrimary(entryOf(pubkey));
+			}, 2000);
+			pendingTimers.add(pending);
+		});
+		const nodeId = liveNode.getInfo().nodeId;
+		if (record.nodeId !== nodeId) {
+			record.nodeId = nodeId;
+			persist();
+		}
+		offlineReceive = new OfflineReceive(
+			liveNode,
+			(jobs) => save(`/wallet/offline-receive-${record.id}.json`, jobs),
+			load(`/wallet/offline-receive-${record.id}.json`, [])
+		);
+		convergePrimaries();
+		let ready!: () => void;
+		const firstReady = new Promise<void>((resolve) => { ready = resolve; });
+		const allSettled = setup(ready).then(() => {
+			if (!closed && !stopPromise && node === liveNode && anySetupFailed())
+				retrySetupSoon();
+		});
+		const primaryReady = Promise.race([firstReady, allSettled]);
+		await enginePerf.time('initial-sync', () => liveNode.waitForInitialSync());
+		if (closed || stopPromise || node !== liveNode) return;
+		if (!liveNode.getHealth().electrumConnected)
+			failure(
+				'ELECTRUM_UNAVAILABLE',
+				'The wallet could not connect to Electrum. Check its transport and retry setup.',
+				503
+			);
+		await primaryReady;
+		if (closed || stopPromise || node !== liveNode) return;
+		probeOfflineReceive();
+		receiveTimer = setInterval(() => {
+			if (!closed && !durabilityFailed && !recoveryHold()) void offlineReceive?.sync().catch(() => {});
+			void syncDrain().catch(() => {});
+		}, 2000);
+		void syncDrain().catch(() => {});
+		if (!recoveryHold()) void offlineReceive.sync().catch(() => {});
+		lastSplice = null;
+		unpairedFunding = null;
+		lastOffer = null;
+		channelizeRetryAt = 0;
+		const offerState =
+			(state: 'accepted' | 'declined' | 'failed' | 'completed') =>
+			(data: any) => {
+				lastOffer = {
+					state,
+					reason:
+						typeof data?.reason === 'string'
+							? data.reason.slice(0, 200)
+							: null,
+					at: Date.now()
+				};
+			};
+		liveNode.on('direct-funding:offer:accepted', (data: any) => {
+			if (data && data.paired === false)
+				unpairedFunding = { at: Date.now() };
+			offerState('accepted')(data);
+		});
+		liveNode.on('direct-funding:offer:declined', offerState('declined'));
+		liveNode.on('direct-funding:offer:failed', offerState('failed'));
+		liveNode.on('direct-funding:offer:completed', offerState('completed'));
+		liveNode.on('splice:conflicted', (data: any) => {
+			lastSplice = {
+				state: 'conflicted',
+				spliceTxid: data?.spliceTxid ?? null,
+				conflictTxid: data?.conflictTxid ?? null,
+				at: Date.now()
+			};
+		});
+		liveNode.on('splice:reverted', (data: any) => {
+			lastSplice = {
+				state: 'reverted',
+				spliceTxid: data?.spliceTxid ?? null,
+				conflictTxid: data?.conflictTxid ?? null,
+				at: Date.now()
+			};
+			unpairedFunding = null;
+		});
+		liveNode.on('splice:aborted', () => {
+			unpairedFunding = null;
+		});
+		liveNode.on('splice:complete', () => {
+			unpairedFunding = null;
+			lastSplice = null;
+		});
+		timer = setInterval(() => {
+			if (closed || !node) return;
+			if (recoveryHold()) return;
+			if (record.lfbw.primariesSyncedAt == null && primaries().length > 0)
+				convergePrimaries();
+			if (anySetupFailed() && !startPromise) {
+				void setup().then(() => channelize());
+				return;
+			}
+			const lost = primaries().filter(
+				(e) => e.setup === 'ready' && !peerConnected(e.pubkey)
+			);
+			if (lost.length > 0) {
+				void redialPrimaries();
+				if (lost.some((e) => e.pubkey === receiveTargetEntry()?.pubkey))
+					return;
+			}
+			void channelize();
+		}, rules.CHANNELIZE_POLL_MS);
+		for (const event of rules.CHANNELIZE_EVENTS)
+			liveNode.on(event, () => {
+				const pending = setTimeout(() => {
+					pendingTimers.delete(pending);
+					void channelize();
+				}, rules.CHANNELIZE_DEBOUNCE_MS);
+				pendingTimers.add(pending);
+			});
+	};
 	const start = async () => {
 		if (closed) failure('WALLET_CLOSED', 'Wallet runtime closed', 409);
 		if (stopPromise) await stopPromise;
@@ -930,6 +1137,7 @@ export async function createPortableRuntime(options: any) {
 					record.electrum = e;
 					persist();
 				}
+				liveWiredNode = undefined;
 				node = await enginePerf.time('create', () => BeignetNode.create({
 					...options.nodeOptions,
 					mnemonic,
@@ -950,8 +1158,12 @@ export async function createPortableRuntime(options: any) {
 					// so the app's only JavaScript thread is not held for seconds
 					// as the wallet opens; route finding finishes it first.
 					deferGraphRestore: true,
-					recoveryMode: 'peer-storage',
-					recoveryAutoApply: recoveryImport.autoApply,
+					recoveryMode: recoveryConfig.mode,
+					...(isGuardianMode(recoveryConfig.mode)
+						? { recoveryGuardians: recoveryConfig.guardians }
+						: {}),
+					recoveryAutoApply:
+						recoveryConfig.mode === 'peer-storage' ? recoveryImport.autoApply : false,
 					autoReconnect: true,
 					forwardingEnabled: false,
 					skipAnchorCpfp: (id: string) => drain.ownsForceClose(id),
@@ -970,22 +1182,21 @@ export async function createPortableRuntime(options: any) {
 						if (error.code === 'PERSISTENCE_ERROR') durabilityFailed = true;
 					}
 				}));
-				if (appBackgrounded) node.getNode().getPeerManager()?.setAppBackgrounded(true);
-				// How the stored network map came back inside create().
-				enginePerf.graphRestored(node);
-				// On mainnet create() starts the boot Rapid Gossip Sync in the
-				// background; it reports when its download and import are done.
-				enginePerf.watchGossip(node);
-				// Native restore flags are durable before the swap finishes. They
-				// cover a crash between installing channels and our completion event.
-				if (importPending() && hasInstalledRecovery(node)) completeRecoveryImport();
 				const recoveryNode = node;
 				node.on('recovery:restored', () => {
 					try {
 						if (closed || node !== recoveryNode) return;
 						completeRecoveryImport();
 						if (stopPromise) return;
-						if (appBackgrounded) recoveryNode.getNode().getPeerManager()?.setAppBackgrounded(true);
+						if (liveWiredNode !== recoveryNode) {
+							const pending = setTimeout(() => {
+								pendingTimers.delete(pending);
+								void activateLiveNode(recoveryNode).catch(() => {});
+							}, 0);
+							pendingTimers.add(pending);
+							return;
+						}
+						if (appBackgrounded) recoveryNode.getNode?.()?.getPeerManager?.()?.setAppBackgrounded(true);
 						// The native wrapper rebuilt its node and policy in process.
 						const pending = setTimeout(() => {
 							pendingTimers.delete(pending);
@@ -996,224 +1207,10 @@ export async function createPortableRuntime(options: any) {
 						// persist() already fenced this runtime on a storage failure.
 					}
 				});
-				// Engine errors and peer changes are the only way to see why a
-				// peer went away or a funding did not broadcast; the client's
-				// diagnostic hook gets them. Registered before the primary is
-				// dialled, so the first connection is reported like every later
-				// one. BeignetNode emits each as one object; a disconnect names
-				// who closed it and why (peer-diagnostics.cjs). Since Beignet
-				// 0.37.0 a peer's BOLT 1 warning and a refused forward arrive as
-				// peer:warning and htlc:forward-refused instead of node:error.
-				const peerKey = (first: any): string =>
-					typeof first === 'string' ? first : String(first?.pubkey ?? '');
-				for (const event of [
-					'node:error',
-					'peer:error',
-					'peer:warning',
-					'peer:connect',
-					'peer:disconnect',
-					'htlc:forward-refused'
-				]) {
-					node.on(event, (first: any, second: any) => {
-						options.onDiagnostic?.(peerDiagnostic(event, first, second));
-					});
+				if (node.restorePending) {
+					return publicRecord();
 				}
-				// A broadcast the network refused is the one outcome a splice-out
-				// row cannot learn from the chain. The engine names the
-				// transaction, its channel and whether it still re-sends it on
-				// every block (beignet #1062); the row carries that reason and
-				// stays pending, never failed on the error alone (fork #7).
-				watchBroadcastErrors({
-					node,
-					activity,
-					save: () => save('/wallet/activity.json', activity)
-				});
-				const connectedNode = node;
-				const watchdog = reestablishWatchdog({
-					node,
-					pendingTimers,
-					canRedial: (pubkey: string) =>
-						!closed && !stopPromise && node === connectedNode &&
-						!recoveryHold() && peerConnected(pubkey),
-					redial: (pubkey: string, message: string) => {
-						options.onDiagnostic?.({ phase: 'primary-redial', message });
-						void redialPrimary(entryOf(pubkey), { force: true });
-					}
-				});
-				activeWatchdog = watchdog;
-				watchdog.setAppBackgrounded(appBackgrounded);
-				node.on('peer:disconnect', (peer: any) => watchdog.disconnected(peerKey(peer)));
-				node.on('peer:connect', (first: any) => {
-					if (closed || stopPromise || node !== connectedNode) return;
-					const pubkey = peerKey(first);
-					const entry = entryOf(pubkey);
-					if (!entry) return;
-					// A primary that connects is set up, whichever dial got it
-					// there. The first dial of a node added while Tor was still
-					// starting fails on the engine's fixed budget and marks the
-					// entry failed; the engine's own redial then connects it, and
-					// without this the record kept the stale failure under a
-					// connected peer until a later setup pass.
-					if (entry.setup !== 'ready' || entry.setupError) {
-						entry.setup = 'ready';
-						entry.setupError = null;
-						entry.setupAt = Date.now();
-						Object.assign(
-							record.lfbw,
-							rules.primariesMirror(primaries()),
-							rules.aggregateSetup(primaries())
-						);
-						persist();
-					}
-					probeOfflineReceive(pubkey);
-					watchdog.connected(pubkey);
-				});
-				// A transport error on a primary's connection is followed by a
-				// redial after a short pause, rather than waiting for the poll.
-				node.on('peer:error', (first: any) => {
-					if (closed || stopPromise || node !== connectedNode) return;
-					const pubkey = peerKey(first);
-					if (!entryOf(pubkey)) return;
-					const pending = setTimeout(() => {
-						pendingTimers.delete(pending);
-						void redialPrimary(entryOf(pubkey));
-					}, 2000);
-					pendingTimers.add(pending);
-				});
-				const nodeId = node.getInfo().nodeId;
-				if (record.nodeId !== nodeId) {
-					record.nodeId = nodeId;
-					persist();
-				}
-				offlineReceive = new OfflineReceive(
-					node,
-					(jobs) => save(`/wallet/offline-receive-${record.id}.json`, jobs),
-					load(`/wallet/offline-receive-${record.id}.json`, [])
-				);
-				// The engine's list and the record's mirror agree before any
-				// primary is dialled: a legacy record seeds the engine with its
-				// one primary, a record edited while stopped is applied, and an
-				// engine list the record never saw is taken as read.
-				convergePrimaries();
-				const setupNode = node;
-				let ready!: () => void;
-				const firstReady = new Promise<void>((resolve) => { ready = resolve; });
-				// Dial primaries concurrently with initial Electrum sync so an
-				// Iroh or clearnet primary handshake overlaps chain sync instead
-				// of waiting behind it. Finish startup once Electrum is synced
-				// and the first usable primary has connected (or all have settled).
-				const allSettled = setup(ready).then(() => {
-					if (!closed && !stopPromise && node === setupNode && anySetupFailed())
-						retrySetupSoon();
-				});
-				const primaryReady = Promise.race([firstReady, allSettled]);
-				await enginePerf.time('initial-sync', () => node!.waitForInitialSync());
-				if (closed || stopPromise) return publicRecord();
-				if (!node.getHealth().electrumConnected)
-					failure(
-						'ELECTRUM_UNAVAILABLE',
-						'The wallet could not connect to Electrum. Check its transport and retry setup.',
-						503
-					);
-				await primaryReady;
-				if (closed || stopPromise) return publicRecord();
-				// The engine's own reconnect can bring a primary up before the
-				// coordinator exists, and setup() joins a dial already in flight,
-				// so a primary that is connected but unasked by now is asked here.
-				probeOfflineReceive();
-				receiveTimer = setInterval(() => {
-					if (!closed && !durabilityFailed && !recoveryHold()) void offlineReceive?.sync().catch(() => {});
-					void syncDrain().catch(() => {});
-				}, 2000);
-				void syncDrain().catch(() => {});
-				if (!recoveryHold()) void offlineReceive.sync().catch(() => {});
-				lastSplice = null;
-				unpairedFunding = null;
-				lastOffer = null;
-				channelizeRetryAt = 0;
-				// A stranger's direct funding arrives as a splice that waits for
-				// confirmations; a coin spent elsewhere first is reverted with the
-				// primary. One record each, so the wallet can say what is going on.
-				const offerState =
-					(state: 'accepted' | 'declined' | 'failed' | 'completed') =>
-					(data: any) => {
-						lastOffer = {
-							state,
-							reason:
-								typeof data?.reason === 'string'
-									? data.reason.slice(0, 200)
-									: null,
-							at: Date.now()
-						};
-					};
-				node.on('direct-funding:offer:accepted', (data: any) => {
-					if (data && data.paired === false)
-						unpairedFunding = { at: Date.now() };
-					offerState('accepted')(data);
-				});
-				node.on('direct-funding:offer:declined', offerState('declined'));
-				node.on('direct-funding:offer:failed', offerState('failed'));
-				node.on('direct-funding:offer:completed', offerState('completed'));
-				node.on('splice:conflicted', (data: any) => {
-					lastSplice = {
-						state: 'conflicted',
-						spliceTxid: data?.spliceTxid ?? null,
-						conflictTxid: data?.conflictTxid ?? null,
-						at: Date.now()
-					};
-				});
-				node.on('splice:reverted', (data: any) => {
-					lastSplice = {
-						state: 'reverted',
-						spliceTxid: data?.spliceTxid ?? null,
-						conflictTxid: data?.conflictTxid ?? null,
-						at: Date.now()
-					};
-					unpairedFunding = null;
-				});
-				node.on('splice:aborted', () => {
-					unpairedFunding = null;
-				});
-				node.on('splice:complete', () => {
-					unpairedFunding = null;
-					lastSplice = null;
-				});
-				// The poll is also where a failed setup tries again, so a primary
-				// that was unreachable at start is picked up without a restart.
-				timer = setInterval(() => {
-					if (closed || !node) return;
-					if (recoveryHold()) return;
-					// A list the engine could not persist is written again.
-					if (record.lfbw.primariesSyncedAt == null && primaries().length > 0)
-						convergePrimaries();
-					if (anySetupFailed() && !startPromise) {
-						void setup().then(() => channelize());
-						return;
-					}
-					// A phone that has lost a primary has lost receiving through it,
-					// direct funding and every move toward it; the engine's own
-					// reconnect does not cover a peer it dropped for a transport
-					// error, so the poll dials again. connectPeer is idempotent for
-					// a live connection. Funds keep moving while the primary they
-					// move toward is up.
-					const lost = primaries().filter(
-						(e) => e.setup === 'ready' && !peerConnected(e.pubkey)
-					);
-					if (lost.length > 0) {
-						void redialPrimaries();
-						if (lost.some((e) => e.pubkey === receiveTargetEntry()?.pubkey))
-							return;
-					}
-					void channelize();
-				}, rules.CHANNELIZE_POLL_MS);
-				for (const event of rules.CHANNELIZE_EVENTS)
-					node.on(event, () => {
-						const pending = setTimeout(() => {
-							pendingTimers.delete(pending);
-							void channelize();
-						}, rules.CHANNELIZE_DEBOUNCE_MS);
-						pendingTimers.add(pending);
-					});
+				await activateLiveNode(node);
 				return publicRecord();
 			} catch (error) {
 				if (receiveTimer) clearInterval(receiveTimer);
@@ -1224,6 +1221,7 @@ export async function createPortableRuntime(options: any) {
 				// network map resumes onto the node being torn down.
 				const old = node;
 				node = undefined;
+				liveWiredNode = undefined;
 				endWaits();
 				if (old) await old.destroy().catch(() => {});
 				throw error;
@@ -1266,6 +1264,7 @@ export async function createPortableRuntime(options: any) {
 					.gracefulShutdown(5000)
 					.catch(() => old.destroy().catch(() => {}));
 				node = undefined;
+				liveWiredNode = undefined;
 			}
 			return publicRecord();
 		})();
@@ -1434,6 +1433,64 @@ export async function createPortableRuntime(options: any) {
 				importPending: importPending(),
 				importComplete: recoveryImport.complete
 			};
+		if (route === 'POST /recovery/restore') {
+			if (body?.confirm !== true)
+				failure('CONFIRM_REQUIRED', 'Confirm guardian restore before taking over this namespace.', 400);
+			const result = await n.restoreFromGuardians();
+			completeRecoveryImport();
+			if (!closed && !stopPromise && node === n && !n.restorePending) {
+				await activateLiveNode(n);
+			}
+			return result;
+		}
+		if (route === 'POST /recovery/restore-capsule') {
+			if (body?.confirm !== true)
+				failure('CONFIRM_REQUIRED', 'Confirm capsule restore before installing peer state.', 400);
+			const result = await n.restoreFromCapsules({
+				unfenced: body?.unfenced === true,
+				resume: body?.resume !== false
+			});
+			if (result?.resumed) {
+				completeRecoveryImport();
+				if (!closed && !stopPromise && node === n) {
+					await setupAfterRestore(n).catch(() => {});
+				}
+			}
+			return result;
+		}
+		if (route === 'POST /recovery/capsule-guardians') {
+			if (body?.confirm !== true)
+				failure('CONFIRM_REQUIRED', 'Confirm reading guardian locators from the retrieved capsule.', 400);
+			return n.revealCapsuleGuardians();
+		}
+		if (route === 'POST /recovery/resolve-guardian') {
+			if (typeof body?.uri !== 'string' || !body.uri.trim())
+				failure('INVALID_PARAMS', 'uri required');
+			return n.resolveGuardianUri(body.uri.trim());
+		}
+		if (route === 'POST /recovery/rotate-guardians') {
+			if (body?.confirm !== true)
+				failure('CONFIRM_REQUIRED', 'Confirm rotating the guardian set.', 400);
+			const next = normalizeRecoveryConfig(
+				{ recoveryMode: recoveryConfig.mode, recoveryGuardians: body?.guardians },
+				recoveryConfig,
+				{ allowReplaceGuardians: true }
+			);
+			const result = await n.rotateGuardians(next.guardians);
+			recoveryConfig = next;
+			persist();
+			return result;
+		}
+		if (route === 'GET /backup/scb') {
+			return n.exportStaticChannelBackup();
+		}
+		if (route === 'POST /restore/scb') {
+			if (body?.confirm !== true)
+				failure('CONFIRM_REQUIRED', 'Confirm static channel backup restore.', 400);
+			if (typeof body?.encoded !== 'string' || !body.encoded.trim())
+				failure('INVALID_PARAMS', 'encoded static channel backup required');
+			return n.restoreFromScb(body.encoded.trim());
+		}
 		if (method !== 'GET' || nodeUnavailable()) requireRecoveryReady();
 		// Finding a route needs the whole network map: while the deferred
 		// restore of it runs, these wait for it instead of having the engine
@@ -1890,6 +1947,7 @@ export async function createPortableRuntime(options: any) {
 				concurrentOfflineReceiveAvailable: true,
 				recoveryAvailable: true,
 				recoveryAutoApplyAvailable: true,
+				recoveryGuardiansAvailable: true,
 				drainAvailable: ['closeQuote', 'prepareOnchainSweep', 'submitOnchainSweep']
 					.every((name) => typeof (BeignetNode.prototype as any)?.[name] === 'function'),
 				// An address can be paid out of one channel or several channels in
@@ -1912,7 +1970,7 @@ export async function createPortableRuntime(options: any) {
 			(path === '/api/wallets' || path === '/api/wallets/import') &&
 			method === 'POST'
 		) {
-			validateRecoveryImport(body);
+			const nextRecovery = validateRecoveryImport(body);
 			if (record)
 				failure(
 					'WALLET_EXISTS',
@@ -1980,7 +2038,9 @@ export async function createPortableRuntime(options: any) {
 				onchainOnly: false
 			};
 			storedMnemonic = mnemonic;
-			recoveryImport.autoApply = body.recoveryAutoApply === true;
+			recoveryConfig = nextRecovery;
+			recoveryImport.autoApply =
+				nextRecovery.mode === 'peer-storage' && nextRecovery.autoApply === true;
 			recoveryImport.complete = false;
 			persist();
 			try {
@@ -2022,6 +2082,62 @@ export async function createPortableRuntime(options: any) {
 			}
 			if (action === '/start' && method === 'POST') return start();
 			if (action === '/stop' && method === 'POST') return stop();
+			if (action === '/recovery/export' && method === 'GET') {
+				return clone(recoveryConfig);
+			}
+			const applyRecoveryUpdate = async (input: any, allowRename = false) => {
+				const nextRecovery = normalizeRecoveryConfig(input ?? {}, recoveryConfig);
+				const previousRecovery = clone(recoveryConfig);
+				const previousImport = { ...recoveryImport };
+				const previousName = record.name;
+				const wasRunning = !!node;
+				recoveryConfig = nextRecovery;
+				if (nextRecovery.mode !== 'peer-storage') {
+					recoveryImport.autoApply = false;
+					recoveryImport.complete = false;
+				} else if (input?.recoveryAutoApply !== undefined) {
+					recoveryImport.autoApply = nextRecovery.autoApply === true;
+					if (!recoveryImport.autoApply) recoveryImport.complete = false;
+				}
+				if (allowRename && input?.name) record.name = input.name;
+				try {
+					persist();
+					if (wasRunning) {
+						await stop();
+						return await start();
+					}
+					return publicRecord();
+				} catch (error) {
+					recoveryConfig = previousRecovery;
+					recoveryImport.autoApply = previousImport.autoApply;
+					recoveryImport.complete = previousImport.complete;
+					record.name = previousName;
+					try {
+						persist();
+					} catch {}
+					if (wasRunning && !node) {
+						try {
+							await start();
+						} catch {}
+					}
+					throw error;
+				}
+			};
+			if (action === '/recovery' && method === 'POST') {
+				return applyRecoveryUpdate(body, false);
+			}
+			if (
+				!action &&
+				method === 'PATCH' &&
+				(body.recoveryMode !== undefined ||
+					body.recoveryGuardians !== undefined ||
+					body.recoveryAutoApply !== undefined) &&
+				body.lfbw === undefined &&
+				body.primaryNodeUri === undefined &&
+				body.primaryUri === undefined
+			) {
+				return applyRecoveryUpdate(body, true);
+			}
 			if (method !== 'GET') requireRecoveryReady();
 			if (
 				(action === '/lfbw/retry' || action === '/lfbw/setup') &&
@@ -2118,7 +2234,9 @@ export async function createPortableRuntime(options: any) {
 			if (closed || appBackgrounded === backgrounded) return;
 			appBackgrounded = backgrounded;
 			activeWatchdog?.setAppBackgrounded(backgrounded);
-			node?.getNode().getPeerManager()?.setAppBackgrounded(backgrounded);
+			if (node && !node.restorePending) {
+				node.getNode?.()?.getPeerManager?.()?.setAppBackgrounded(backgrounded);
+			}
 		},
 		async close() {
 			if (released) return;

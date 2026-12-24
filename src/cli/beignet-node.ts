@@ -6450,13 +6450,16 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				createSocket: async (host, port) => {
 					// Only onion hosts ride the proxy: a LAN guardian must not
 					// depend on Tor being up, and a clearnet one need not.
+					// In portable runtimes whose socketFactory owns onion
+					// routing (handlesDestinationRouting), dial directly.
 					if (isOnionV3Hostname(host)) {
-						if (!viaTor) {
-							throw new Error(
-								`guardian ${host} is an onion service but no torProxy is configured`
-							);
+						if (viaTor) return viaTor(host, port);
+						if ((nodeNet() as { handlesDestinationRouting?: boolean }).handlesDestinationRouting) {
+							return nodeNet().connect(port, host);
 						}
-						return viaTor(host, port);
+						throw new Error(
+							`guardian ${host} is an onion service but no torProxy is configured`
+						);
 					}
 					return nodeNet().connect(port, host);
 				}

@@ -1503,14 +1503,23 @@ export class RestoreDriver {
 			createdAt: Number(this.clock())
 		}));
 		// The chain is verified against the CERTIFIED head, not against
-		// whatever the download happened to contain.
+		// whatever the download happened to contain. A newly registered
+		// quorum wallet that has not written any journal frames yet carries
+		// the genesis log head (sequence 0) and zero records.
+		const genesisHead = isGenesisLogHead(certified.logHead) && rows.length === 0;
 		const frames = verifyFrameChain(
 			rows,
-			{
-				tipSequence: certified.logHead.sequence.toString(),
-				tipHash: certified.logHead.frameHash.toString('hex'),
-				lastSnapshotSequence: String(rows[0]?.sequence ?? 0)
-			},
+			genesisHead
+				? {
+						tipSequence: null,
+						tipHash: null,
+						lastSnapshotSequence: null
+				  }
+				: {
+						tipSequence: certified.logHead.sequence.toString(),
+						tipHash: certified.logHead.frameHash.toString('hex'),
+						lastSnapshotSequence: String(rows[0]?.sequence ?? 0)
+				  },
 			deriveRecoveryMasterKey(this.config.nodeSecret),
 			this.config.nodeId
 		);
@@ -1566,18 +1575,20 @@ export class RestoreDriver {
 				Number(certified.logHead.sequence) + 1
 			);
 			for (const row of rows) targetStorage.saveRecoveryFrame!(row);
-			targetStorage.setRecoveryMeta!(
-				JOURNAL_META_KEYS.tipSequence,
-				certified.logHead.sequence.toString()
-			);
-			targetStorage.setRecoveryMeta!(
-				JOURNAL_META_KEYS.tipHash,
-				certified.logHead.frameHash.toString('hex')
-			);
-			targetStorage.setRecoveryMeta!(
-				JOURNAL_META_KEYS.lastSnapshot,
-				String(rows[0]?.sequence ?? 0)
-			);
+			if (!genesisHead) {
+				targetStorage.setRecoveryMeta!(
+					JOURNAL_META_KEYS.tipSequence,
+					certified.logHead.sequence.toString()
+				);
+				targetStorage.setRecoveryMeta!(
+					JOURNAL_META_KEYS.tipHash,
+					certified.logHead.frameHash.toString('hex')
+				);
+				targetStorage.setRecoveryMeta!(
+					JOURNAL_META_KEYS.lastSnapshot,
+					String(rows[0]?.sequence ?? 0)
+				);
+			}
 			// Carry the quorum promise across the restore. The floor is the
 			// second, independent source the sticky rule leans on; without it
 			// a restored device would enforce the rule on the tip frame alone,
@@ -1589,7 +1600,9 @@ export class RestoreDriver {
 					'quorum'
 				);
 			}
-			reconstructFromFrames(targetStorage, frames);
+			if (frames.length > 0) {
+				reconstructFromFrames(targetStorage, frames);
+			}
 			// StateUncertain (5.6), unless the restore can PROVE it is exact.
 			//
 			// Without a proof the certified head can trail what the old device
@@ -1612,28 +1625,30 @@ export class RestoreDriver {
 			// frames under the epoch this device owns; the pending record
 			// retires WITH it, never before.
 			writeLease(targetStorage);
-			// Replication starts AFTER the certified head, not from zero.
-			// The takeover certificates prove a quorum held the log through
-			// exactly this head before the epoch changed (a takeover changes
-			// the lease and preserves the log head, wire 5.5), so the prefix
-			// is already durable. Leaving the watermark at zero would make
-			// every later pass re-sign historical frames under the NEW epoch,
-			// which the guardians reject at an occupied sequence: the
-			// watermark would never advance, every append would resend the
-			// whole journal, and the Phase 6 barriers that read this value
-			// would block forever.
-			targetStorage.setRecoveryMeta!(
-				REPLICATION_META_KEYS.replicatedThrough,
-				certified.logHead.sequence.toString()
-			);
-			// The watermark is only trusted when bound to the history it
-			// receipts; the certified head IS that history's tip, and its
-			// frame row was installed above, so the binding resolves
-			// immediately.
-			targetStorage.setRecoveryMeta!(
-				REPLICATION_META_KEYS.replicatedThroughHash,
-				certified.logHead.frameHash.toString('hex')
-			);
+			if (!genesisHead) {
+				// Replication starts AFTER the certified head, not from zero.
+				// The takeover certificates prove a quorum held the log through
+				// exactly this head before the epoch changed (a takeover changes
+				// the lease and preserves the log head, wire 5.5), so the prefix
+				// is already durable. Leaving the watermark at zero would make
+				// every later pass re-sign historical frames under the NEW epoch,
+				// which the guardians reject at an occupied sequence: the
+				// watermark would never advance, every append would resend the
+				// whole journal, and the Phase 6 barriers that read this value
+				// would block forever.
+				targetStorage.setRecoveryMeta!(
+					REPLICATION_META_KEYS.replicatedThrough,
+					certified.logHead.sequence.toString()
+				);
+				// The watermark is only trusted when bound to the history it
+				// receipts; the certified head IS that history's tip, and its
+				// frame row was installed above, so the binding resolves
+				// immediately.
+				targetStorage.setRecoveryMeta!(
+					REPLICATION_META_KEYS.replicatedThroughHash,
+					certified.logHead.frameHash.toString('hex')
+				);
+			}
 			this.clearPending();
 		});
 		this.emit(
