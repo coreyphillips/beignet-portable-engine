@@ -72,6 +72,8 @@ export interface PortableRuntimeOptions {
 export interface PortableRuntime {
 	/** Notify synchronously at background and foreground transitions so peer deadlines survive suspension. */
 	setAppBackgrounded(backgrounded: boolean): void;
+	/** Dial every primary that is not connected now, rather than when its next retry is due. */
+	redialPrimaries(): void;
 	request(input: {
 		method?: string;
 		path: string;

@@ -87,6 +87,8 @@ export function computeSharedSecrets(
 
 		const sharedSecret = generateSharedSecret(currentKey, hops[i]);
 		sharedSecrets.push(sharedSecret);
+		// The next hop's key; the last hop has none.
+		if (i === hops.length - 1) break;
 
 		const blindingFactor = computeBlindingFactor(ephemeralPub, sharedSecret);
 		ephemeralPub = pointMultiply(ephemeralPub, blindingFactor);

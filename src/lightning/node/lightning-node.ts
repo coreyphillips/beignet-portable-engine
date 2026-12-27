@@ -19027,13 +19027,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// Generate session key and compute shared secrets for failure decryption
 		const sessionKey = randomBytes(32);
 		const hopPubkeys = hops.map((h) => h.pubkey);
-		const { sharedSecrets } = computeSharedSecrets(sessionKey, hopPubkeys);
+		const shared = computeSharedSecrets(sessionKey, hopPubkeys);
+		const { sharedSecrets } = shared;
 
 		// Construct and encode onion packet
 		const onionPacket = constructOnionPacket(
 			sessionKey,
 			onionHops,
-			paymentHash
+			paymentHash,
+			shared
 		);
 		const onionBuf = encodeOnionPacket(onionPacket);
 
@@ -19736,11 +19738,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 		const sessionKey = randomBytes(32);
 		const hopPubkeys = hops.map((h) => h.pubkey);
-		const { sharedSecrets } = computeSharedSecrets(sessionKey, hopPubkeys);
+		const shared = computeSharedSecrets(sessionKey, hopPubkeys);
+		const { sharedSecrets } = shared;
 		const onionPacket = constructOnionPacket(
 			sessionKey,
 			onionHops,
-			paymentHash
+			paymentHash,
+			shared
 		);
 		const onionBuf = encodeOnionPacket(onionPacket);
 
@@ -20036,12 +20040,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 			const sessionKey = randomBytes(32);
 			const hopPubkeys = hops.map((h) => h.pubkey);
-			const { sharedSecrets } = computeSharedSecrets(sessionKey, hopPubkeys);
+			const shared = computeSharedSecrets(sessionKey, hopPubkeys);
+			const { sharedSecrets } = shared;
 
 			const onionPacket = constructOnionPacket(
 				sessionKey,
 				onionHops,
-				paymentHash
+				paymentHash,
+				shared
 			);
 			const onionBuf = encodeOnionPacket(onionPacket);
 
@@ -28162,6 +28168,28 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		} catch {
 			return null;
 		}
+	}
+
+	/**
+	 * The curve work a payment's first commitments will need, as steps a
+	 * caller can run while the payer is still looking at the quote, one at a
+	 * time so a single-threaded host stays responsive. Each step only fills
+	 * the cache deriveCommitmentKeys keeps: nothing is sent, signed or stored,
+	 * and a payment that comes first, or leaves over another channel, derives
+	 * its own keys as ever.
+	 */
+	prepareCommitmentKeys(): (() => void)[] {
+		let best: Channel | undefined;
+		let most = 0n;
+		for (const channel of this.channelManager.listChannels()) {
+			if (!channel.acceptsNewHtlcs()) continue;
+			const outbound = channel.getSpendableOutboundMsat();
+			if (outbound > most) {
+				best = channel;
+				most = outbound;
+			}
+		}
+		return best ? best.nextCommitmentKeySteps() : [];
 	}
 
 	/**

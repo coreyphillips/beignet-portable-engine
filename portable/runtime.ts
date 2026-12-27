@@ -1,6 +1,7 @@
 import { OfflineReceive } from './offline-receive';
 import { explainNoRoute } from './no-route';
 import { BeignetNode } from '../src/cli/beignet-node';
+import { decodeRequestEnvelope } from '../src/lightning/direct-funding/envelope';
 import { generateMnemonic, validateMnemonic } from 'bip39';
 import { Buffer } from 'buffer';
 import { configure, release } from './state';
@@ -64,6 +65,13 @@ const ROUTE_FINDING: ReadonlySet<string> = new Set([
 	'POST /invoice/pay-all/quote',
 	'POST /invoice/pay-all'
 ]);
+// The quotes a Lightning payment is confirmed on, and the pause before each
+// step of what is derived ahead of it (deriveAhead).
+const LIGHTNING_QUOTES: ReadonlySet<string> = new Set([
+	'POST /payment/estimate',
+	'POST /invoice/pay-all/quote'
+]);
+const DERIVE_AHEAD_MS = 50;
 // The networks a wallet can be created on. GET /api/config advertises this
 // same list, so a client that trusts the config can create every wallet the
 // engine accepts and no other (fork issue #4).
@@ -531,6 +539,31 @@ export async function createPortableRuntime(options: any) {
 		}, 0);
 		pendingTimers.add(pending);
 	};
+	/**
+	 * Derive the keys the payment just quoted will need while the payer reads
+	 * the quote, so they are not derived after the payment is confirmed. On a
+	 * phone each step holds the only JavaScript thread for a moment, so taps
+	 * and frames get a turn between them. It is a head start and no more: a
+	 * payment derives whatever is not ready, and reports what goes wrong.
+	 */
+	const deriveAhead = (n: any) => {
+		let steps: (() => void)[] | undefined;
+		const later = () => {
+			const pending = setTimeout(() => {
+				pendingTimers.delete(pending);
+				if (closed || node !== n) return;
+				try {
+					steps ??= n.prepareCommitmentKeys() as (() => void)[];
+					steps.shift()?.();
+				} catch {
+					return;
+				}
+				if (steps.length) later();
+			}, DERIVE_AHEAD_MS);
+			pendingTimers.add(pending);
+		};
+		later();
+	};
 	let setupRunning: Promise<void> | undefined;
 	/**
 	 * A primary that did not answer at start (Tor still bootstrapping, a relay
@@ -950,6 +983,11 @@ export async function createPortableRuntime(options: any) {
 				options.onDiagnostic?.(peerDiagnostic(event, first, second));
 			});
 		}
+		// A payment that settles, as bare news with nothing about it: the client
+		// reads the wallet at once instead of at its next poll.
+		for (const event of ['payment:received', 'payment:sent', 'payment:failed']) {
+			liveNode.on(event, () => options.onDiagnostic?.({ phase: event, message: '' }));
+		}
 		watchBroadcastErrors({
 			node: liveNode,
 			activity,
@@ -1352,6 +1390,20 @@ export async function createPortableRuntime(options: any) {
 					  status === 'OFFERED'
 					? 'failed'
 					: null;
+	// The engine keys its record by the id inside the request envelope, which
+	// the row has carried since its first write. The offer id is no key: it
+	// comes from the coin and amount, so a coin an aborted request freed gives
+	// the next request of that amount the same one. A row whose answer did not
+	// save has no offer id at all.
+	const fundingRecordOf = (fundings: any[], row: any) => {
+		let requestId: string;
+		try {
+			requestId = decodeRequestEnvelope(String(row.envelope)).requestId.toString('hex');
+		} catch {
+			return row.offerId ? fundings.find((f) => f.offerId === row.offerId) : undefined;
+		}
+		return fundings.find((f) => f.requestId === requestId);
+	};
 	const reconcileActivity = async () => {
 		if (!node || reconciling || durabilityFailed || recoveryHold()) return;
 		reconciling = true;
@@ -1365,9 +1417,16 @@ export async function createPortableRuntime(options: any) {
 					// A direct funding pays into the recipient's channel, so there
 					// is no output at an address to look for. The engine keeps its
 					// own durable record of the attempt; its state is the truth.
+					// A send still waiting on its answer has a record at CREATED
+					// or OFFERED, which reads as a decline. Its answer settles it.
+					if (!row.offerId && directFundingInFlight > 0) continue;
 					fundings ??= node.listDirectFundingPayments();
-					const rec = fundings.find((f) => f.offerId === row.offerId);
+					const rec = fundingRecordOf(fundings, row);
 					if (!rec) continue;
+					if (!row.offerId && rec.offerId) {
+						row.offerId = rec.offerId;
+						changed = true;
+					}
 					const next = directFundingStatus(rec.status);
 					if (rec.fundingTxid && !row.txid) {
 						row.txid = rec.fundingTxid;
@@ -1844,6 +1903,15 @@ export async function createPortableRuntime(options: any) {
 						fundingTxid: existing.txid
 					};
 				}
+				// A unified request's invoice may be on its way over Lightning,
+				// and then both would settle. Judged as the engine judges a
+				// duplicate, so a FAILED record whose HTLC is still out refuses.
+				if (b.paymentHash && n.paymentOutcome(b.paymentHash) !== 'gone')
+					failure(
+						'DUPLICATE_PAYMENT',
+						'This invoice is paid or still on its way over Lightning',
+						409
+					);
 				const headroom = Number.isSafeInteger(b.feeHeadroomSats)
 					? b.feeHeadroomSats
 					: 1000;
@@ -1874,15 +1942,19 @@ export async function createPortableRuntime(options: any) {
 					save('/wallet/activity.json', activity);
 				} catch (error) {
 					activity.pop();
-					throw error;
+					// Nothing has gone to the engine yet. Only a coded throw reads as
+					// a refusal, so an uncoded one would hold an unsent request.
+					failure('PERSISTENCE_ERROR', 'The wallet could not save the direct funding');
 				}
 				directFundingInFlight += 1;
+				let answered = false;
 				try {
 					const result = await n.sendDirectFunding({
 						request: b.request,
 						...(b.amountSats !== undefined ? { amountSats: b.amountSats } : {}),
 						feeHeadroomSats: headroom
 					});
+					answered = true;
 					row.offerId = result.offerId;
 					if (result.fundingTxid) {
 						row.txid = result.fundingTxid;
@@ -1901,12 +1973,24 @@ export async function createPortableRuntime(options: any) {
 					save('/wallet/activity.json', activity);
 					return { ...result, operationId: row.id, status: row.status };
 				} catch (error: any) {
-					// The engine rejects only before the witness leaves, so a throw
+					// The engine rejects only before the witness leaves, so its throw
 					// means nothing of ours was spent. Say so and pass the refusal
-					// on with its code intact.
-					row.status = 'failed';
-					row.statusNote = String(error?.message ?? 'Direct funding refused');
-					save('/wallet/activity.json', activity);
+					// on with its code intact. A throw from saving its answer comes
+					// after, and the row keeps that answer and the offer id that
+					// reconcile follows after a reopen.
+					if (!answered) {
+						row.status = 'failed';
+						row.statusNote = String(error?.message ?? 'Direct funding refused');
+					}
+					try {
+						save('/wallet/activity.json', activity);
+					} catch {
+						// The outcome below holds whether or not the row saved.
+					}
+					// A storage error can carry a code of its own, which the client
+					// would take for a refusal.
+					if (answered)
+						failure('RESULT_UNCERTAIN', 'The wallet could not save the direct funding result');
 					throw error;
 				} finally {
 					directFundingInFlight -= 1;
@@ -2215,7 +2299,10 @@ export async function createPortableRuntime(options: any) {
 		if (wallet) {
 			if (!record || wallet[1] !== record.id)
 				failure('NOT_FOUND', 'Wallet not found', 404);
-			return clone(await daemon(method, wallet[2], body));
+			const answer = clone(await daemon(method, wallet[2], body));
+			if (node && LIGHTNING_QUOTES.has(`${method} ${wallet[2]}`))
+				deriveAhead(node);
+			return answer;
 		}
 		failure('NOT_FOUND', 'Unknown embedded wallet operation', 404);
 	}
@@ -2237,6 +2324,21 @@ export async function createPortableRuntime(options: any) {
 			if (node && !node.restorePending) {
 				node.getNode?.()?.getPeerManager?.()?.setAppBackgrounded(backgrounded);
 			}
+		},
+		redialPrimaries() {
+			if (closed || stopPromise || startPromise || !node || node.restorePending)
+				return;
+			if (recoveryHold()) return;
+			// A setup that failed is run again only while no primary answers: it
+			// walks through them all, the connected ones too.
+			if (
+				anySetupFailed() &&
+				!primaries().some((e) => peerConnected(e.pubkey))
+			) {
+				void setup().then(() => channelize());
+				return;
+			}
+			void redialPrimaries();
 		},
 		async close() {
 			if (released) return;

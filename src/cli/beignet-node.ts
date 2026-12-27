@@ -15795,6 +15795,15 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		return { ...estimate, feeMsat: estimate.feeMsat.toString() };
 	}
 
+	/**
+	 * Steps that derive the keys a payment's first commitments will need, for
+	 * a host to run between a quote and the payment. Empty without a channel
+	 * that can send. See LightningNode.prepareCommitmentKeys.
+	 */
+	prepareCommitmentKeys(): (() => void)[] {
+		return this.node.prepareCommitmentKeys();
+	}
+
 	estimatePayment(bolt11: string, amountSats?: number): PaymentEstimate | null {
 		const estimate = this.node.estimatePayment(bolt11, amountSats);
 		if (!estimate) return null;
