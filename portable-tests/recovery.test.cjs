@@ -171,6 +171,175 @@ async function create(f, extra = {}) {
 }
 const statusPath = id => `/wallets/${id}/api/recovery/status`;
 
+// The node is stubbed, but reconciliation uses the real envelope decoder.
+// These v3 bytes have an independent receipt hash and no valid signature.
+const envelope = Buffer.alloc(220);
+envelope[0] = 3;
+envelope.fill(0x12, 1, 17);
+const point = Buffer.from('028c6651b7759f24585df5864b4f1eaa2fc32acd17eecfef316199bf9a7606ba67', 'hex');
+point.copy(envelope, 49);
+point.copy(envelope, 121);
+const funding = {
+	requestId: 'review-one', request: envelope.toString('base64url'),
+	paymentHash: 'ab'.repeat(32), amountSats: 10000
+};
+const signed = {
+	requestId: '12'.repeat(16), offerId: '34'.repeat(16),
+	fundingTxid: '56'.repeat(32), status: 'SIGNED_PENDING'
+};
+async function fundingFixture(t, volume = memory()) {
+	const f = await fixture(volume);
+	t.after(() => f.runtime.close());
+	const savedId = volume.read('/wallet/registry.json') && f.registry().record.id;
+	const id = savedId || (await create(f)).record.id;
+	if (savedId) await f.runtime.request({ method: 'POST', path: `/api/wallets/${id}/start` });
+	const post = (route, body) => f.runtime.request({
+		method: 'POST', path: `/wallets/${id}/api/${route}`, body
+	});
+	Object.assign(f.node, {
+		paymentOutcome: () => 'gone',
+		listDirectFundingPayments: () => [],
+		sendDirectFunding: async () => { f.calls.push('funded'); return signed; },
+		decodeInvoice: (bolt11) => ({ paymentHash: bolt11 === 'same' ? funding.paymentHash : 'de'.repeat(32) }),
+		payInvoiceSafe: async () => { f.calls.push('paid'); return { status: 'COMPLETED' }; },
+		payInvoiceAll: async () => { f.calls.push('paid-all'); return { status: 'COMPLETED' }; }
+	});
+	return {
+		...f,
+		fund: (overrides) => post('direct-funding/send', { ...funding, ...overrides }),
+		pay: (bolt11 = 'same', action = 'pay-safe') =>
+			post('invoice/' + action, { bolt11, debitMsat: '10000000', maxFeeMsat: '5000' }),
+		activity: () => f.runtime.request({ path: `/api/wallets/${id}/activity` })
+	};
+}
+
+test('direct funding checks the current Lightning outcome at admission and replays only once', async t => {
+	const f = await fundingFixture(t);
+	for (const outcome of ['live', 'settled']) {
+		f.node.paymentOutcome = hash => {
+			assert.equal(hash, funding.paymentHash);
+			return outcome;
+		};
+		await assert.rejects(f.fund({ paymentHash: funding.paymentHash.toUpperCase() }),
+			{ code: 'DUPLICATE_PAYMENT', status: 409 });
+	}
+	await assert.rejects(f.fund({ paymentHash: '' }), { code: 'INVALID_PARAMS' });
+	assert.equal(f.volume.read('/wallet/activity.json'), null);
+	assert.equal(f.calls.includes('funded'), false);
+	f.node.paymentOutcome = () => 'gone';
+	assert.equal((await f.fund()).status, 'pending');
+	f.node.paymentOutcome = () => 'settled';
+	assert.equal((await f.fund()).status, 'pending');
+	assert.equal(f.calls.filter(call => call === 'funded').length, 1);
+});
+
+test('activity cannot release an in-flight funding and both invoice send routes hold only the matching hash', async t => {
+	const f = await fundingFixture(t);
+	let answer;
+	f.node.sendDirectFunding = () => new Promise(resolve => { answer = resolve; });
+	f.node.listDirectFundingPayments = () => [{ ...signed, status: 'OFFERED' }];
+	const pending = f.fund();
+	try {
+		assert.equal((await f.activity())[0].status, 'uncertain');
+		for (const action of ['pay-safe', 'pay-all']) {
+			await assert.rejects(f.pay('same', action), { code: 'DUPLICATE_PAYMENT' });
+			assert.equal((await f.pay('different', action)).status, 'COMPLETED');
+		}
+		assert.deepEqual(f.calls.filter(call => call.startsWith('paid')), ['paid', 'paid-all']);
+	} finally {
+		answer(signed);
+		await pending;
+	}
+	await assert.rejects(f.pay(), { code: 'DUPLICATE_PAYMENT' });
+});
+
+test('an invoice waiting for graph restore checks funding again before dispatch', async t => {
+	const f = await fundingFixture(t);
+	const finish = restoringMap(f.node);
+	const invoice = settles(f.pay());
+	try {
+		assert.equal((await f.fund()).status, 'pending');
+	} finally {
+		finish();
+	}
+	await invoice.done;
+	assert.equal(invoice.error?.code, 'DUPLICATE_PAYMENT');
+	assert.equal(f.calls.includes('paid'), false);
+});
+
+test('a funding without an invoice neither reserves a Lightning hash nor follows another request with the same offer ID', async t => {
+	const f = await fundingFixture(t);
+	f.node.paymentOutcome = () => assert.fail('no associated invoice');
+	assert.equal((await f.fund({ paymentHash: undefined })).status, 'pending');
+	f.node.listDirectFundingPayments = () => [
+		{ ...signed, requestId: '78'.repeat(16), status: 'CONFIRMED' }
+	];
+	assert.equal((await f.activity())[0].status, 'pending');
+	assert.equal((await f.pay()).status, 'COMPLETED');
+});
+
+test('a lost signed funding write is uncertain and recovers by envelope ID across conflicting offer IDs', async t => {
+	const f = await fundingFixture(t);
+	const write = f.volume.write;
+	f.volume.write = (key, value) => {
+		if (key === '/wallet/activity.json' && f.volume.read(key))
+			throw Object.assign(Error('write failed'), { code: 'DISK_ERROR' });
+		write(key, value);
+	};
+	await assert.rejects(f.fund(), { code: 'RESULT_UNCERTAIN' });
+	await assert.rejects(f.pay(), { code: 'DURABILITY_FAILED' });
+	await f.runtime.close();
+	f.volume.write = write;
+	const reopened = await fundingFixture(t, f.volume);
+	await assert.rejects(reopened.pay(), { code: 'DUPLICATE_PAYMENT' });
+	const before = (await reopened.activity())[0];
+	assert.equal(before.status, 'uncertain');
+	assert.equal(before.offerId, undefined);
+	assert.equal('lightningPaymentHash' in before, false);
+	reopened.node.listDirectFundingPayments = () => [
+		{ ...signed, requestId: '78'.repeat(16), status: 'ABORTED' },
+		signed
+	];
+	const recovered = (await reopened.activity())[0];
+	assert.equal(recovered.status, 'pending');
+	assert.equal(recovered.offerId, signed.offerId);
+	assert.equal(recovered.txid, signed.fundingTxid);
+	reopened.node.listDirectFundingPayments = () => [
+		{ ...signed, requestId: '78'.repeat(16), status: 'ABORTED' },
+		{ ...signed, status: 'CONFIRMED' }
+	];
+	assert.equal((await reopened.activity())[0].status, 'completed');
+	await assert.rejects(reopened.pay(), { code: 'DUPLICATE_PAYMENT' });
+	assert.equal((await reopened.fund()).status, 'completed');
+	assert.equal(reopened.calls.includes('funded'), false);
+});
+
+test('a failed initial journal write refuses funding before dispatch', async t => {
+	const f = await fundingFixture(t);
+	const write = f.volume.write;
+	f.volume.write = (key, value) => {
+		if (key === '/wallet/activity.json') throw Error('volume unavailable');
+		write(key, value);
+	};
+	await assert.rejects(f.fund(), { code: 'PERSISTENCE_ERROR' });
+	assert.equal(f.calls.includes('funded'), false);
+});
+
+test('a coded refusal releases the invoice, while an unconfirmed reply waits for evidence', async t => {
+	const f = await fundingFixture(t);
+	f.node.sendDirectFunding = async () => { throw Object.assign(Error('refused'), { code: 'OFFER_DECLINED' }); };
+	await assert.rejects(f.fund(), { code: 'OFFER_DECLINED' });
+	assert.equal((await f.activity())[0].status, 'failed');
+	assert.equal((await f.pay()).status, 'COMPLETED');
+	f.node.sendDirectFunding = async () => { throw Error('no answer'); };
+	await assert.rejects(f.fund({ requestId: 'review-two' }), { code: 'RESULT_UNCERTAIN' });
+	assert.equal((await f.activity())[1].status, 'uncertain');
+	await assert.rejects(f.pay(), { code: 'DUPLICATE_PAYMENT' });
+	f.node.listDirectFundingPayments = () => [{ ...signed, status: 'ABORTED' }];
+	assert.equal((await f.activity())[1].status, 'failed');
+	assert.equal((await f.pay()).status, 'COMPLETED');
+});
+
 test('the runtime forwards background state across node creation and stops on close', async () => {
 	const f = await fixture();
 	const states = [];
