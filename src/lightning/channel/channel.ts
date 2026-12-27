@@ -180,6 +180,7 @@ import type { ISigner } from '../keys/signer';
 import { ChannelSigner } from '../keys/signer';
 import type { IBuiltCommitment } from './commitment-builder';
 import {
+	deriveCommitmentKeys,
 	buildLocalCommitment,
 	aggregateLocalCommitmentSig,
 	buildRemoteCommitment,
@@ -15284,6 +15285,42 @@ export class Channel {
 				this._state.remoteConfig.dustLimitSatoshis
 			)
 		);
+	}
+
+	/**
+	 * Steps that derive the keys of the commitments a payment signs next: the
+	 * peer's next one, then our own next two (the HTLC's add and its removal).
+	 * The peer's second is not known until it revokes its first.
+	 */
+	nextCommitmentKeySteps(): (() => void)[] {
+		const step =
+			(isLocal: boolean, point: () => Buffer | null | undefined) =>
+			(): void => {
+				const state = this._state;
+				const at = state.remoteBasepoints && point();
+				if (at)
+					deriveCommitmentKeys(
+						state.localBasepoints,
+						state.remoteBasepoints!,
+						at,
+						isLocal
+					);
+			};
+		const local = (ahead: bigint) => (): Buffer =>
+			getPerCommitmentPoint(
+				this._state.localPerCommitmentSeed,
+				this._state.localCommitmentNumber + ahead
+			);
+		return [
+			step(
+				false,
+				() =>
+					this._state.remoteNextPerCommitmentPoint ??
+					this._state.remoteCurrentPerCommitmentPoint
+			),
+			step(true, local(1n)),
+			step(true, local(2n))
+		];
 	}
 
 	/**

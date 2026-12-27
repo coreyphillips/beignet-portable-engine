@@ -69,11 +69,15 @@ export function onionPayloadBytes(payloads: IHopPayload[]): number {
 
 /**
  * Construct a complete onion packet from a session key and hop payloads.
+ *
+ * `shared` is what computeSharedSecrets gives for this key and these hops, for
+ * a caller that has it already.
  */
 export function constructOnionPacket(
 	sessionKey: Buffer,
 	hops: { pubkey: Buffer; payload: IHopPayload }[],
-	associatedData?: Buffer
+	associatedData?: Buffer,
+	shared?: ReturnType<typeof computeSharedSecrets>
 ): IOnionPacket {
 	if (hops.length === 0) {
 		throw new Error('At least one hop is required');
@@ -82,11 +86,12 @@ export function constructOnionPacket(
 		throw new Error('Too many hops (max 20)');
 	}
 
-	const hopPubkeys = hops.map((h) => h.pubkey);
-	const { sharedSecrets, ephemeralKeys } = computeSharedSecrets(
-		sessionKey,
-		hopPubkeys
-	);
+	const { sharedSecrets, ephemeralKeys } =
+		shared ??
+		computeSharedSecrets(
+			sessionKey,
+			hops.map((h) => h.pubkey)
+		);
 
 	// Pre-encode all hop payloads
 	const encodedPayloads = hops.map((h) => encodeHopPayload(h.payload));
