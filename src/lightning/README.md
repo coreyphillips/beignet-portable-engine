@@ -316,6 +316,8 @@ Generated from `node/types.ts` by `npm run docs:tables`; edit the doc comments t
 | `preferAnchors?` | `boolean` | Prefer anchor channels (option_anchors_zero_fee_htlc_tx) when opening channels |
 | `largeChannels?` | `boolean` | option_wumbo (large_channels, bit 18, default false): advertise the bit and lift the BOLT 2 2^24 sat funding cap to MAX_WUMBO_FUNDING_SATOSHIS (10 BTC) for peers that also advertise it. Opens/accepts/splices with non-wumbo peers keep the 2^24 cap. |
 | `preferTaproot?` | `boolean` | Propose simple taproot channels (option_taproot) when opening channels. MuSig2 funding and commitment signing (deterministic verification nonces) are fully wired into the live state machine; the complete lifecycle (open, payments both directions, reestablish, cooperative close, force close) is validated against LND on regtest. Off by default because the feature bit is still in staging upstream (180/181); not recommended for mainnet balances yet. |
+| `auxiliaryChannels?` | `IAuxiliaryChannelConfig` | Asset channels (Taproot Assets, as LND and tapd deploy them): a provider that commits a second asset to taproot channels, and the callbacks that tie funding, payment and forwarding to the host's asset protocol. Setting it advertises the taproot overlay feature (optional bit 2025) with the simple taproot bit it depends on (181), which takes option_simple_close off the advertisement like any taproot advertisement does, and makes the node read the custom records (TLV types at or above 65536) of a peer's init. Unset, the default, the node sets none of those bits and rejects an unknown even init record as before. |
+| `beforeRestore?` | `(node: LightningNode) => void` | Called once with the node when it is built, before it restores from storage: so before any stored channel can call a hook of `auxiliaryChannels`. A host whose hooks need the node binds it here (issue #2093). Synchronous. A throw ends the construction before a stored row is read or rewritten. Unset, the default, nothing is called. |
 | `leaseRates?` | `ILeaseRates` | Liquidity ads (bLIP-0051) SELLER policy: when set, an inbound open_channel2 carrying request_funds is answered with a signed will_fund at these rates and the requested contribution is funded from the node's on-chain wallet (fundingProvider). Leave unset to never sell leases. |
 | `peerStorageEnabled?` | `boolean` | BOLT 1 peer storage (option_provide_storage, default true): store the latest peer_storage blob per channel/trusted peer and return it on reconnect, and push our own blob (set via distributePeerStorage) to capable peers. When false the feature bit is not advertised and both directions are disabled. |
 | `feeEstimator?` | `IFeeEstimator` | Fee estimator for dynamic fee rates |
@@ -852,6 +854,18 @@ const result3 = node.createInvoice({
   paymentMetadata: Buffer.from('order:12345')
 });
 
+// On a node with asset channels, an asset invoice (issue #2098, step 10):
+// paid in asset units through the hints its host gives, never through a hint
+// of the node's own channels, and offering basic_mpp only where its parts can
+// be collected. `inParts: false` keeps basic_mpp out for a peer that forwards
+// no parts. See "What an asset invoice advertises" in docs/EXTENSIONS.md.
+const assetInvoice = node.createInvoice({
+  amountMsat: 50_000_000n,
+  description: 'Units of an asset',
+  extraRoutingHints: [[quoteHint]], // the host's hint, e.g. a quote's
+  assetInvoice: {}
+});
+
 // Decode any BOLT 11 invoice
 const decoded = inv.decode(result.bolt11);
 // => { paymentHash, amountMsat, description, network, ... }
@@ -1333,6 +1347,8 @@ node.handleFundingSpent(channelId, Transaction.fromHex(rawHex), blockHeight, des
 node.handleNewBlock(blockHeight);
 ```
 
+A spend reported through `handleFundingSpent` should come from a read made after the latest `handleNewBlock`, since it counts at that tip (a parent close of a released conversion ends it 6 deep).
+
 ### Watchtowers
 
 Ship an encrypted justice kit to remote altruist towers at every revocation, so a breach is punished even while this node is offline. Towers speak LND's `wtwire` protocol; sessions are `reward = 0`. Legacy and anchor channels only (taproot is not backed up yet), client side only.
@@ -1371,7 +1387,7 @@ const result = await node.recoverFromStaticChannelBackup(scb.channels);
 | `payment:htlc-resolved` | `(event: IPaymentHtlcResolvedEvent)` | One offered HTLC of an outgoing payment reached a terminal state (fulfilled, irrevocably failed, or resolved on chain). A fulfilled HTLC is reported once, as `htlc:fulfilled` is. |
 | `payment:preimage` | `(event: IPaymentPreimageEvent)` | An outgoing payment's preimage became known, from update_fulfill_htlc or an on-chain claim, whatever the record's status was. From update_fulfill_htlc it is raised once per HTLC, as `htlc:fulfilled` is. |
 | `preimage:learned` | `(paymentHash: Buffer, preimage: Buffer)` | Preimage recorded (forwarding and settlement chokepoint). |
-| `invoice:settled` | `(data: { paymentHash: Buffer; bolt11: string; amountMsat: bigint })` | Invoice this node issued was settled. |
+| `invoice:settled` | `(data: { paymentHash: Buffer; bolt11: string; amountMsat: bigint; auxiliary?: true })` | Invoice this node issued was settled. |
 | `htlc:held` | `(data: { paymentHash: Buffer; amountMsat: bigint })` | HTLC parked by a hold invoice (one part; read `getHeldInvoiceSnapshot` for the committed set). |
 | `hold:accepted` | `(event: IHoldInvoiceStateEvent)` | A part joined a hold invoice's parked set, with the set's running total. A re-park on reestablish does not fire. Acceptance can be a partial MPP payment: compare `heldAmountMsat` with the full expected amount before committing funds. |
 | `hold:settled` | `(event: IHoldInvoiceStateEvent)` | A hold invoice's preimage was revealed and every parked part fulfilled. |
@@ -1388,7 +1404,7 @@ const result = await node.recoverFromStaticChannelBackup(scb.channels);
 | `channel:splice-txsigs-needed` | `(data: { channelId: Buffer; spliceTxid: Buffer; newFundingOutputIndex: number; externalInputIndices: number[] })` | A splice is withholding its tx_signatures on external inputs whose witnesses a third party owes: collect them and answer with `provideSpliceExternalWitness`. Re-armed per connection cycle. |
 | `channel:pending-close` | `(data: { channelId: Buffer; initiator: 'local' \| 'remote' })` | A cooperative close started. |
 | `channel:force-closing` | `(data: { channelId: Buffer; initiator: 'local' \| 'remote' })` | A force close started: this node broadcast its commitment (`local`) or the peer's appeared on chain (`remote`). |
-| `channel:closed` | `(data: { channelId: Buffer })` | Channel closed. |
+| `channel:closed` | `(data: { channelId: Buffer; unrecordedCloseTxid?: string })` | Channel closed. `unrecordedCloseTxid` is present only for an asset channel whose funding output was spent by a transaction the node took for the cooperative close and holds no close payload for. |
 | `channel:resolved` | `(data: { channelId: Buffer })` | All on-chain outputs of the close resolved. |
 | `channel:aborted` | `(temporaryChannelId: Buffer, reason: string)` | A negotiated but unfunded open was torn down. |
 | `channel:voided` | `(data: { channelId: Buffer })` | Unfunded or abandoned channel discarded. |
@@ -1397,11 +1413,13 @@ const result = await node.recoverFromStaticChannelBackup(scb.channels);
 | `composite-splice:stage` | `(data: ICompositeSpliceStageEvent)` | A composite splice-out (issue #1922) reached a stage; ABORTED carries the reason. |
 | `splice:aborted` | `(data: { channelId: Buffer; reason: string })` | A splice negotiation was unwound by tx_abort before its point of no return. |
 | `splice:conflicted` | `(data: { channelId: Buffer; spliceTxid: string; conflictTxid: string; inputIndex: number; height: number })` | An input of an in-flight splice that this node does not vouch for (a depth-locked splice carrying a stranger's coin, issue #760) was spent by another transaction, confirmed six deep while the splice is not on chain: the splice can never confirm. The node records it durably, raises `node:error` code `SPLICE_INPUT_CONFLICT`, and asks the peer to verify and revert; the request is re-sent every block and on reconnect until agreed. |
+| `splice:funding-conflicted` | `(data: { channelId: Buffer; spliceTxid: string; conflictTxid: string; inputIndex: number; height: number; previousFundingTxid?: string })` | A zero-conf splice this channel adopted at zero confirmations can never confirm: an input of it, this node's own wallet coins included, was spent by another transaction now six deep (issue #2248). The record is kept on the channel, read back at every start, and the node raises `node:error` code `SPLICE_FUNDING_CONFLICT` once per splice and conflict. It no longer rebroadcasts the splice or any later one, nor a close of this node that spends their outputs, and the channel lists `fundingConflict`, `htlcUsable` false and no sendable balance, its balance counted in `getBalance().conflictedBalanceMsat`. Nothing is rolled back. `previousFundingTxid` (display order) is the funding the splice spent, absent when the row names none. |
+| `splice:funding-conflict-cleared` | `(data: { channelId: Buffer; spliceTxid: string; conflictTxid: string })` | The chain shows a held splice after all (issue #2248): in the mempool, in a block, or confirmed by the funding watch. The hold is lifted, the splice is rebroadcast again, and its inputs are watched afresh, so a competing spend confirmed again is reported again. |
 | `splice:reverted` | `(data: { channelId: Buffer; spliceTxid: string; conflictTxid: string })` | A conflicted splice was unwound by agreement: both sides verified the conflict on their own chain view and returned to the pre-splice funding, which both still hold valid commitments for. The channel is NORMAL on the old outpoint, its watch re-armed; a `spliceInAndWait` on that splice rejects, and a direct-funding request behind it is failed (`direct-funding:offer:failed`, "the payer spent the offered coin elsewhere"), or, when its receipt already went out, its received record is marked REVERTED. |
 | `htlc:forward` | `(inChannelId: Buffer, outChannelId: Buffer, amountMsat: bigint, paymentHash: Buffer)` | An HTLC was relayed to the next hop. |
-| `htlc:forwarded` | `(data: { inChannelId: Buffer; outChannelId: Buffer; amountInMsat: bigint; amountOutMsat: bigint; feeMsat: bigint })` | A forwarded HTLC settled: the fee was earned. |
+| `htlc:forwarded` | `(data: { inChannelId: Buffer; outChannelId: Buffer; amountInMsat: bigint; amountOutMsat: bigint; feeMsat: bigint; auxiliary?: true; inAuxiliaryAmount?: bigint; inWireAmountMsat?: bigint; outAuxiliaryAmount?: bigint; outWireAmountMsat?: bigint; nextHopScid?: Buffer; inAllocations?: readonly { assetId: string; units: bigint }[]; outAllocations?: readonly { assetId: string; units: bigint }[] })` | A forwarded HTLC settled: the fee was earned. For a forward with an asset leg (issue #2098, step 7) it carries `auxiliary: true`, its amounts are what each leg was worth and never a carrier, and the fields beside them are those of IForwardingEvent, the next hop as a Buffer. |
 | `htlc:forward-failed` | `(data: { inChannelId: Buffer; outChannelId: Buffer })` | A forwarded HTLC failed downstream. |
-| `htlc:forward-refused` | `(data: { inChannelId: Buffer; outChannelId: Buffer; amountMsat: bigint; paymentHash: Buffer; reason: string; channelErrorCode?: ChannelErrorCode })` | The outgoing channel refused to add a forward, so it was failed back to the sender with temporary_channel_failure. Not a `node:error`: someone else's payment was turned away, nothing of this node's failed. `reason` is the channel's refusal ('Insufficient balance for HTLC', 'Max pending HTLCs exceeded', ...) and `channelErrorCode` its code, when the refusing arm gave one. |
+| `htlc:forward-refused` | `(data: { inChannelId: Buffer; outChannelId: Buffer; amountMsat: bigint; paymentHash: Buffer; reason: string; channelErrorCode?: ChannelErrorCode; auxiliary?: true })` | The outgoing channel refused to add a forward, so it was failed back to the sender with temporary_channel_failure. Not a `node:error`: someone else's payment was turned away, nothing of this node's failed. `reason` is the channel's refusal ('Insufficient balance for HTLC', 'Max pending HTLCs exceeded', ...) and `channelErrorCode` its code, when the refusing arm gave one. |
 | `htlc:fulfilled` | `(data: { channelId: Buffer; htlcId: bigint })` | The peer fulfilled an HTLC this node offered: a part of its own payment or the outgoing leg of a forward. Raised once per HTLC: a reconnect or restart raises it again only when this node had not yet stored what the fulfil settled (the preimage, the forward or the payment record). |
 | `htlc:failed` | `(data: { channelId: Buffer; htlcId: bigint })` | The peer failed an HTLC this node offered: a part of its own payment or the outgoing leg of a forward. |
 | `broadcast:tx` | `(tx: Buffer)` | Transaction to broadcast on chain. |
@@ -1414,6 +1432,7 @@ const result = await node.recoverFromStaticChannelBackup(scb.channels);
 | `peer:error` | `(pubkey: string, error: Error)` | Peer error (networking mode). |
 | `porch:status` | `(status: IPorchHostStatus)` | A Porch relay's standbys changed: the relay became reachable, was lost or refused the node, or a visitor connected or left. Carries that relay's whole status; `state: 'ready'` means links through it work. |
 | `peer:warning` | `(warning: { pubkey: string; channelId: Buffer \| null; text: string })` | A peer sent a BOLT 1 warning, which leaves the connection and its channels as they were, so it is not a `node:error`. `channelId` is null for a connection-level warning (the all-zero id); `text` is the peer's text as printable ASCII. |
+| `raw-custom-message` | `(message: { peerPubkey: string; type: number; payload: Buffer })` | A registered experimental wire message, without an envelope. Networking supplies the authenticated Noise peer identity; external transports must authenticate handlePeerMessage's peer argument. |
 | `custom-message` | `(message: { peerPubkey: string; version: number; subtype: number; payload: Buffer })` | A beignet custom message (type 44069) arrived from a peer. |
 | `peer_storage:retrieved` | `(peerPubkey: string, blob: Buffer)` | A peer returned the blob it stores for this node (BOLT 1 peer storage), unpadded. |
 | `onion:received` | `(payload: IOnionMessagePayload)` | Onion message received (type 513). |
@@ -1476,13 +1495,41 @@ const result = await node.recoverFromStaticChannelBackup(scb.channels);
 | `ffor:issuer-retired` | `(data: { mailboxId: Buffer; reason: string })` | Issuer role: a delegated offer stopped issuing, with the reason. |
 <!-- events:LightningNodeEvents:end -->
 
+### Raw experimental peer messages
+
+Protocols with their own wire types can register those types and exchange exact
+payload bytes through the authenticated Noise connection:
+
+```ts
+const releaseTypes = node.registerRawCustomMessageTypes([32768, 32769]);
+node.on('raw-custom-message', ({ peerPubkey, type, payload }) => {
+  // Decode and validate the protocol message before acting on it.
+});
+node.sendRawCustomMessage(peerPubkey, 32768, encodedPayload);
+// Release this registration when the protocol integration is stopped.
+releaseTypes();
+```
+
+Register before connecting. Types must be unused integers from 32768 through
+65535; built-in Beignet types cannot be intercepted. Required even types are
+accepted only while registered. Registrations can overlap and each release
+function is idempotent. Payloads are limited to 65533 bytes, leaving two bytes
+for the BOLT 8 message type. Each subscriber receives its own payload copy.
+
+Sending requires a connected peer and preserves the existing recovery and lane
+gates. Network events identify the Noise-authenticated sender. Hosts that call
+`handlePeerMessage` through their own transport must authenticate that sender
+themselves. Registration does not negotiate or advertise protocol features and
+does not add asset-channel support. The host owns negotiation and protocol
+validation. The `sendCustomMessage` API below retains its envelope format.
+
 ### Beignet custom messages (type 44069)
 
 Beignet-to-beignet extensions ride one odd BOLT 1 message type, `44069`, as `[u16 version][u16 subtype][payload]`; other implementations ignore it (`message/custom.ts`, `BeignetCustomSubtype`). Reserved subtypes: 1 to 5 JIT receive, 16 to 22 direct funding, 32 to 33 recovery guardian sessions, 48 to 55 the swap provider (`swaps/README.md`), and 64 to 65 splice conflict recovery (issue #760): `SPLICE_CONFLICT` (64) `[32 channel_id][32 splice_txid][32 conflict_txid][u16 input_index]` asks the peer to verify on its own chain that the named splice input was spent elsewhere at depth and to revert to the pre-splice funding; `SPLICE_CONFLICT_ACK` (65) `[32 channel_id][32 splice_txid][u8 agreed][u16 reason_len][reason]` reports the outcome. Txids are in `tx.getHash()` byte order. A receiver never reverts on the peer's word: it fetches the spender, checks it takes an input other than the shared funding input, reads the depth from the outpoint's own history, and refuses (`agreed=0`, with a reason) on any shortfall; the requester re-asks on every block and on reconnect (`message/splice-conflict.ts`).
 
 Channel-scoped events carry an **object**, not a bare id: `node.on('channel:ready', ({ channelId }) => ...)`, where `channelId` is a 32-byte Buffer. `announcement:ready`, `channel:aborted` and `sweep:uneconomic` are the exceptions and pass the Buffer as their first argument. `BeignetNode` normalizes all of these to hex strings.
 
-`LightningNode` reports operational problems through `node:error` and never emits the bare `'error'` event, so `node.on('error', ...)` does not compile. The error's `code` is a `NodeErrorCode`, a closed union of every code the node raises, so a `switch` over it can be exhaustive. Splice conflict recovery (issue #760) adds the code `SPLICE_INPUT_CONFLICT`, raised once per conflicted splice alongside `splice:conflicted`. `ChannelManager` does emit `'error'` as `(channelId: Buffer | null, error: string, code?: ChannelErrorCode)`, so code that drives a `ChannelManager` directly (most unit tests) should attach a listener, even a noop, to avoid unhandled-error throws.
+`LightningNode` reports operational problems through `node:error` and never emits the bare `'error'` event, so `node.on('error', ...)` does not compile. The error's `code` is a `NodeErrorCode`, a closed union of every code the node raises, so a `switch` over it can be exhaustive. Splice conflict recovery (issue #760) adds the code `SPLICE_INPUT_CONFLICT`, raised once per conflicted splice alongside `splice:conflicted`. An adopted zero-conf splice that can never confirm (issue #2248) adds `SPLICE_FUNDING_CONFLICT`, raised once per splice and conflict alongside `splice:funding-conflicted`: the channel is held, `listChannels()` gives it a `fundingConflict` with `htlcUsable` false and nothing sendable, and `getBalance()` counts its balance in `conflictedBalanceMsat` (flagged `conflictedBalanceIncludesSplice` without the kept offsets) instead of the three usual figures, until the chain shows the splice. While held the channel refuses every update and commitment of its own and splices and cooperative closes both ways, each with a reason naming the splice, the input, the conflict and its height. Its one exit is our commitment on the funding the splice spent, at the adoption's commitment number: while the signatures kept then cover it and no later commitment was signed (`fundingConflict.exit` `'earlier-funding-close'`), every force close, the operator's and each automatic one, publishes it there; otherwise every force close is refused with the reason and why (`exitBlockedBy`), and the HTLC deadline backstops raise `HTLC_DEADLINE_HELD` naming the `funding-conflict` hold. Below six confirmations it refuses new HTLCs alone (docs/SPLICE-LOCK-DEPTH.md section 3). `ChannelManager` does emit `'error'` as `(channelId: Buffer | null, error: string, code?: ChannelErrorCode)`, so code that drives a `ChannelManager` directly (most unit tests) should attach a listener, even a noop, to avoid unhandled-error throws.
 
 A channel refusal carries a `ChannelErrorCode` (`WRONG_STATE`, `BUSY`, `INSUFFICIENT_BALANCE`, `LIMIT_EXCEEDED`, `OPEN_NOT_FUNDED` and so on) on its ERROR action, on the `ChannelResult` a `ChannelManager` method returns, and on a `CHANNEL_ERROR` `node:error` as `channelErrorCode`. The arms that serve a local request (an add, a fee update, a close, a splice, a quiescence, an open, an RBF) set one; a refusal of something the peer sent may not yet, so treat an absent code as unclassified. Other coded errors follow the same shape, a `CodedError` with an enum `code`: `PeerError` (`PeerErrorCode`) from `PeerManager.sendToPeer`, and `JitReceiveError` (`JitReceiveErrorCode`) from the wallet side of a JIT receive.
 

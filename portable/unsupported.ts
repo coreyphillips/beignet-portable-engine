@@ -17,7 +17,10 @@ export const promises = {
 	resolveTxt: unavailable
 };
 export const resolveSrv = unavailable,
-	resolveTxt = unavailable;
+	resolveTxt = unavailable,
+	isDeepStrictEqual = unavailable,
+	serialize = unavailable,
+	deserialize = unavailable;
 export const tmpdir = () => '/tmp',
 	homedir = () => '/wallet',
 	hostname = () => 'embedded-wallet';
@@ -29,6 +32,9 @@ export default {
 	promises,
 	resolveSrv,
 	resolveTxt,
+	isDeepStrictEqual,
+	serialize,
+	deserialize,
 	tmpdir,
 	homedir,
 	hostname

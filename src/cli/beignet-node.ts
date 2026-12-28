@@ -6,6 +6,7 @@
  * class with plain JSON return types.
  */
 
+import { isAssetOpeningType } from '../lightning/features/asset-opening';
 import type { IrohDaemonConfig } from './iroh-config';
 import { validateIrohConfig } from './iroh-config';
 import type { PorchDaemonConfig } from './porch-config';
@@ -80,12 +81,35 @@ import { createWalletStorage } from './wallet-storage';
 import type { OnchainSweepInfo, OnchainSweepRequest } from './onchain-sweep';
 import { OnchainSweeps } from './onchain-sweep';
 import { ensurePrivateDir, writeFileAtomic } from './fs-utils';
-import { holdDbRestoredChannels } from './restore';
+import { dbRestoreMarkerPath, holdDbRestoredChannels } from './restore';
+import { writeAssetChannelFrame } from './asset-channel-frame';
 import { deriveBackupMacKey, writeBackupMac } from './backup-mac';
+import { generateFinalDaemonWallet } from '../lightning/storage/final-wallet-generation';
+import { bindFinalDaemonView } from '../lightning/storage/final-daemon-admission';
+import type { IFinalWalletBinding } from '../lightning/storage/final-wallet-format';
+import { requireLegacyWallet } from '../lightning/storage/wallet-format-guard';
+import { assertLegacyWalletFile } from '../lightning/storage/final-wallet-format';
 import { nodeStorageView } from './node-storage-view';
+import {
+	ENGINE_VERSION,
+	ExtensionHost,
+	carryExtensionRows,
+	validateExtensions
+} from './extension';
+import type {
+	ExtensionFixedOutputFees,
+	IBeignetExtension,
+	IExtensionAuxiliarySupply,
+	IExtensionInfo
+} from './extension';
 import { EProtocol } from '../types/electrum';
 import { LightningNode } from '../lightning/node/lightning-node';
-import { CommitmentType, OutputType } from '../lightning/chain/types';
+import {
+	CommitmentType,
+	OutputStatus,
+	OutputType
+} from '../lightning/chain/types';
+import type { ITrackedOutput } from '../lightning/chain/types';
 import { DF_DEFAULT_UNPAIRED_SPLICE_DEPTH } from '../lightning/direct-funding/receiver/types';
 import { SPLICE_LOCK_DEPTH_ACCEPT_MAX as DF_UNPAIRED_SPLICE_DEPTH_MAX } from '../lightning/message/splice';
 import { assertBolt1String } from '../lightning/message/field-rules';
@@ -108,6 +132,22 @@ import {
 	spliceFeeSats
 } from '../lightning/channel/splice-weight';
 import {
+	ASSET_CONVERSION_BUMP_TEXTS,
+	ASSET_CONVERSION_CANCEL_TEXTS,
+	ASSET_CONVERSION_START_TEXTS
+} from '../lightning/channel/asset-conversion-transport';
+import { FINAL_CONVERSION_TEXTS } from '../lightning/storage/final-conversion-exits';
+import type {
+	IEarlierSignatureExport,
+	IEarlierSignatureOperatorValues
+} from '../lightning/channel/earlier-signature';
+import type {
+	IConversionBumpResult,
+	IConversionCancelResult,
+	IConversionStartResult,
+	IConversionStatus
+} from '../lightning/channel/asset-opening-provider';
+import {
 	COMPOSITE_SPLICE_RETENTION_MS,
 	CompositeSpliceRefusalCode
 } from '../lightning/node/composite-splice-engine';
@@ -116,6 +156,10 @@ import type {
 	ICompositeSpliceStageEvent
 } from '../lightning/node/composite-splice-engine';
 import type { ICompositeSpliceRecord } from '../lightning/channel/composite-splice-record';
+import {
+	conflictedLocalBalanceMsat,
+	heldSpliceEntry
+} from '../lightning/channel/channel-helpers';
 import {
 	compositeSpliceStageAtLeast,
 	compositeSpliceStageIsTerminal
@@ -131,7 +175,9 @@ import type { ILightningError, IPaymentInfo } from '../lightning/node/types';
 import type { IInvoiceInfo } from '../lightning/storage/types';
 import type { IPeerTransportOptions } from '../lightning/transport/duplex-transport';
 import { normalizeHexPubkey } from '../lightning/validation';
+import { FixedOutputFeeError } from '../lightning/wallet/fixed-output-fees';
 import { WalletFundingProvider } from '../lightning/wallet/wallet-funding-provider';
+import { finalOpeningWalletOutpoints } from '../lightning/storage/final-opening-candidate';
 import type {
 	IStoredPaymentRef,
 	SqliteStorage
@@ -174,6 +220,7 @@ import {
 } from '../lightning/invoice/types';
 import {
 	LnCoinType,
+	bip32RootFromSeed,
 	deriveLightningKeysFromSeed
 } from '../lightning/keys/wallet-keys';
 import type {
@@ -189,10 +236,15 @@ import type {
 	IGuardianHostEvent,
 	IGuardianHostStatus,
 	IRotationEvent,
-	IGuardianReplicationEvent
+	IGuardianReplicationEvent,
+	IAuxiliaryRestoreChannel
 } from '../lightning/recovery';
 import {
+	AuxiliaryGuardianRestoreError,
+	AuxiliaryRestoreRefusedError,
+	refusedAuxiliaryChannels,
 	RestoreRefusedError,
+	storedAuxiliaryChannelIds,
 	RestoreRotatedError,
 	buildGuardianRecovery,
 	parseGuardianEntry,
@@ -283,7 +335,12 @@ import type {
 	IRebalanceExecutionSummary,
 	IRebalanceResult
 } from '../lightning/node/types';
+import type {
+	AuxiliaryForwardGate,
+	AuxiliaryPaymentGate
+} from '../lightning/node/types';
 import {
+	AuxiliaryProviderRequiredError,
 	InvalidRequestError,
 	ChannelFundingUnavailableError,
 	ChannelFundingUnavailableCode,
@@ -292,7 +349,11 @@ import {
 	PaymentStatus,
 	PaymentWaitTimeoutError
 } from '../lightning/node/types';
-import { isAnchorChannel, ChannelState } from '../lightning/channel/types';
+import {
+	isAnchorChannel,
+	isOverlayChannel,
+	ChannelState
+} from '../lightning/channel/types';
 import type { ChannelErrorCode } from '../lightning/channel/channel-actions';
 import { isRecencyUnproven } from '../lightning/channel/channel-state';
 import type { Channel } from '../lightning/channel/channel';
@@ -321,6 +382,7 @@ import type {
 	PorchRelayInfo,
 	ChannelInfo,
 	PaymentInfo,
+	PaymentUnresolved,
 	PayAllQuote,
 	InvoiceInfo,
 	DecodedInvoice,
@@ -367,6 +429,7 @@ import type {
 	ChannelPolicyUpdateParams,
 	HoldInvoiceInfo,
 	HoldInvoiceEvent,
+	AssetRestoreRefusal,
 	GraphInfo,
 	GraphChannelInfo,
 	GraphChannelPolicy,
@@ -476,6 +539,18 @@ export interface BeignetNodeOptions
 	maxInboundPeers?: number;
 	/** Open anchor channels (default true); false opens legacy static_remotekey channels. */
 	preferAnchors?: boolean;
+	/** Opt in to an original, freshly generated regtest type-80 wallet. */
+	finalTaprootWallet?: boolean;
+	/** Enroll a new regtest wallet for type-80 payments, splicing and closes. */
+	finalCommitmentUpdates?: boolean;
+	/** Enroll a fresh regtest wallet for dual-funded asset channel opening. */
+	dualFundedAssets?: boolean;
+	/** Enroll a fresh regtest wallet for asset channel splices. */
+	assetSplice?: boolean;
+	/** Enroll a fresh regtest wallet for revocable asset payouts across splices. */
+	assetSpliceRecovery?: boolean;
+	/** Enroll a fresh regtest wallet that runs plain final channels and recoverable asset channels side by side. */
+	assetConversion?: boolean;
 	/**
 	 * option_wumbo (large_channels, default false): advertise the bit and lift
 	 * the 2^24 sat funding cap (up to 10 BTC) for peers that also advertise it.
@@ -665,6 +740,14 @@ export interface BeignetNodeOptions
 	 * wallet keeps its default console output.
 	 */
 	logger?: ILogger;
+	/**
+	 * Host extensions to run inside this node (docs/EXTENSIONS.md). Each is
+	 * attached once the on-chain wallet exists and again after every
+	 * in-process rebuild; the daemon serves its routes under `/x/<id>`. A
+	 * malformed entry refuses create() with INVALID_PARAMS, and one that
+	 * throws while running is reported by `GET /extensions` and left out.
+	 */
+	extensions?: readonly IBeignetExtension[];
 	/** Multiple Electrum servers for failover redundancy */
 	electrumServers?: Array<{ host: string; port: number; tls?: boolean }>;
 	/** Path for automated periodic backups (enables backup scheduling) */
@@ -985,6 +1068,46 @@ export interface IReportedGuardian {
  * refuses credentials in guardian URLs, but a descriptor is data from a
  * capsule, and a readonly route must not be the place that leaks one.
  */
+/**
+ * Issue #2098, step 7: the fields that mark a forward with an asset leg, as
+ * the daemon shows them, amounts as decimal strings. Nothing for an
+ * ordinary forward, whose row and event keep exactly their old keys.
+ */
+function forwardMarks(f: {
+	auxiliary?: true;
+	inAuxiliaryAmount?: bigint;
+	inWireAmountMsat?: bigint;
+	outAuxiliaryAmount?: bigint;
+	outWireAmountMsat?: bigint;
+	nextHopScid?: string;
+}): Pick<
+	ForwardingEventInfo,
+	| 'auxiliary'
+	| 'inAuxiliaryAmount'
+	| 'inWireAmountMsat'
+	| 'outAuxiliaryAmount'
+	| 'outWireAmountMsat'
+	| 'nextHopScid'
+> {
+	if (f.auxiliary !== true) return {};
+	return {
+		auxiliary: true,
+		...(f.inAuxiliaryAmount !== undefined
+			? { inAuxiliaryAmount: f.inAuxiliaryAmount.toString() }
+			: {}),
+		...(f.inWireAmountMsat !== undefined
+			? { inWireAmountMsat: f.inWireAmountMsat.toString() }
+			: {}),
+		...(f.outAuxiliaryAmount !== undefined
+			? { outAuxiliaryAmount: f.outAuxiliaryAmount.toString() }
+			: {}),
+		...(f.outWireAmountMsat !== undefined
+			? { outWireAmountMsat: f.outWireAmountMsat.toString() }
+			: {}),
+		...(f.nextHopScid !== undefined ? { nextHopScid: f.nextHopScid } : {})
+	};
+}
+
 function redactUrl(url: string): string {
 	try {
 		const parsed = new URL(url);
@@ -1263,12 +1386,61 @@ function paymentAmountSats(info: IPaymentInfo): number {
 }
 
 /**
+ * Issue #2098, step 9: the fee of an asset payment sent in parts, from its
+ * record: what its parts that did not fail asked their first hops to carry
+ * over what they were worth (`_auxiliaryPartsSent` beside
+ * `_auxiliaryPartAmounts`). Undefined for any other record, and for one
+ * whose keys cannot be read, which is then answered as before.
+ */
+function assetPartsFeeMsat(info: IPaymentInfo): bigint | undefined {
+	if (info.direction !== PaymentDirection.OUTGOING || !info.auxiliary) {
+		return undefined;
+	}
+	const rawSent = info.metadata?._auxiliaryPartsSent;
+	const rawValues = info.metadata?._auxiliaryPartAmounts;
+	if (!rawSent || !rawValues) return undefined;
+	try {
+		const sent = JSON.parse(rawSent) as Record<
+			string,
+			{ route?: unknown; failed?: unknown }
+		>;
+		const values = JSON.parse(rawValues) as Record<string, unknown>;
+		let fee = 0n;
+		let counted = 0;
+		for (const [key, part] of Object.entries(sent)) {
+			if (!part || part.failed === true) continue;
+			const route = part.route;
+			const value = values[key];
+			if (typeof route !== 'string' || typeof value !== 'string') {
+				return undefined;
+			}
+			const over = BigInt(route) - BigInt(value);
+			fee += over > 0n ? over : 0n;
+			counted++;
+		}
+		return counted > 0 ? fee : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The key a part of an asset payment is recorded under, `<channel
+ * hex>:offered-<id>`, from an entry of getAuxiliaryPaymentHtlcs.
+ */
+function assetPartKey(entry: { channelId: Buffer; htlcId: bigint }): string {
+	return `${entry.channelId.toString('hex')}:offered-${entry.htlcId}`;
+}
+
+/**
  * The fee a payment paid, in msat, or undefined when the record does not
  * say. An MPP record's route is its first part only, so its fee is what left
  * the node over what the invoice asked (#1008). An incoming payment's fee is
  * a JIT LSP's skim: what the invoice asked over what the node was credited.
  */
 function paymentFeeMsat(info: IPaymentInfo): bigint | undefined {
+	const parts = assetPartsFeeMsat(info);
+	if (parts !== undefined) return parts;
 	if (info.sentMsat !== undefined && info.sentMsat >= info.amountMsat) {
 		return info.sentMsat - info.amountMsat;
 	}
@@ -1276,6 +1448,18 @@ function paymentFeeMsat(info: IPaymentInfo): bigint | undefined {
 		return info.amountMsat - info.receivedMsat;
 	}
 	return info.route?.totalFeeMsat;
+}
+
+/**
+ * Why a payment failed, in words, or undefined when the record does not say.
+ * An onion failure code wins; a payment that failed locally has none, and
+ * only the engine's failureReason explains it.
+ */
+function paymentFailureDescription(info: IPaymentInfo): string | undefined {
+	if (info.failureCode !== undefined) {
+		return describeFailureCode(info.failureCode);
+	}
+	return info.failureReason || undefined;
 }
 
 /**
@@ -1554,6 +1738,13 @@ export interface AsyncSpendClaim {
 	 * charges one claim per report (issue #977).
 	 */
 	settled?: boolean;
+	/**
+	 * Issue #2098, step 9: the part of an asset payment sent in parts this
+	 * claim was opened for, as `<channel hex>:offered-<id>`. Such a claim is
+	 * released when its part fails, and the settle of the payment charges
+	 * the parts that did not.
+	 */
+	part?: string;
 }
 
 /**
@@ -2157,7 +2348,8 @@ export function holdInvoiceEvent(e: IHoldInvoiceStateEvent): HoldInvoiceEvent {
 		minFinalCltvExpiry: e.minFinalCltvExpiry,
 		earliestExpiry: e.earliestExpiry,
 		cancelMarginBlocks: e.cancelMarginBlocks,
-		cancelHeight: e.cancelHeight
+		cancelHeight: e.cancelHeight,
+		...(e.auxiliary === true ? { auxiliary: true as const } : {})
 	};
 }
 
@@ -2196,6 +2388,127 @@ export function jitInvoiceError(err: unknown): unknown {
 }
 
 /**
+ * The operator's cancel rate cap, the owner's 6c decision: 1,000 sat/vB
+ * (#2151 Step 6c1). It caps the bump's rate too (#2151 Step 6d, section 9).
+ */
+const MAX_CONVERSION_CANCEL_SATS_PER_VBYTE = 1000;
+
+/** A conversion command's engine refusals: its exact texts, and those that take a suffix. */
+interface IConversionRefusals {
+	exact: readonly string[];
+	prefixed: readonly string[];
+}
+
+/** The cancel's refusals (#2151 Step 6c1, section 9). */
+const CANCEL_REFUSALS: IConversionRefusals = {
+	exact: [
+		ASSET_CONVERSION_CANCEL_TEXTS.notOffered,
+		ASSET_CONVERSION_CANCEL_TEXTS.noReleased,
+		ASSET_CONVERSION_CANCEL_TEXTS.reverted,
+		ASSET_CONVERSION_CANCEL_TEXTS.noInput,
+		ASSET_CONVERSION_CANCEL_TEXTS.lockOnDisk,
+		ASSET_CONVERSION_CANCEL_TEXTS.exitRequested,
+		ASSET_CONVERSION_CANCEL_TEXTS.closeStarted,
+		ASSET_CONVERSION_CANCEL_TEXTS.inBlock,
+		ASSET_CONVERSION_CANCEL_TEXTS.closedChannel,
+		ASSET_CONVERSION_CANCEL_TEXTS.conflicted,
+		ASSET_CONVERSION_CANCEL_TEXTS.noChain,
+		ASSET_CONVERSION_CANCEL_TEXTS.noFeerate
+	],
+	prefixed: [
+		ASSET_CONVERSION_CANCEL_TEXTS.unreadable,
+		ASSET_CONVERSION_CANCEL_TEXTS.hostFailed,
+		ASSET_CONVERSION_CANCEL_TEXTS.invalid
+	]
+};
+
+/** The bump's refusals (#2151 Step 6d, sections 9 and 12.1). */
+const BUMP_REFUSALS: IConversionRefusals = {
+	exact: [
+		ASSET_CONVERSION_BUMP_TEXTS.notOffered,
+		ASSET_CONVERSION_BUMP_TEXTS.noMember,
+		ASSET_CONVERSION_BUMP_TEXTS.noReleased,
+		ASSET_CONVERSION_BUMP_TEXTS.reverted,
+		ASSET_CONVERSION_BUMP_TEXTS.notPayer,
+		ASSET_CONVERSION_BUMP_TEXTS.noOutput,
+		ASSET_CONVERSION_BUMP_TEXTS.notSigned,
+		ASSET_CONVERSION_BUMP_TEXTS.lockOnDisk,
+		ASSET_CONVERSION_BUMP_TEXTS.exitRequested,
+		ASSET_CONVERSION_BUMP_TEXTS.closeStarted,
+		ASSET_CONVERSION_BUMP_TEXTS.inBlock,
+		ASSET_CONVERSION_BUMP_TEXTS.closedChannel,
+		ASSET_CONVERSION_BUMP_TEXTS.cancelled,
+		ASSET_CONVERSION_BUMP_TEXTS.conflicted,
+		ASSET_CONVERSION_BUMP_TEXTS.noFeerate,
+		ASSET_CONVERSION_BUMP_TEXTS.notAbove
+	],
+	prefixed: [
+		ASSET_CONVERSION_BUMP_TEXTS.unreadable,
+		ASSET_CONVERSION_BUMP_TEXTS.hostFailed,
+		ASSET_CONVERSION_BUMP_TEXTS.invalid
+	]
+};
+
+/**
+ * The start's refusals (#2151 E1, A2.2): every fixed text the transport
+ * names, and every text that begins "Asset conversion requires ", which in
+ * the engine is always a refusal.
+ */
+const START_REFUSALS: IConversionRefusals = {
+	exact: Object.values(ASSET_CONVERSION_START_TEXTS),
+	prefixed: ['Asset conversion requires ']
+};
+
+/** A start's agreement reference: 1 to 64 bytes in hex, either case (#2151 E1, A1.4). */
+const CONVERSION_REFERENCE = /^(?:[0-9a-fA-F]{2}){1,64}$/;
+
+/**
+ * Whether an engine error is one of a conversion command's refusals
+ * (#2151 Step 6c1, section 9, and Step 6d, section 9): one of its exact
+ * texts, or one of those that take a suffix. The reservation read's own
+ * unreadable text (walletHeld) is the unreadable refusal too (v1.2 item 4,
+ * and N2 for the bump).
+ */
+function isConversionRefusal(
+	message: string,
+	refusals: IConversionRefusals
+): boolean {
+	return (
+		message === FINAL_CONVERSION_TEXTS.walletHeld ||
+		refusals.exact.includes(message) ||
+		refusals.prefixed.some((p): boolean => message.startsWith(p))
+	);
+}
+
+/**
+ * The operator's rate for a conversion command, as the engine's option
+ * (#2151 Steps 6c1 and 6d): none without a rate, so only a missing rate
+ * falls back to the estimate; else ceil(satsPerVbyte * 250) sat/kw, so a
+ * small positive rate never rounds to 0 (v1.1 item 24). A rate that is not
+ * a positive finite number, or is above the cap, is INVALID_PARAMS.
+ */
+function conversionRateOption(satsPerVbyte?: number): {
+	feeratePerKw?: number;
+} {
+	if (satsPerVbyte === undefined) return {};
+	if (
+		typeof satsPerVbyte !== 'number' ||
+		!Number.isFinite(satsPerVbyte) ||
+		satsPerVbyte <= 0
+	)
+		throw new BeignetError(
+			BeignetErrorCode.INVALID_PARAMS,
+			'satsPerVbyte must be a positive number'
+		);
+	if (satsPerVbyte > MAX_CONVERSION_CANCEL_SATS_PER_VBYTE)
+		throw new BeignetError(
+			BeignetErrorCode.INVALID_PARAMS,
+			'satsPerVbyte must be at most ' + MAX_CONVERSION_CANCEL_SATS_PER_VBYTE
+		);
+	return { feeratePerKw: Math.ceil(satsPerVbyte * 250) };
+}
+
+/**
  * A 32-byte channel id as hex. Buffer.from(x, 'hex') silently truncates at the
  * first non-hex character, so an unchecked id reaches the engine as a short
  * buffer and reads as a malformed-argument fault rather than a bad request.
@@ -2223,6 +2536,27 @@ function requirePaymentHashHex(value: unknown, field = 'paymentHash'): Buffer {
 		);
 	}
 	return Buffer.from(value, 'hex');
+}
+
+/**
+ * A closing or errored channel's local balance as the daemon's errored and
+ * pending-close figures count it. A channel held on an adopted splice that
+ * can never confirm (issue #2248) counts on the funding the dead splice
+ * spent, as getBalance's conflictedBalanceMsat does: its live balance still
+ * holds what a splice-in added, whose other coins come back on chain as
+ * their pledges lapse, so the live figure would count them twice.
+ */
+function closingOrErroredLocalMsat(
+	node: LightningNode,
+	ch: { channelId: Buffer; localBalanceMsat: bigint; fundingConflict?: unknown }
+): bigint {
+	if (!ch.fundingConflict) return ch.localBalanceMsat;
+	const state = node
+		.getChannelManager()
+		.getChannel(ch.channelId)
+		?.getFullState();
+	const held = state ? conflictedLocalBalanceMsat(state) : null;
+	return held ? held.msat : ch.localBalanceMsat;
 }
 
 /**
@@ -2265,7 +2599,9 @@ const CLOSING_CHANNEL_STATES: ReadonlySet<ChannelState> = new Set([
 /**
  * Whether a channel can still come to take a new HTLC (issue #967): one that
  * is closing, closed or failed cannot, looked through a pending reestablish,
- * and neither can one under a recency hold, which ends only in a close.
+ * and neither can one under a recency hold, which ends only in a close. Nor
+ * one held on an adopted splice that can never confirm (issue #2248): only
+ * the chain lifts that hold, so a payment fails at once rather than wait.
  */
 function canBecomeUsable(channel: Channel): boolean {
 	const st = channel.getFullState();
@@ -2273,7 +2609,11 @@ function canBecomeUsable(channel: Channel): boolean {
 		st.state === ChannelState.AWAITING_REESTABLISH && st.preReestablishState
 			? st.preReestablishState
 			: st.state;
-	return !CLOSING_CHANNEL_STATES.has(effective) && !isRecencyUnproven(st);
+	return (
+		!CLOSING_CHANNEL_STATES.has(effective) &&
+		!isRecencyUnproven(st) &&
+		heldSpliceEntry(st) === null
+	);
 }
 
 /**
@@ -2389,6 +2729,93 @@ function listenerLabel(kind: ListenerKind): string {
 /** How long `connectPeer` waits for a dial unless `connectTimeoutMs` says otherwise. */
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
 
+/** An asset channel a capsule restore holds, as the daemon answers it. */
+export interface IRestoreAssetChannel {
+	channelId: ChannelIdHex;
+	/** The peer's node id, hex. */
+	peerPubkey: string;
+	/** The capacity of the channel's funding output. */
+	capacitySats: number;
+}
+
+/**
+ * The mark of a PENDING payment record that a capsule restore left without
+ * the channel of its HTLC, as a row carries it. Undefined for every other
+ * record, and for a marked one that has since got an outcome.
+ */
+function paymentUnresolved(
+	record: IPaymentInfo
+): PaymentUnresolved | undefined {
+	if (record.status !== PaymentStatus.PENDING || !record.unresolved) {
+		return undefined;
+	}
+	return {
+		code: record.unresolved.code,
+		channelIds: record.unresolved.channelIds.map((id) => id as ChannelIdHex)
+	};
+}
+
+function restoreAssetChannel(
+	channel: IAuxiliaryRestoreChannel
+): IRestoreAssetChannel {
+	return {
+		channelId: channel.channelId as ChannelIdHex,
+		peerPubkey: channel.peerPubkey,
+		capacitySats: Number(channel.capacitySatoshis)
+	};
+}
+
+/**
+ * What a refused capsule restore says of the asset channels it was refused
+ * for: the code and the list of `error.details.assetChannels`. Undefined
+ * for any other error.
+ */
+export function assetRestoreRefusalOf(
+	err: unknown
+): AssetRestoreRefusal | undefined {
+	if (
+		!(err instanceof BeignetError) ||
+		(err.code !== 'ASSET_RESTORE_REFUSED' &&
+			err.code !== 'ASSET_PROVIDER_REQUIRED')
+	) {
+		return undefined;
+	}
+	const listed = (
+		err.details as { assetChannels?: IRestoreAssetChannel[] } | undefined
+	)?.assetChannels;
+	if (!Array.isArray(listed)) return undefined;
+	return {
+		code: err.code,
+		assetChannels: listed.map((channel) => ({ ...channel }))
+	};
+}
+
+/**
+ * The asset channels a capsule restore run with omitAssetChannels left out:
+ * at Tier 2 the ones the engine skipped, and at Tier 1, where the backup is
+ * all there is, its entries with an asset channel type.
+ */
+export function restoreOmittedAssetChannels(result: {
+	tier: 1 | 2;
+	scb: IStaticChannelBackup;
+	omittedAuxiliaryChannels?: IAuxiliaryRestoreChannel[];
+}): IRestoreAssetChannel[] {
+	if (result.tier === 2) {
+		return (result.omittedAuxiliaryChannels ?? []).map(restoreAssetChannel);
+	}
+	return result.scb.channels
+		.filter(
+			(entry) =>
+				/^([0-9a-f]{2})+$/i.test(entry.channelType) &&
+				isOverlayChannel(Buffer.from(entry.channelType, 'hex'))
+		)
+		.map((entry) => ({
+			channelId: entry.channelId as ChannelIdHex,
+			peerPubkey: entry.peerNodeId,
+			capacitySats: Number(entry.fundingSatoshis)
+		}));
+}
+
 export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	private fforReceiveService?: FforReceiveService;
 	private offlineReceive?: OfflineReceive;
@@ -2429,6 +2856,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * throws before its close.
 	 */
 	private _nodeStorageView?: IStorageBackend & IWalletDataStorage;
+	/** The host of options.extensions; absent when none were given. */
+	private _extensionHost?: ExtensionHost;
 	/** Wallet-owned output script that force-close sweeps pay into. */
 	private sweepDestinationScript?: Buffer;
 	/** Background timer retrying wallet sweep-address resolution (see scheduleSweepAddressRefresh). */
@@ -2456,6 +2885,12 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	private recoveryGuardianSet: IParsedGuardian[] = [];
 	/** The node-level recovery config fragment initNode passes at construction. */
 	private recoveryNodeConfig?: INodeConfig['recovery'];
+	/** The asset channel support of the node last built, for a restore to ask. */
+	private _restoreAuxiliaryChannels?: INodeConfig['auxiliaryChannels'];
+	/** Whether the node being built runs asset channels, and so gets the gate. */
+	private _gatesAssetPayments = false;
+	/** The extension that supplies the node's asset channels, when one does. */
+	private _assetProviderId?: string;
 	/** The assembled run decision (guardian modes only). */
 	private _recoveryRun?: Extract<GuardianBootDecision, { kind: 'run' }>;
 	/** The env named a guardian set the journal has since rotated away from. */
@@ -2539,6 +2974,11 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		firstArrivalAt?: number;
 		settleUntil?: number;
 		lastReason?: string;
+		/** Asset channels: set when the apply was refused for the ones the
+		 *  capsule holds, with the list the route would answer. */
+		refusal?: AssetRestoreRefusal;
+		/** Asset channels: the asset entries a Tier 1 apply skipped. */
+		skippedAssetChannels?: IRestoreAssetChannel[];
 		settleTimer?: ReturnType<typeof setTimeout>;
 		ceilingTimer?: ReturnType<typeof setTimeout>;
 	} = { phase: 'idle' };
@@ -2770,6 +3210,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	private _nodeSecret?: Buffer;
 	/** The mnemonic's BIP39 seed once derived; read through walletSeed(). */
 	private _walletSeed?: Buffer;
+	private generatedFinalBinding?: IFinalWalletBinding;
 	private _storageEncryptionKey?: Buffer;
 	/**
 	 * A Tier 2 capsule restore replaced the database underneath this daemon;
@@ -2844,7 +3285,11 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				`unknown network '${opts.network}': expected 'mainnet', 'testnet', 'signet' or 'regtest'`
 			);
 		}
+		// Before the lock and the database: a description the node cannot
+		// serve is refused with nothing held.
+		if (opts.extensions !== undefined) validateExtensions(opts.extensions);
 		if (opts.storage !== undefined) {
+			requireLegacyWallet(opts.storage);
 			const refusal = injectedStorageRefusal(opts.storage);
 			if (refusal !== null) throw new BeignetError('INVALID_PARAMS', refusal);
 			if (opts.backupPath !== undefined) {
@@ -2866,7 +3311,92 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				);
 			}
 		}
-		const mnemonic = opts.mnemonic || generateMnemonic();
+		if (
+			opts.finalCommitmentUpdates !== undefined &&
+			(typeof opts.finalCommitmentUpdates !== 'boolean' ||
+				(opts.finalCommitmentUpdates && opts.finalTaprootWallet !== true))
+		)
+			throw new BeignetError(
+				'INVALID_PARAMS',
+				'Final commitment updates require an enrolled final wallet'
+			);
+		if (
+			opts.dualFundedAssets !== undefined &&
+			(typeof opts.dualFundedAssets !== 'boolean' ||
+				(opts.dualFundedAssets &&
+					(opts.finalTaprootWallet !== true || opts.finalCommitmentUpdates)))
+		)
+			throw new BeignetError(
+				'INVALID_PARAMS',
+				'Dual-funded assets require a separately enrolled final wallet'
+			);
+		const spliceModes = [opts.assetSplice, opts.assetSpliceRecovery];
+		if (
+			spliceModes.some(
+				(mode) => mode !== undefined && typeof mode !== 'boolean'
+			) ||
+			(spliceModes.includes(true) &&
+				(opts.finalTaprootWallet !== true ||
+					opts.finalCommitmentUpdates ||
+					opts.dualFundedAssets ||
+					(opts.assetSplice && opts.assetSpliceRecovery)))
+		)
+			throw new BeignetError(
+				'INVALID_PARAMS',
+				'Asset splicing requires a separately enrolled final wallet'
+			);
+		if (
+			opts.assetConversion !== undefined &&
+			(typeof opts.assetConversion !== 'boolean' ||
+				(opts.assetConversion &&
+					(opts.finalTaprootWallet !== true ||
+						opts.finalCommitmentUpdates ||
+						opts.dualFundedAssets ||
+						opts.assetSplice ||
+						opts.assetSpliceRecovery)))
+		)
+			throw new BeignetError(
+				'INVALID_PARAMS',
+				'Asset conversion requires a separately enrolled final wallet'
+			);
+		if (
+			opts.finalTaprootWallet !== undefined &&
+			typeof opts.finalTaprootWallet !== 'boolean'
+		)
+			throw new BeignetError(
+				'INVALID_PARAMS',
+				'finalTaprootWallet must be a boolean'
+			);
+		if (
+			opts.finalTaprootWallet &&
+			(opts.network !== 'regtest' ||
+				opts.storage ||
+				opts.storageEncryption === false ||
+				(opts.recoveryMode !== undefined && opts.recoveryMode !== 'off') ||
+				opts.recoveryAutoApply ||
+				opts.recoveryGuardians?.length)
+		)
+			throw new BeignetError(
+				'INVALID_PARAMS',
+				'Final wallet requires regtest, encrypted local SQLite and full database backup'
+			);
+		if (
+			opts.finalTaprootWallet &&
+			opts.mnemonic !== undefined &&
+			!bip39.validateMnemonic(opts.mnemonic)
+		)
+			throw new BeignetError('INVALID_PARAMS', 'Invalid final wallet mnemonic');
+		const fresh =
+			opts.finalTaprootWallet && opts.mnemonic === undefined
+				? generateFinalDaemonWallet(
+						opts.finalCommitmentUpdates,
+						opts.dualFundedAssets,
+						opts.assetSplice,
+						opts.assetSpliceRecovery,
+						opts.assetConversion
+				  )
+				: undefined;
+		const mnemonic = fresh?.mnemonic ?? (opts.mnemonic || generateMnemonic());
 		const networkName = opts.network;
 		// Before the lock and the database, so a node refused for another
 		// node's Electrum TLS setting leaves nothing held. initNode claims it.
@@ -2890,6 +3420,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			dataDir === undefined ? undefined : ensurePrivateDir(dataDir);
 
 		const instance = new BeignetNode(mnemonic, networkName, dataDir);
+		instance.generatedFinalBinding = fresh?.binding;
 		await instance.init(opts);
 		if (dirMode?.error) {
 			instance.log('warn', 'Could not restrict data directory permissions', {
@@ -2941,6 +3472,34 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		}
 
 		this._storageEncryptionKey = encryptionKey;
+		if (opts.finalTaprootWallet) {
+			for (const marker of [
+				this.capsuleRestoreMarkerPath(),
+				dbRestoreMarkerPath(dbPath)
+			]) {
+				if (nodeFs().lstatSync(marker, { throwIfNoEntry: false }))
+					throw new Error('Final wallet has a pending legacy restore');
+			}
+			const Sqlite = sqliteStorageClass();
+			const nodeId = getPublicKey(this.nodeSecret()).toString('hex');
+			const store = this.generatedFinalBinding
+				? Sqlite.createFinalWallet(dbPath, this.generatedFinalBinding)
+				: Sqlite.openFinalWallet(dbPath, {
+						encryptionKey: encryptionKey!,
+						finalCommitmentUpdates: opts.finalCommitmentUpdates,
+						dualFundedAssets: opts.dualFundedAssets,
+						assetSplice: opts.assetSplice,
+						assetSpliceRecovery: opts.assetSpliceRecovery,
+						assetConversion: opts.assetConversion,
+						network: networkName,
+						nodeId
+				  });
+			this.generatedFinalBinding = undefined;
+			this.storage = store;
+			store.assertFinalDaemonIdentity(nodeId);
+			this._bootOpts = opts;
+			return;
+		}
 		// A Tier 2 capsule restore that crashed mid-swap left its durable
 		// marker; finish the install before anything opens the database.
 		this.finishStagedCapsuleRestore(dbPath);
@@ -2973,8 +3532,15 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	private async init(opts: BeignetNodeOptions): Promise<void> {
 		if (opts.logLevel) this.logLevel = opts.logLevel;
 		if (opts.logger) this.logger = opts.logger;
+		if (opts.extensions && opts.extensions.length > 0) {
+			this._extensionHost = new ExtensionHost(opts.extensions, {
+				engineVersion: ENGINE_VERSION,
+				log: (level, message, data): void => this.log(level, message, data)
+			});
+		}
 		this.autoGossipSync = opts.autoGossipSync ?? true;
-		this.peerStorageEnabled = opts.peerStorageEnabled ?? true;
+		this.peerStorageEnabled =
+			!opts.finalTaprootWallet && (opts.peerStorageEnabled ?? true);
 		this.rapidGossipSync = opts.rapidGossipSync ?? true;
 		this.rapidGossipSyncUrl = opts.rapidGossipSyncUrl;
 		if (opts.recoveryLeaseCheckIntervalMs !== undefined) {
@@ -3158,13 +3724,22 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		}
 
 		// 3. Open storage: the caller's backend as given, else SQLite.
-		if (opts.storage) {
-			this.storageInjected = true;
-			this.storage = opts.storage;
-			this.storage.open();
-			this._bootOpts = opts;
-		} else {
-			this.openSqliteStorage(opts);
+		try {
+			if (opts.storage) {
+				this.storageInjected = true;
+				this.storage = opts.storage;
+				this.storage.open();
+				this._bootOpts = opts;
+			} else {
+				this.openSqliteStorage(opts);
+			}
+		} catch (err) {
+			try {
+				if (!opts.storage) this.storage?.close();
+			} finally {
+				this.releaseLock();
+			}
+			throw err;
 		}
 
 		// Recovery Protocol boot decision (docs/RECOVERY-PROTOCOL.md section
@@ -3212,7 +3787,178 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			return;
 		}
 
-		await this.initNode(opts);
+		await this.buildNode(opts);
+	}
+
+	/**
+	 * initNode, releasing the extensions when the build fails part-way: one
+	 * attached to a wallet whose node never came up is fenced and stopped,
+	 * and a later build attaches it again.
+	 */
+	private async buildNode(opts: BeignetNodeOptions): Promise<void> {
+		try {
+			await this.initNode(opts);
+		} catch (err) {
+			// Read before the fence below settles every extension as stopped.
+			const refusal = this.assetProviderRequired(err);
+			this._extensionHost?.fenceForRebuild();
+			throw refusal ?? err;
+		}
+	}
+
+	/**
+	 * The engine's refusal of a restore that holds asset channels (issue
+	 * #2093), as the daemon's own: ASSET_RESTORE_REFUSED when the extension
+	 * that supplies the node's asset channels did not say it can restore
+	 * them, and ASSET_PROVIDER_REQUIRED when no extension supplies any.
+	 * Nothing of the restore was installed either way. Undefined for any
+	 * other failure. The refusal of a capsule restore carries the channels
+	 * under `details.assetChannels`: what the same restore would leave out
+	 * were it run with omitAssetChannels.
+	 */
+	private assetRestoreRefusal(err: unknown): BeignetError | undefined {
+		const held = refusedAuxiliaryChannels(err);
+		const withChannels = (refusal: BeignetError): BeignetError => {
+			if (held) {
+				refusal.details = { assetChannels: held.map(restoreAssetChannel) };
+			}
+			return refusal;
+		};
+		if (
+			err instanceof AuxiliaryRestoreRefusedError ||
+			err instanceof AuxiliaryGuardianRestoreError
+		) {
+			return withChannels(
+				new BeignetError('ASSET_RESTORE_REFUSED', err.message)
+			);
+		}
+		if (err instanceof AuxiliaryProviderRequiredError) {
+			const count = err.channelIds.length;
+			return withChannels(
+				new BeignetError(
+					'ASSET_PROVIDER_REQUIRED',
+					`This restore holds ${count} asset channel${
+						count === 1 ? '' : 's'
+					} ` +
+						'and no extension attached to this wallet can run them, so ' +
+						'nothing was restored. Restore it with the extension that ' +
+						'opened them.'
+				)
+			);
+		}
+		return undefined;
+	}
+
+	/**
+	 * The engine's refusal to run stored asset channels without their
+	 * provider (issue #2093), as the daemon's own: a stable code and a
+	 * sentence an operator can act on. Anything else comes back undefined.
+	 * The engine threw before it rewrote a row, so the same database starts
+	 * once the extension that supplies the provider is attached.
+	 */
+	private assetProviderRequired(err: unknown): BeignetError | undefined {
+		if (!(err instanceof AuxiliaryProviderRequiredError)) return undefined;
+		const count = err.channelIds.length;
+		const failed = (this._extensionHost?.describe() ?? []).filter(
+			(extension) => extension.state === 'failed'
+		);
+		this.log('error', 'Asset channels are stored and nothing can run them', {
+			channelIds: [...err.channelIds]
+		});
+		return new BeignetError(
+			'ASSET_PROVIDER_REQUIRED',
+			`This wallet has ${count} asset channel${count === 1 ? '' : 's'} and ` +
+				'no extension attached to it can run them, so it was not started ' +
+				'and nothing was changed. Start it with the extension that ' +
+				'opened them.' +
+				failed
+					.map(
+						(extension) =>
+							` Extension "${extension.id}" failed: ` +
+							`${extension.error ?? 'unknown error'}.`
+					)
+					.join('')
+		);
+	}
+
+	/**
+	 * The wallet's funding provider for one build. With a fee policy from the
+	 * extension that supplies asset channels, it also prepares the fee coins
+	 * of their fixed-output transactions, journalled in the node's own
+	 * database under the wallet's identity. A policy the wallet refuses
+	 * leaves the extension and its provider in place, so a wallet that holds
+	 * asset channels starts: the provider is an ordinary one that reports
+	 * its fee coin pool unavailable, by the typed error everything that
+	 * needs a fee coin then fails with, and the node opens and accepts no
+	 * asset channel while it is.
+	 */
+	private walletFundingProvider(
+		supply: IExtensionAuxiliarySupply | undefined
+	): WalletFundingProvider {
+		const finalOpeningCandidates = this._bootOpts?.finalTaprootWallet
+			? (): ReturnType<SqliteStorage['loadFinalOpenings']> =>
+					this.sqlite()!.loadFinalOpenings()
+			: undefined;
+		const finalSpliceOutpoints =
+			this._bootOpts?.finalCommitmentUpdates ||
+			this._bootOpts?.assetSplice ||
+			this._bootOpts?.assetSpliceRecovery ||
+			this._bootOpts?.assetConversion
+				? (options?: { tolerant?: boolean }): Set<string> =>
+						this.sqlite()!.loadFinalSpliceWalletOutpoints(
+							options?.tolerant
+								? {
+										tolerant: true,
+										report: (text): void => this.log('warn', text)
+								  }
+								: undefined
+						)
+				: undefined;
+		const fees: ExtensionFixedOutputFees | undefined = supply?.fixedOutputFees;
+		if (supply === undefined || fees === undefined) {
+			return new WalletFundingProvider(this.wallet, {
+				finalOpeningCandidates,
+				finalSpliceOutpoints
+			});
+		}
+		try {
+			return new WalletFundingProvider(this.wallet, {
+				finalOpeningCandidates,
+				finalSpliceOutpoints,
+				fixedOutputFees: {
+					storage: this.storage,
+					maxFeeSatoshis: fees.maxFeeSatoshis,
+					maxTotalFeeSatoshis: fees.maxTotalFeeSatoshis,
+					maxPreparationFeeSatoshis: fees.maxPreparationFeeSatoshis,
+					...(fees.feeCoinCount !== undefined
+						? { feeCoinCount: fees.feeCoinCount }
+						: {}),
+					...(fees.preparationFeeRatePerVbyte !== undefined
+						? { preparationFeeRatePerVbyte: fees.preparationFeeRatePerVbyte }
+						: {}),
+					...(fees.walletCallTimeoutMs !== undefined
+						? { walletCallTimeoutMs: fees.walletCallTimeoutMs }
+						: {})
+				}
+			});
+		} catch (err) {
+			const refusal = new FixedOutputFeeError(
+				'FEE_POLICY_REFUSED',
+				'operator',
+				'The wallet refused the fixed-output fee policy of extension ' +
+					`"${supply.id}": ${(err as Error).message}`
+			);
+			this._extensionHost?.feePolicyRefused(supply.id, refusal);
+			this.log('warn', refusal.message, {
+				extension: supply.id,
+				code: refusal.code
+			});
+			return new WalletFundingProvider(this.wallet, {
+				finalOpeningCandidates,
+				finalSpliceOutpoints,
+				fixedOutputFeeRefusal: refusal
+			});
+		}
 	}
 
 	/**
@@ -3338,8 +4084,34 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		}
 		this.wallet = walletResult.value;
 
+		// 3b. Host extensions (docs/EXTENSIONS.md): attached to the wallet
+		// before anything can spend from it, and before the node is built so
+		// an extension can stand between the two. attach() contains every
+		// failure: an extension that throws is reported and left out.
+		await this._extensionHost?.attach({
+			network: this.networkName,
+			dataDir: this.dataDir,
+			wallet: this.wallet,
+			storage: () => this.storage
+		});
+
+		// 3c. Asset channels (issue #2093): what the attached extensions supply
+		// for the node about to be built. Two providers are refused here,
+		// before anything is built on either. Without one, everything below
+		// is as it was before the members existed.
+		const supplied = this._extensionHost?.auxiliarySupply();
+
 		// 4. Create funding provider from wallet
-		const fundingProvider = new WalletFundingProvider(this.wallet);
+		const fundingProvider = this.walletFundingProvider(supplied);
+		if (opts.finalTaprootWallet)
+			await fundingProvider.renewFinalOpeningPledges();
+		const auxiliary = supplied;
+		// Kept for a restore this process runs later: it is refused when it
+		// holds asset channels this provider does not say it can restore.
+		this._restoreAuxiliaryChannels = auxiliary?.auxiliaryChannels;
+		this._gatesAssetPayments = auxiliary !== undefined;
+		this._assetProviderId = auxiliary?.id;
+		this._extensionHost?.keepUntilDrained(auxiliary?.id);
 
 		// 5. Create electrum backend for chain monitoring
 		const electrumBackend = new ElectrumBackend(this.wallet.electrum);
@@ -3486,6 +4258,13 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		// node comes through here, so each gets a fresh view of the database
 		// it runs on.
 		this._nodeStorageView = nodeStorageView(this.storage);
+		if (opts.finalTaprootWallet)
+			bindFinalDaemonView(
+				this._nodeStorageView as SqliteStorage,
+				bip32RootFromSeed(this.walletSeed()),
+				fundingProvider,
+				electrumBackend
+			);
 		const constructStarted = Date.now();
 		this.node = LightningNode.fromMnemonic(this.mnemonic, {
 			coinType,
@@ -3709,6 +4488,25 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			alias: opts.alias,
 			announcedAddresses,
 			fundingProvider,
+			...(auxiliary ? { auxiliaryChannels: auxiliary.auxiliaryChannels } : {}),
+			// Extensions that asked for the node are given it by the node
+			// itself, as soon as it is constructed and before it restores a
+			// stored channel: no hook of a provider runs unbound. The one
+			// whose provider this node is built with has to take it, or the
+			// construction ends there (ASSET_PROVIDER_FAILED) with nothing
+			// restored and the half-built node taken down.
+			...(this._extensionHost?.binds()
+				? {
+						beforeRestore: (node: LightningNode): void => {
+							try {
+								this._extensionHost?.bindNode(node, auxiliary?.id);
+							} catch (err) {
+								node.destroy();
+								throw err;
+							}
+						}
+				  }
+				: {}),
 			preferAnchors: opts.preferAnchors,
 			largeChannels: opts.largeChannels,
 			chainBackend: electrumBackend,
@@ -3756,6 +4554,18 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			recovery: this.recoveryNodeConfig
 		});
 		this._nodeConstructMs = Date.now() - constructStarted;
+		// An asset payment leaves through the extension that holds the node,
+		// not through a route of this daemon, so the node itself asks the
+		// wallet's limits about it (issue #2093). Only a node that runs asset
+		// channels can send one.
+		if (this._gatesAssetPayments) {
+			this.node.setAuxiliaryPaymentGate((payment) =>
+				this.admitAssetPayment(payment)
+			);
+			// Issue #2098, step 7: and a forward with an asset leg, which
+			// drain mode refuses before anything of it is offered.
+			this.node.setAuxiliaryForwardGate(() => this.admitAssetForward());
+		}
 		// A deferred restore of the stored network map reports when it ends.
 		this.node.on('graph:restored', () => {
 			const stats = this.getGraphRestoreStats();
@@ -3817,8 +4627,12 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			// this event sees the settled payment already counted. Charged at
 			// what actually left the node, fees included, where the record
 			// says; the reservation (amount plus fee cap) otherwise (#1008).
+			// Issue #2098, step 9: a payment sent in parts is charged what
+			// every part that did not fail asked its first hop to carry.
+			const parts = this._assetPartsSpendSats(info.paymentHash);
 			this._chargeAsyncSpendClaim(pi.paymentHash, {
-				actualSats: sentSats(info)
+				actualSats: parts ?? sentSats(info),
+				...(parts !== undefined ? { whole: true } : {})
 			});
 			this.log('info', 'Payment sent', {
 				paymentHash: pi.paymentHash,
@@ -3827,6 +4641,27 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			});
 			this.emit('payment:sent', pi);
 		});
+		// Issue #2098, step 9: a part of an asset payment sent in parts that
+		// ends without paying gives its claim back, while the payment's other
+		// parts still hold theirs.
+		this.node.on(
+			'payment:htlc-resolved',
+			(event: {
+				paymentHash: Buffer;
+				channelId: Buffer;
+				htlcId: bigint;
+				state: string;
+			}) => {
+				if (event.state !== 'failed' && event.state !== 'onchain-resolved') {
+					return;
+				}
+				this._releaseAssetPartClaim(
+					event.paymentHash,
+					`${event.channelId.toString('hex')}:offered-${event.htlcId}`,
+					event.state === 'failed'
+				);
+			}
+		);
 		this.node.on('payment:failed', (info: IPaymentInfo) => {
 			const pi = this.toPaymentInfo(info);
 			// The one place a failure report touches the daily budget (issue
@@ -3862,7 +4697,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			const channelId = data.channelId.toString('hex');
 			this.log('info', 'Channel ready', { channelId });
 			this.refreshStaticChannelBackup();
-			this.emit('channel:ready', { channelId });
+			this.emit('channel:ready', {
+				channelId,
+				...this.assetChannelMark(data.channelId)
+			});
 		});
 		// A channel that can take a new HTLC again (issue #967): it reached
 		// NORMAL on channel_ready, or finished reestablishing on a reconnect.
@@ -3895,7 +4733,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			deferEmit(() => {
 				const channel = usableNode.getChannelManager().getChannel(channelId);
 				if (!channel?.acceptsNewHtlcs()) return;
-				this.emit('channel:usable', { channelId: channelId.toString('hex') });
+				this.emit('channel:usable', {
+					channelId: channelId.toString('hex'),
+					...this.assetChannelMark(channelId)
+				});
 			});
 		this.node.on('channel:ready', (data: { channelId: Buffer }) =>
 			announceUsable(data.channelId)
@@ -3909,18 +4750,27 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		// usable where the reestablish could not (still SPLICING then, or a
 		// taproot channel parked until splice_locked). One channel grown by
 		// splice is the whole of a typical wallet.
+		// A held splice that the chain shows after all lifts its channel's hold
+		// (issue #2248).
 		for (const event of [
 			'splice:complete',
 			'splice:aborted',
-			'splice:reverted'
+			'splice:reverted',
+			'splice:funding-conflict-cleared'
 		] as const) {
 			this.node.on(event, (data: { channelId: Buffer }) =>
 				announceUsable(data.channelId)
 			);
 		}
-		// The funding quarantine lifting says so only in its structured log.
+		// The funding quarantine lifting says so only in its structured log, as
+		// does the soft hold of an adopted splice lifting (issue #2248).
 		this.node.on('log', (entry: IStructuredLog) => {
-			if (entry?.action !== 'funding_missing_quarantine_lifted') return;
+			if (
+				entry?.action !== 'funding_missing_quarantine_lifted' &&
+				entry?.action !== 'adopted_conflict_soft_cleared'
+			) {
+				return;
+			}
 			const idHex = entry.data?.channelId;
 			if (typeof idHex === 'string') announceUsable(Buffer.from(idHex, 'hex'));
 		});
@@ -3942,7 +4792,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			const channelId = data.channelId.toString('hex');
 			this.log('info', 'Channel closed', { channelId });
 			this.refreshStaticChannelBackup();
-			this.emit('channel:closed', { channelId });
+			this.emit('channel:closed', {
+				channelId,
+				...this.assetChannelMark(data.channelId)
+			});
 		});
 		this.node.on('channel:voided', (data: { channelId: Buffer }) => {
 			const channelId = data.channelId.toString('hex');
@@ -3954,7 +4807,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				}
 			);
 			this.refreshStaticChannelBackup();
-			this.emit('channel:voided', { channelId });
+			this.emit('channel:voided', {
+				channelId,
+				...this.assetChannelMark(data.channelId)
+			});
 		});
 		// A resolved channel leaves the SCB channel set (state becomes CLOSED),
 		// so refresh here. Also relay the event: it is the true terminal event
@@ -3976,7 +4832,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				return;
 			}
 			this.log('info', 'Channel resolved', { channelId });
-			this.emit('channel:resolved', { channelId });
+			this.emit('channel:resolved', {
+				channelId,
+				...this.assetChannelMark(data.channelId)
+			});
 		});
 		// Refresh the SCB when a splice LOCKS, not when it is initiated: only now
 		// does fundingTxid hold the new post-splice outpoint, so the backup encodes
@@ -4048,6 +4907,65 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				});
 			}
 		);
+		// An adopted zero-conf splice that can never confirm (issue #2248).
+		this.node.on(
+			'splice:funding-conflicted',
+			(data: {
+				channelId: Buffer;
+				spliceTxid: string;
+				conflictTxid: string;
+				inputIndex: number;
+				height: number;
+				previousFundingTxid?: string;
+			}) => {
+				const channelId = data.channelId.toString('hex');
+				this.log(
+					'warn',
+					'Adopted splice can never confirm: an input was spent elsewhere; the channel is held',
+					{
+						channelId,
+						spliceTxid: data.spliceTxid,
+						conflictTxid: data.conflictTxid,
+						inputIndex: data.inputIndex,
+						height: data.height
+					}
+				);
+				this.emit('splice:funding-conflicted', {
+					channelId,
+					spliceTxid: data.spliceTxid,
+					conflictTxid: data.conflictTxid,
+					inputIndex: data.inputIndex,
+					height: data.height,
+					...(data.previousFundingTxid !== undefined
+						? { previousFundingTxid: data.previousFundingTxid }
+						: {})
+				});
+			}
+		);
+		this.node.on(
+			'splice:funding-conflict-cleared',
+			(data: {
+				channelId: Buffer;
+				spliceTxid: string;
+				conflictTxid: string;
+			}) => {
+				const channelId = data.channelId.toString('hex');
+				this.log(
+					'info',
+					'The chain shows the held splice; the hold is lifted',
+					{
+						channelId,
+						spliceTxid: data.spliceTxid,
+						conflictTxid: data.conflictTxid
+					}
+				);
+				this.emit('splice:funding-conflict-cleared', {
+					channelId,
+					spliceTxid: data.spliceTxid,
+					conflictTxid: data.conflictTxid
+				});
+			}
+		);
 		this.node.on(
 			'splice:reverted',
 			(data: {
@@ -4080,7 +4998,11 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				// see on screen found nothing (issue #681).
 				const fundingTxid = txidToDisplayHex(data.fundingTxid);
 				this.log('info', 'Channel opening', { channelId, fundingTxid });
-				this.emit('channel:opening', { channelId, fundingTxid });
+				this.emit('channel:opening', {
+					channelId,
+					fundingTxid,
+					...this.assetChannelMark(data.channelId)
+				});
 			}
 		);
 		this.node.on(
@@ -4093,7 +5015,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				});
 				this.emit('channel:pending-close', {
 					channelId,
-					initiator: data.initiator
+					initiator: data.initiator,
+					...this.assetChannelMark(data.channelId)
 				});
 			}
 		);
@@ -4107,7 +5030,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				});
 				this.emit('channel:force-closing', {
 					channelId,
-					initiator: data.initiator
+					initiator: data.initiator,
+					...this.assetChannelMark(data.channelId)
 				});
 			}
 		);
@@ -4116,12 +5040,13 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		// only payment:received).
 		this.node.on(
 			'invoice:settled',
-			(data: { paymentHash: Buffer; bolt11: string; amountMsat: bigint }) => {
-				const info = {
-					paymentHash: data.paymentHash.toString('hex'),
-					bolt11: data.bolt11,
-					amountSats: Number(data.amountMsat / 1000n)
-				};
+			(data: {
+				paymentHash: Buffer;
+				bolt11: string;
+				amountMsat: bigint;
+				auxiliary?: true;
+			}) => {
+				const info = this.invoiceSettledInfo(data);
 				this.log('info', 'Invoice settled', {
 					paymentHash: info.paymentHash,
 					amountSats: info.amountSats
@@ -4157,7 +5082,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 					minFinalCltvExpiry: e.minFinalCltvExpiry,
 					earliestExpiry: e.earliestExpiry,
 					cancelMarginBlocks: e.cancelMarginBlocks,
-					cancelHeight: e.cancelHeight
+					cancelHeight: e.cancelHeight,
+					...(e.auxiliary === true ? { auxiliary: true as const } : {})
 				}),
 				reason: e.reason
 			});
@@ -4193,20 +5119,36 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				amountInMsat: bigint;
 				amountOutMsat: bigint;
 				feeMsat: bigint;
+				auxiliary?: true;
+				inAuxiliaryAmount?: bigint;
+				inWireAmountMsat?: bigint;
+				outAuxiliaryAmount?: bigint;
+				outWireAmountMsat?: bigint;
+				nextHopScid?: Buffer;
 			}) => {
+				// Issue #2098, step 7: a forward with an asset leg carries its
+				// marks, as strings, in the log and the event alike.
+				const marks = forwardMarks({
+					...data,
+					...(data.nextHopScid
+						? { nextHopScid: data.nextHopScid.toString('hex') }
+						: { nextHopScid: undefined })
+				});
 				this.log('info', 'HTLC forwarded', {
 					inChannelId: data.inChannelId.toString('hex'),
 					outChannelId: data.outChannelId.toString('hex'),
 					amountInSats: (data.amountInMsat / 1000n).toString(),
 					amountOutSats: (data.amountOutMsat / 1000n).toString(),
-					feeMsat: data.feeMsat.toString()
+					feeMsat: data.feeMsat.toString(),
+					...marks
 				});
 				this.emit('htlc:forwarded', {
 					inChannelId: data.inChannelId.toString('hex'),
 					outChannelId: data.outChannelId.toString('hex'),
 					amountInMsat: data.amountInMsat.toString(),
 					amountOutMsat: data.amountOutMsat.toString(),
-					feeMsat: data.feeMsat.toString()
+					feeMsat: data.feeMsat.toString(),
+					...marks
 				});
 			}
 		);
@@ -4228,7 +5170,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				reason: data.reason,
 				...(data.channelErrorCode !== undefined
 					? { channelErrorCode: data.channelErrorCode }
-					: {})
+					: {}),
+				// Issue #2098, step 7: a forward with an asset leg, marked.
+				...(data.auxiliary === true ? { auxiliary: true as const } : {})
 			};
 			this.log('info', 'HTLC forward refused', info);
 			this.emit('htlc:forward-refused', info);
@@ -4675,6 +5619,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		// the rehydrated ledger; needs the chain source and the node up.
 		await this.node.startSwapProvider();
 
+		// 12d. Host extensions: start() runs in the background, so a slow or
+		// hung extension never holds the node's boot.
+		this._extensionHost?.startInBackground();
+
 		// 13. Recover any funds stranded at the funding-key fallback address from
 		// past force-close sweeps (sessions where no wallet address was available).
 		// No-op when the fallback address is empty. Runs in the background, but
@@ -4702,15 +5650,6 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * because a large wallet's first scan is legitimately slow.
 	 */
 	private static INITIAL_SYNC_TIMEOUT_MS = 120_000;
-
-	/**
-	 * Bound on init's wallet sweep-address resolution: the same untimed
-	 * handshake would otherwise hang BeignetNode.create() itself, before any
-	 * later bound can apply (issue #548 review, found by the silent-server
-	 * test). On expiry init proceeds with the funding-key fallback and the
-	 * background refresh keeps retrying.
-	 */
-	private static STARTUP_ADDRESS_LOOKUP_TIMEOUT_MS = 15_000;
 
 	/**
 	 * Race a promise against a timeout, resolving undefined on expiry. The
@@ -4759,6 +5698,30 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * no quorum to decide ownership with, which a fresh boot cannot proceed
 	 * past; a restarting daemon self-heals when the guardians return).
 	 */
+	/**
+	 * Refuse to start in a guardian recovery mode over stored asset
+	 * channels. A guardian restore puts the journal's rows on another
+	 * device, where nothing can answer for an asset channel, and there it
+	 * can only be refused after the takeover has fenced this one: the
+	 * channel would be lost between the two. So no journal that holds one
+	 * is ever replicated. Only reads the database.
+	 */
+	private refuseGuardianModeOverAssetChannels(mode: RecoveryMode): void {
+		const held = storedAuxiliaryChannelIds(this.storage);
+		if (held.length === 0) return;
+		const one = held.length === 1;
+		throw new BeignetError(
+			'ASSET_GUARDIAN_START_REFUSED',
+			`This wallet holds ${held.length} asset channel${one ? '' : 's'} ` +
+				`(${held.join(', ')}) and its recovery mode is ${mode}, which ` +
+				`backs it up to guardians. A guardian backup cannot restore an ` +
+				`asset channel, so the wallet was not started and nothing was ` +
+				`sent to a guardian. Close the asset channel${one ? '' : 's'}, ` +
+				`or start without the guardian backup (recovery mode ` +
+				`peer-storage or off).`
+		);
+	}
+
 	private async prepareRecovery(opts: BeignetNodeOptions): Promise<void> {
 		const mode = parseRecoveryMode(opts.recoveryMode);
 		this.recoveryMode = mode;
@@ -4786,6 +5749,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			};
 			return;
 		}
+		// A guardian-backed mode does not start over asset channels (issue
+		// #2093): refused here, before a guardian is asked anything, before
+		// the node is built and before a frame of the journal can leave.
+		this.refuseGuardianModeOverAssetChannels(mode);
 		// Guardian-backed modes. The daemon validates the guardian set before
 		// create; parsing again here gives library callers the same refusals.
 		let guardians = (opts.recoveryGuardians ?? []).map(parseGuardianEntry);
@@ -5221,6 +6188,11 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			 *  then the ceiling while storage peers are still owed). */
 			settleUntil: number | null;
 			lastReason: string | null;
+			/** Asset channels: the refusal of the apply for the ones the
+			 *  capsule holds, while that capsule still waits. */
+			refusal?: AssetRestoreRefusal;
+			/** Asset channels: the asset entries a Tier 1 apply skipped. */
+			skippedAssetChannels?: IRestoreAssetChannel[];
 		};
 	} {
 		const autoApply = this.describeAutoApply();
@@ -5421,7 +6393,16 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * through its guardians or the SCB route.
 	 */
 	async restoreFromCapsules(
-		options: { unfenced?: boolean; resume?: boolean } = {}
+		options: {
+			unfenced?: boolean;
+			resume?: boolean;
+			/**
+			 * Leave the asset channels the capsule holds out of the restore,
+			 * in place of refusing it (issue #2093): nothing of them is
+			 * written, and the answer lists them in `omittedAssetChannels`.
+			 */
+			omitAssetChannels?: boolean;
+		} = {}
 	): Promise<{
 		tier: 1 | 2;
 		channelCount: number;
@@ -5445,6 +6426,23 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		unfenced?: { guardians: IReportedGuardian[] };
 		recovering?: string[];
 		skipped?: Array<{ channelId: ChannelIdHex; reason: string }>;
+		/**
+		 * With omitAssetChannels: the asset channels the capsule held, which
+		 * were left out. Present only when there was one.
+		 */
+		omittedAssetChannels?: IRestoreAssetChannel[];
+		/**
+		 * Tier 1 without omitAssetChannels: the asset entries of the backup
+		 * that the recovery skipped, each of them also in `skipped` with its
+		 * reason. Present only when there was one.
+		 */
+		skippedAssetChannels?: IRestoreAssetChannel[];
+		/**
+		 * With omitAssetChannels: the payments that were in flight on a
+		 * channel left out, by payment hash. Each stays PENDING and carries
+		 * `unresolved` on its row. Present only when there was one.
+		 */
+		unresolvedPayments?: PaymentHashHex[];
 	}> {
 		if (this._restoreInFlight) {
 			throw new BeignetError(
@@ -5461,6 +6459,18 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			throw new BeignetError('INVALID_PARAMS', 'unfenced must be a boolean');
 		}
 		const unfencedRequested = options.unfenced === true;
+		// Leaving channels out is the caller's own word, so only the exact
+		// boolean counts here too.
+		if (
+			options.omitAssetChannels !== undefined &&
+			typeof options.omitAssetChannels !== 'boolean'
+		) {
+			throw new BeignetError(
+				'INVALID_PARAMS',
+				'omitAssetChannels must be a boolean'
+			);
+		}
+		const omitAssetChannels = options.omitAssetChannels === true;
 		if (options.resume !== undefined && typeof options.resume !== 'boolean') {
 			throw new BeignetError('INVALID_PARAMS', 'resume must be a boolean');
 		}
@@ -5523,6 +6533,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				}
 			}
 		};
+		// Set once the extensions' rows are copied (Tier 2, below).
+		let releaseExtensionWrites: (() => void) | undefined;
 		try {
 			const blobs = [...this._peerRetrievedCapsules.values()].map(
 				(c) => c.blob
@@ -5531,6 +6543,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				'capsule:selecting',
 				`${blobs.length} candidate capsule(s) from storage peers`
 			);
+			assertLegacyWalletFile(stagedPath);
 			dropStaged();
 			// Everything up to the marker write is a TARGET failure unless the
 			// library says otherwise: the candidates are only to blame for a
@@ -5538,7 +6551,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			// candidate validated); a staged file that cannot be opened or
 			// written is an operational fault and is reported as one.
 			const installFailure = (err: unknown): BeignetError =>
-				err instanceof CapsuleCandidateError
+				this.assetRestoreRefusal(err) ??
+				(err instanceof CapsuleCandidateError
 					? new BeignetError(
 							'CAPSULE_RESTORE_FAILED',
 							`No retrieved capsule could be restored: ${err.message}`
@@ -5548,7 +6562,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 							`Could not write the restored database: ${
 								err instanceof Error ? err.message : String(err)
 							}`
-					  );
+					  ));
 			let staged: SqliteStorage;
 			try {
 				staged = new Sqlite(
@@ -5568,21 +6582,17 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			let result: ReturnType<typeof restoreBestRecoveryCapsule>;
 			try {
 				result = restoreBestRecoveryCapsule(blobs, staged, this.nodeSecret(), {
+					expectedNetwork: this.toLnNetwork(this.networkName),
 					scratchStorage: (): SqliteStorage => {
 						const scratch = new Sqlite(':memory:');
 						scratch.open();
 						return scratch;
-					}
+					},
+					...(this._restoreAuxiliaryChannels
+						? { auxiliaryChannels: this._restoreAuxiliaryChannels }
+						: {}),
+					...(omitAssetChannels ? { omitAuxiliaryChannels: true } : {})
 				});
-				// Retrieval already refuses wrong-network capsules; this is the
-				// belt on those braces, and a candidate defect if it ever fires.
-				const expectedNetwork = this.toLnNetwork(this.networkName);
-				if (result.scb.network !== expectedNetwork) {
-					throw new CapsuleCandidateError(
-						`capsule SCB network "${result.scb.network}" does not match ` +
-							`this node's network "${expectedNetwork}"`
-					);
-				}
 			} catch (err) {
 				staged.close();
 				dropStaged();
@@ -5670,13 +6680,31 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 					`restoring a guardian-backed capsule without fencing: the previous writer is NOT fenced (${locators.length} guardian(s) named)`
 				);
 			}
+			const omittedAssetChannels = omitAssetChannels
+				? restoreOmittedAssetChannels(result)
+				: [];
+			const omittedIds = new Set(
+				omittedAssetChannels.map((channel) => channel.channelId.toLowerCase())
+			);
+			// What the backup names and the restore did not leave out.
+			const backedUp = result.scb.channels.filter(
+				(entry) => !omittedIds.has(entry.channelId.toLowerCase())
+			);
 			const common = {
 				channelCount: result.scb.channels.length,
 				framesApplied: result.framesApplied,
 				head,
 				newestSeenHead,
 				rejectedCandidates: result.rejectedCandidates,
-				...(unfenced ? { unfenced } : {})
+				...(unfenced ? { unfenced } : {}),
+				...(omittedAssetChannels.length > 0 ? { omittedAssetChannels } : {}),
+				...(result.tier === 2 && result.unresolvedPayments
+					? {
+							unresolvedPayments: result.unresolvedPayments.map(
+								(hash) => hash as PaymentHashHex
+							)
+					  }
+					: {})
 			};
 
 			if (result.tier === 1) {
@@ -5686,17 +6714,29 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				dropStaged();
 				progress(
 					'capsule:tier1',
-					`no inline journal validated; recovering ${common.channelCount} channel(s) from the embedded SCB`
+					`no inline journal validated; recovering ${backedUp.length} channel(s) from the embedded SCB`
 				);
 				const { recovering, skipped } =
-					await this.node.recoverFromStaticChannelBackup(result.scb.channels);
+					await this.node.recoverFromStaticChannelBackup(backedUp);
 				this._bootTargetEmpty = false;
+				// Asset channels: a backup holds nothing of an asset channel's
+				// asset state, so its entry is skipped unless the provider said
+				// it can restore it. The ones skipped are listed as a refusal
+				// lists them, beside the reasons in `skipped`.
+				const skippedIds = new Set(
+					skipped.map((entry) => entry.channelId.toLowerCase())
+				);
+				const skippedAssetChannels = restoreOmittedAssetChannels({
+					tier: 1,
+					scb: { ...result.scb, channels: backedUp }
+				}).filter((channel) => skippedIds.has(channel.channelId.toLowerCase()));
 				const info = {
 					tier: 1 as const,
 					...common,
 					restartRequired: false,
 					recovering,
-					skipped
+					skipped,
+					...(skippedAssetChannels.length > 0 ? { skippedAssetChannels } : {})
 				};
 				progress(
 					'restore:complete',
@@ -5725,6 +6765,14 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				dropStaged();
 				throw installFailure(err);
 			}
+			// The extensions' rows are in the staged database now, and the
+			// teardown that fences their views comes after the event below. A
+			// write to the running database in between (from a listener of
+			// that event) would be acknowledged and then lost in the swap, so
+			// their writes are refused from the copy on. Released in the
+			// finally, which matters only when the install gives up before
+			// the teardown and the node carries on with this database.
+			releaseExtensionWrites = this._extensionHost?.holdWrites();
 			staged.close();
 			progress(
 				'capsule:installed',
@@ -5789,7 +6837,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 					'restore:complete',
 					`restored database installed (previous kept at ${path.basename(
 						keptPath
-					)}); restart the daemon to resume ${common.channelCount} channel(s)`
+					)}); restart the daemon to resume ${backedUp.length} channel(s)`
 				);
 				this.emit('recovery:restored', {
 					exact: true,
@@ -5831,14 +6879,15 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				);
 				this.storage.open();
 				await this.prepareRecovery(opts);
-				await this.initNode(opts);
+				await this.buildNode(opts);
 				// Every row the journal carried is now a live channel; what the
 				// SCB names beyond them the journal could not carry (the inline
 				// ceiling, or a checkpoint older than the channel).
 				const restoredIds = new Set(
 					this.storage.loadAllChannels().map((c) => c.channelId.toLowerCase())
 				);
-				uncoveredEntries = result.scb.channels.filter(
+				// A channel left out is not recovered through its peer either.
+				uncoveredEntries = backedUp.filter(
 					(entry) => !restoredIds.has(entry.channelId.toLowerCase())
 				);
 			} catch (err) {
@@ -5913,7 +6962,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				`restored database installed (previous kept at ${path.basename(
 					keptPath
 				)}); node rebuilt in-process, ${
-					common.channelCount - uncovered.length
+					backedUp.length - uncovered.length
 				} channel(s) resuming` +
 					(uncovered.length > 0
 						? `, ${uncovered.length} closing safely through the peer`
@@ -5931,6 +6980,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			return info;
 		} finally {
 			this._restoreInFlight = false;
+			releaseExtensionWrites?.();
 		}
 	}
 
@@ -6052,6 +7102,11 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		try {
 			const info = await this.restoreFromCapsules({ resume: true });
 			a.phase = 'applied';
+			// Asset channels: nobody reads this answer, so what it says of the
+			// asset entries a Tier 1 apply skipped is kept for the status.
+			if (info.skippedAssetChannels) {
+				a.skippedAssetChannels = info.skippedAssetChannels;
+			}
 			this.log('info', 'Recovery auto-apply: complete', {
 				tier: info.tier,
 				channelCount: info.channelCount,
@@ -6062,6 +7117,12 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			const code = err instanceof BeignetError ? err.code : 'ERROR';
 			const message = err instanceof Error ? err.message : String(err);
 			a.lastReason = `${code}: ${message}`;
+			// Asset channels: the refusal is the route's, and so is its list.
+			// Nobody called, so it is kept for GET /recovery/status and sent
+			// with the event, where a client reads which channels the same
+			// restore would leave out if it were asked to.
+			const refusal = assetRestoreRefusalOf(err);
+			if (refusal) a.refusal = refusal;
 			this._lastRestoreEvent = {
 				type: 'capsule:auto-refused',
 				detail: a.lastReason
@@ -6076,7 +7137,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			);
 			this.emit('recovery:restore-progress', {
 				type: 'capsule:auto-refused',
-				detail: a.lastReason
+				detail: a.lastReason,
+				...(refusal ? { refusal } : {})
 			});
 		}
 	}
@@ -6087,13 +7149,27 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		phase: 'idle' | 'settling' | 'applying' | 'applied' | 'refused';
 		settleUntil: number | null;
 		lastReason: string | null;
+		refusal?: AssetRestoreRefusal;
+		skippedAssetChannels?: IRestoreAssetChannel[];
 	} {
 		const a = this._autoApply;
 		return {
 			enabled: this._recoveryAutoApply,
 			phase: a.phase,
 			settleUntil: a.settleUntil ?? null,
-			lastReason: a.lastReason ?? null
+			lastReason: a.lastReason ?? null,
+			// Asset channels: while the capsule still waits on the empty
+			// database it was refused for. A restore that was installed since
+			// (the confirmed call) ends it.
+			...(a.phase === 'refused' &&
+			a.refusal &&
+			this._bootTargetEmpty &&
+			!this._restartRequired
+				? { refusal: a.refusal }
+				: {}),
+			...(a.phase === 'applied' && a.skippedAssetChannels
+				? { skippedAssetChannels: a.skippedAssetChannels }
+				: {})
 		};
 	}
 
@@ -6207,6 +7283,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * operator can read the status route and stop the daemon cleanly.
 	 */
 	private teardownNodeForRestart(): void {
+		// Before the database closes: nothing an extension writes from here on
+		// would reach the installed database, so its view is fenced first.
+		this._extensionHost?.fenceForRebuild();
 		if (this.backupTimer) {
 			clearInterval(this.backupTimer);
 			this.backupTimer = undefined;
@@ -6267,6 +7346,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 */
 	private carryDaemonState(from: SqliteStorage, to: SqliteStorage): void {
 		this.onchainSweeps().carryTo(to);
+		// Mandatory, like the auth override: an extension's rows can be the
+		// only record of funds it holds (docs/EXTENSIONS.md), and the restore
+		// rebuilds channel state alone.
+		carryExtensionRows(from, to);
 		const overrides = from.loadWalletData(AUTH_KEY_OVERRIDES_STORAGE_KEY);
 		if (overrides !== null) {
 			to.saveWalletData(AUTH_KEY_OVERRIDES_STORAGE_KEY, overrides);
@@ -6369,6 +7452,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		}
 		const stagedPath = path.join(this.requireDataDir(), marker.staged);
 		const keptPath = path.join(this.requireDataDir(), marker.keep);
+		for (const file of [dbPath, stagedPath, keptPath])
+			assertLegacyWalletFile(file);
 		const sidecars = ['-wal', '-shm'];
 		const moveAside = (): void => {
 			// The restore verified emptiness before writing the marker; verify
@@ -6384,8 +7469,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 					? { encryptionKey: this._storageEncryptionKey }
 					: undefined
 			);
-			current.open();
 			try {
+				current.open();
 				assertEmptyTarget(current);
 			} finally {
 				current.close();
@@ -6923,7 +8008,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 							err.message
 						);
 					}
-					throw err;
+					throw this.assetRestoreRefusal(err) ?? err;
 				}
 			}
 			// The lease is durably installed, so re-running the boot decision
@@ -6938,7 +8023,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 						'runnable recovery state'
 				);
 			}
-			await this.initNode(opts);
+			await this.buildNode(opts);
 			this._restorePending = false;
 			const info = {
 				exact: result.wireSafetyProof !== undefined,
@@ -7137,13 +8222,116 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		const lightning = Number(lnBalance.localBalanceMsat / 1000n);
 		const unsettledSats = Number(lnBalance.unsettledBalanceMsat / 1000n);
 		const splicingSats = this.getSplicingBalanceSats();
+		const assetChannelSats = this.sumAssetChannelFigure('assetChannelSats');
+		const assetChannelClosingSats = this.sumAssetChannelFigure(
+			'assetChannelClosingSats'
+		);
 		return {
 			onchain,
 			lightning,
 			total: onchain + lightning,
 			unsettledSats,
-			splicingSats
+			splicingSats,
+			...(assetChannelSats !== undefined ? { assetChannelSats } : {}),
+			...(assetChannelClosingSats !== undefined
+				? { assetChannelClosingSats }
+				: {}),
+			// Channels held on an adopted splice that can never confirm (issue
+			// #2248), out of lightning and total.
+			...(lnBalance.conflictedBalanceMsat !== undefined
+				? {
+						conflictedSats: Number(lnBalance.conflictedBalanceMsat / 1000n)
+				  }
+				: {}),
+			...(lnBalance.conflictedBalanceIncludesSplice
+				? { conflictedIncludesSplice: true as const }
+				: {})
 		};
+	}
+
+	/**
+	 * Which of the two asset figures of the balance holds the bitcoin on this
+	 * wallet's side of a channel. Every asset channel that is not over is in
+	 * exactly one of them, and no other channel is in either.
+	 *
+	 * assetChannelClosingSats: SHUTTING_DOWN, NEGOTIATING_CLOSING, or
+	 * FORCE_CLOSED with this wallet's balance output not yet spent in a
+	 * block. assetChannelSats: every other one that is not over, whatever
+	 * its state: still opening, open, waiting for its peer, or failed and
+	 * not yet closed. Over, and in neither: CLOSED, and FORCE_CLOSED with the
+	 * balance output spent. A channel whose peer is away is read by the
+	 * state it was in.
+	 *
+	 * A channel is counted once its funding transaction is out, and until
+	 * then is in neither, whatever its state and whatever became of it. One
+	 * this node funds: once the node has broadcast the transaction and the
+	 * network took it, or its watcher has seen it confirmed. One the peer
+	 * funds: once the watcher has seen it confirmed. A funding transaction
+	 * that only exists spends coins that are still in the wallet's on-chain
+	 * balance, so an opening given up between funding_created and the
+	 * broadcast is never counted.
+	 *
+	 * The closing figure is the counterpart of getPendingCloseBalanceSats,
+	 * which leaves asset channels out: their bitcoin does not come back to
+	 * the wallet, it stays under the asset outputs the provider closes or
+	 * sweeps to. A cooperative close ends the count when the channel is
+	 * CLOSED; a force close when the chain monitor has seen the balance
+	 * output spent in a block, by the sweep the provider made the asset side
+	 * of or by anything else. Before that (no monitor, no classified
+	 * commitment, a sweep that is only broadcast) the channel is counted.
+	 */
+	private assetChannelFigureOf(
+		ch: ReturnType<LightningNode['listChannels']>[number]
+	): 'assetChannelSats' | 'assetChannelClosingSats' | undefined {
+		// `auxiliary` and `channelType` are the channel's current type (#2151),
+		// as finalOpeningInfo reports them.
+		if (!ch.auxiliary || ch.fundingTxid === undefined) return undefined;
+		if (!this.node.isFundingBroadcastOrConfirmed(ch.channelId)) {
+			return undefined;
+		}
+		const effectiveState =
+			ch.state === ChannelState.AWAITING_REESTABLISH
+				? this.node.getChannelManager().getChannel(ch.channelId)?.getFullState()
+						.preReestablishState ?? ch.state
+				: ch.state;
+		switch (effectiveState) {
+			case ChannelState.CLOSED:
+				return undefined;
+			case ChannelState.SHUTTING_DOWN:
+			case ChannelState.NEGOTIATING_CLOSING:
+				return 'assetChannelClosingSats';
+			case ChannelState.FORCE_CLOSED: {
+				if (isAssetOpeningType(ch.channelType?.toString('hex')))
+					return this.node
+						.getChannelManager()
+						.assetOpeningCollateral(ch.channelId)?.payoutSpent
+						? undefined
+						: 'assetChannelClosingSats';
+				const status = this.forceCloseBalanceOutput(ch.channelId)?.status;
+				return status === OutputStatus.SPEND_CONFIRMED ||
+					status === OutputStatus.IRREVOCABLY_RESOLVED
+					? undefined
+					: 'assetChannelClosingSats';
+			}
+			default:
+				return 'assetChannelSats';
+		}
+	}
+
+	/**
+	 * Sum of the local balances of the channels one asset figure holds.
+	 * Undefined when it holds none, so that the balance of a wallet without
+	 * such a channel has the keys it always had.
+	 */
+	private sumAssetChannelFigure(
+		figure: 'assetChannelSats' | 'assetChannelClosingSats'
+	): number | undefined {
+		let totalMsat: bigint | undefined;
+		for (const ch of this.node.listChannels()) {
+			if (this.assetChannelFigureOf(ch) !== figure) continue;
+			totalMsat = (totalMsat ?? 0n) + ch.localBalanceMsat;
+		}
+		return totalMsat === undefined ? undefined : Number(totalMsat / 1000n);
 	}
 
 	/**
@@ -7162,7 +8350,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * so a sweep the wallet drops again (evicted, replaced by a version it has
 	 * not seen, a restart before its first sync) puts the channel back here
 	 * in that read. SHUTTING_DOWN and NEGOTIATING_CLOSING are counted whole,
-	 * as before.
+	 * as before. A sweep that paid the funding-key fallback, which the wallet
+	 * never holds, ends the count once the wallet history holds the recovery
+	 * that spends it instead (issue #2247,
+	 * isForceCloseBalanceRecoveredFromFallback).
 	 */
 	private getPendingCloseBalanceSats(): number {
 		const recovering = new Set<ChannelState>([
@@ -7172,6 +8363,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		]);
 		let totalMsat = 0n;
 		for (const ch of this.node.listChannels()) {
+			// An asset channel's bitcoin only carries asset outputs: it is
+			// not a Lightning balance on its way back to the wallet.
+			if (ch.auxiliary) continue;
 			const effectiveState =
 				ch.state === ChannelState.AWAITING_REESTABLISH
 					? this.node
@@ -7182,11 +8376,12 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			if (!recovering.has(effectiveState)) continue;
 			if (
 				effectiveState === ChannelState.FORCE_CLOSED &&
-				this.isForceCloseBalanceInWallet(ch.channelId)
+				(this.isForceCloseBalanceInWallet(ch.channelId) ||
+					this.isForceCloseBalanceRecoveredFromFallback(ch.channelId))
 			) {
 				continue;
 			}
-			totalMsat += ch.localBalanceMsat;
+			totalMsat += closingOrErroredLocalMsat(this.node, ch);
 		}
 		return Number(totalMsat / 1000n);
 	}
@@ -7206,9 +8401,78 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * still pending close.
 	 */
 	private isForceCloseBalanceInWallet(channelId: Buffer): boolean {
+		const sweepTxid = this.forceCloseBalanceSweepTxid(channelId);
+		if (!sweepTxid) return false;
+		const entry = this.wallet.transactions[sweepTxid];
+		return entry !== undefined && entry.exists !== false;
+	}
+
+	/**
+	 * True once the wallet history holds a transaction that spends the sweep
+	 * of our balance output (issue #2247): the fallback recovery of a sweep
+	 * that paid the funding key, P2WPKH(fundingPubkey). The automatic timeout
+	 * closes of earlier versions swept there even with a wallet destination
+	 * configured, and a node with no destination still does. The wallet does
+	 * not scan that script, so isForceCloseBalanceInWallet never holds for
+	 * such a sweep, and the sats stayed here until the close resolved for
+	 * good while recoverFallbackFunds (at start, after a late wallet address,
+	 * or on demand) had already paid them into the wallet: counted twice.
+	 * The wallet counts that recovery from its mempool sighting on, so the
+	 * same sighting ends the count here: while the channel is FORCE_CLOSED
+	 * the sats are in one figure, never in both and never in neither. Not the
+	 * sweep's confirmation: from there until the recovery runs (never, on a
+	 * node with no destination) the sats would be in no figure while they
+	 * sit at the fallback. And a spend of the sweep the monitor saw, else of
+	 * the one it built: a recovery can spend a sweep still in the mempool, or
+	 * an earlier version that confirmed after a fee bump rebuilt sweepTxHex.
+	 * A recovery the wallet drops again (exists false) puts the channel back
+	 * in that read. Only a transaction the wallet holds counts, and one that
+	 * spends this sweep pays the wallet: the sweep paid the wallet itself
+	 * (isForceCloseBalanceInWallet) or the funding key.
+	 */
+	private isForceCloseBalanceRecoveredFromFallback(channelId: Buffer): boolean {
+		const sweepTxid = this.forceCloseBalanceSweepTxid(channelId);
+		if (!sweepTxid) return false;
+		return Object.values(this.wallet.transactions).some(
+			(entry): boolean =>
+				entry.exists !== false &&
+				Array.isArray(entry.vin) &&
+				entry.vin.some(
+					(input): boolean => 'txid' in input && input.txid === sweepTxid
+				)
+		);
+	}
+
+	/**
+	 * The txid of the sweep of our balance output: the spend the monitor saw
+	 * (resolutionTxid), else the sweep it built (sweepTxHex). Undefined with
+	 * no balance output, no sweep yet, or a sweep that does not decode.
+	 */
+	private forceCloseBalanceSweepTxid(channelId: Buffer): string | undefined {
+		const balanceOutput = this.forceCloseBalanceOutput(channelId);
+		if (!balanceOutput) return undefined;
+		if (balanceOutput.resolutionTxid) return balanceOutput.resolutionTxid;
+		if (!balanceOutput.sweepTxHex) return undefined;
+		const bitcoin = require('bitcoinjs-lib');
+		try {
+			return bitcoin.Transaction.fromHex(balanceOutput.sweepTxHex).getId();
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * Our balance output on the force-close commitment the monitor
+	 * classified, as the monitor tracks it: our to_remote on any of the
+	 * peer's commitments, our commitment to_local on ours. Undefined with no
+	 * monitor, no classified commitment or no balance output.
+	 */
+	private forceCloseBalanceOutput(
+		channelId: Buffer
+	): ITrackedOutput | undefined {
 		const monitor = this.node.getChannelManager().getMonitor(channelId);
 		const broadcast = monitor?.getFullState().commitmentBroadcast;
-		if (!monitor || !broadcast) return false;
+		if (!monitor || !broadcast) return undefined;
 		let balanceOutputType: OutputType;
 		switch (broadcast.commitmentType) {
 			case CommitmentType.OUR_COMMITMENT:
@@ -7220,9 +8484,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				balanceOutputType = OutputType.TO_REMOTE;
 				break;
 			default:
-				return false;
+				return undefined;
 		}
-		const balanceOutput = monitor
+		return monitor
 			.getTrackedOutputs()
 			.find(
 				(o) =>
@@ -7230,21 +8494,6 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 					o.outputType === balanceOutputType &&
 					!o.isSecondLevelHtlc
 			);
-		if (!balanceOutput) return false;
-		let sweepTxid = balanceOutput.resolutionTxid;
-		if (!sweepTxid && balanceOutput.sweepTxHex) {
-			const bitcoin = require('bitcoinjs-lib');
-			try {
-				sweepTxid = bitcoin.Transaction.fromHex(
-					balanceOutput.sweepTxHex
-				).getId();
-			} catch {
-				return false;
-			}
-		}
-		if (!sweepTxid) return false;
-		const entry = this.wallet.transactions[sweepTxid];
-		return entry !== undefined && entry.exists !== false;
 	}
 
 	/**
@@ -7256,8 +8505,11 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	private getErroredBalanceSats(): number {
 		let totalMsat = 0n;
 		for (const ch of this.node.listChannels()) {
+			// An asset channel's bitcoin only carries asset outputs: it is
+			// not a Lightning balance, errored or not.
+			if (ch.auxiliary) continue;
 			if (ch.state === ChannelState.ERRORED) {
-				totalMsat += ch.localBalanceMsat;
+				totalMsat += closingOrErroredLocalMsat(this.node, ch);
 			}
 		}
 		return Number(totalMsat / 1000n);
@@ -7282,7 +8534,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			// by EFFECTIVE state — including one disconnected mid-splice, whose
 			// in-transit funds must not vanish from the bucket while the peer is
 			// away.
-			if (ch.payThroughSplice === undefined) continue;
+			if (ch.auxiliary || ch.payThroughSplice === undefined) continue;
 			const pending = ch.pendingSpliceLocalBalanceMsat ?? ch.localBalanceMsat;
 			if (ch.payThroughSplice) {
 				// Pay-during-splice: the canonical balance already counts this
@@ -7476,7 +8728,19 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	private _runWalletSend<T>(
 		fn: (locked: Pick<Wallet, 'send' | 'sendMax' | 'buildPsbt'>) => Promise<T>
 	): Promise<T> {
-		return this._runOnchainSend(() => this.wallet.withSendLock(fn));
+		return this._runOnchainSend(() =>
+			this.wallet.withSendLock(async (locked) => {
+				if (
+					this._bootOpts?.assetSplice ||
+					this._bootOpts?.assetSpliceRecovery ||
+					this._bootOpts?.assetConversion
+				)
+					await this.walletFundingProvider(
+						undefined
+					).renewFinalOpeningPledges();
+				return fn(locked);
+			})
+		);
 	}
 
 	async sendOnchain(
@@ -7651,6 +8915,25 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	private async _broadcastRawTx(hex: string): Promise<TxInfo> {
 		const bitcoin = await import('bitcoinjs-lib');
 		const tx = bitcoin.Transaction.fromHex(hex);
+		if (
+			this._bootOpts?.assetSplice ||
+			this._bootOpts?.assetSpliceRecovery ||
+			this._bootOpts?.assetConversion
+		) {
+			// A generation 6 wallet also reserves the inputs of its plain splices.
+			const reserved = this.sqlite()!.loadFinalSpliceWalletOutpoints();
+			if (
+				tx.ins.some((input) =>
+					reserved.has(txidToDisplayHex(input.hash) + ':' + input.index)
+				)
+			)
+				throw new BeignetError(
+					'INVALID_PARAMS',
+					this._bootOpts?.assetConversion
+						? 'Input is reserved by a final channel splice'
+						: 'Input is reserved by an asset splice'
+				);
+		}
 		const broadcastRes = await this.wallet.electrum.broadcastTransaction({
 			rawTx: hex
 		});
@@ -8336,11 +9619,38 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		}));
 	}
 
+	private assertWalletInputMutable(txid: string, index: number): void {
+		this.onchainSweeps().assertInputMutable(txid, index);
+		if (
+			(this._bootOpts?.finalCommitmentUpdates ||
+				this._bootOpts?.assetSplice ||
+				this._bootOpts?.assetSpliceRecovery ||
+				this._bootOpts?.assetConversion) &&
+			this.sqlite()!
+				.loadFinalSpliceWalletOutpoints()
+				.has(txid.toLowerCase() + ':' + index)
+		)
+			throw new BeignetError(
+				'INVALID_PARAMS',
+				'Input is reserved by a final channel splice'
+			);
+		if (
+			this._bootOpts?.finalTaprootWallet &&
+			finalOpeningWalletOutpoints(this.sqlite()!.loadFinalOpenings()).has(
+				txid.toLowerCase() + ':' + index
+			)
+		)
+			throw new BeignetError(
+				'INVALID_PARAMS',
+				'Input is reserved by a final channel opening'
+			);
+	}
+
 	/** Freeze a UTXO: excluded from all coin selection until unfrozen. */
 	async freezeUtxo(txid: TxidHex, index: number): Promise<{ frozen: string }> {
 		this._validateTxid(txid);
 		return this._runOnchainSend(async () => {
-			this.onchainSweeps().assertInputMutable(txid, index);
+			this.assertWalletInputMutable(txid, index);
 			const res = await this.wallet.freezeUtxo({ txid, vout: index });
 			if (res.isErr())
 				throw new BeignetError(
@@ -8358,7 +9668,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	): Promise<{ unfrozen: string }> {
 		this._validateTxid(txid);
 		return this._runOnchainSend(async () => {
-			this.onchainSweeps().assertInputMutable(txid, index);
+			this.assertWalletInputMutable(txid, index);
 			const res = await this.wallet.unfreezeUtxo({ txid, vout: index });
 			if (res.isErr())
 				throw new BeignetError(
@@ -8794,8 +10104,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	): Promise<ChannelInfo[]> {
 		// The peers suggested come from the graph, so all of it first.
 		if (this.isGraphRestoring()) await this.whenGraphRestored();
-		// Check existing ready channels
-		const existing = this.getReadyChannels();
+		// Check existing ready channels. The minimum is of channels to pay
+		// and be paid over: an asset channel carries no ordinary payment, so
+		// it is not one of them.
+		const existing = this.getReadyChannels().filter((ch) => !ch.auxiliary);
 		if (existing.length >= count) return existing;
 
 		const needed = count - existing.length;
@@ -9776,6 +11088,183 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		return this.node.rebroadcastClose(requireChannelIdHex(channelId));
 	}
 
+	/**
+	 * This node's cached signature over the peer's commitment, as the file a
+	 * held peer imports (issue #2248, d): the export of
+	 * `channel export-earlier-signature`. Read only. The cache is replaced by
+	 * every commitment_signed this node sends on the channel, so take it
+	 * before this node signs again there, best with the daemon stopped
+	 * (`--offline`). An unknown channel is CHANNEL_NOT_FOUND; the engine's
+	 * refusals throw EARLIER_SIGNATURE_EXPORT_REFUSED with its text.
+	 */
+	exportEarlierSignature(channelId: ChannelIdHex): IEarlierSignatureExport {
+		const result = this.node.exportEarlierSignature(
+			requireChannelIdHex(channelId)
+		);
+		if (result.ok) return result.file;
+		throw new BeignetError(
+			result.code === 'CHANNEL_NOT_FOUND'
+				? BeignetErrorCode.CHANNEL_NOT_FOUND
+				: BeignetErrorCode.EARLIER_SIGNATURE_EXPORT_REFUSED,
+			result.error
+		);
+	}
+
+	/**
+	 * Import the peer's export onto a channel held on a splice adopted
+	 * before the earlier funding's record was kept (issue #2248, d), so its
+	 * exit on the earlier funding opens: `channel import-earlier-signature`.
+	 * `operator` carries the operator's own values (the earlier funding's
+	 * satoshis, our offset in msat as a signed decimal string), never read
+	 * from the file. An unknown channel is CHANNEL_NOT_FOUND; a node whose
+	 * chain watcher did not start in this run, or whose restored funding
+	 * watches were not read within the wait, is CHAIN_NOT_SYNCED; every
+	 * other refusal is EARLIER_SIGNATURE_IMPORT_REFUSED with the engine's
+	 * text. `redriven` is true when a close of this channel already on the
+	 * dead splice is being moved onto the earlier funding.
+	 */
+	async importEarlierSignature(
+		channelId: ChannelIdHex,
+		file: unknown,
+		operator?: IEarlierSignatureOperatorValues
+	): Promise<{
+		imported: true;
+		exit: 'earlier-funding-close';
+		localCommitmentNumber: string;
+		redriven: boolean;
+	}> {
+		const result = await this.node.importEarlierSignature(
+			requireChannelIdHex(channelId),
+			file,
+			operator
+		);
+		if (result.ok) {
+			return {
+				imported: true,
+				exit: result.exit,
+				localCommitmentNumber: result.localCommitmentNumber.toString(),
+				redriven: result.redriven
+			};
+		}
+		throw new BeignetError(
+			result.code === 'CHANNEL_NOT_FOUND'
+				? BeignetErrorCode.CHANNEL_NOT_FOUND
+				: result.code === 'FUNDINGS_UNREAD'
+				? BeignetErrorCode.CHAIN_NOT_SYNCED
+				: BeignetErrorCode.EARLIER_SIGNATURE_IMPORT_REFUSED,
+			result.error
+		);
+	}
+
+	/**
+	 * Start converting a generation 6 channel to its other type under the
+	 * host's agreement `reference`, 1 to 64 bytes in hex (#2151 E1, A1.4).
+	 * It resolves once the terms are sent. The checks run in the cancel's
+	 * order: the id, the reference (INVALID_PARAMS), the channel
+	 * (CHANNEL_NOT_FOUND), then the engine, whose refusals throw
+	 * CONVERSION_START_REFUSED with its text. Any other engine error is
+	 * rethrown as it is.
+	 */
+	async startConversion(
+		channelId: ChannelIdHex,
+		reference: string
+	): Promise<IConversionStartResult> {
+		const id = requireChannelIdHex(channelId);
+		if (typeof reference !== 'string' || !CONVERSION_REFERENCE.test(reference))
+			throw new BeignetError(
+				BeignetErrorCode.INVALID_PARAMS,
+				'reference must be 1 to 64 bytes in hex'
+			);
+		if (!this.node.getChannel(id))
+			throw new BeignetError(
+				BeignetErrorCode.CHANNEL_NOT_FOUND,
+				`Channel not found: ${id.toString('hex')}`
+			);
+		try {
+			return await this.node.startConversion(id, {
+				reference: Buffer.from(reference, 'hex')
+			});
+		} catch (err) {
+			const message = err instanceof Error ? err.message : String(err);
+			if (isConversionRefusal(message, START_REFUSALS))
+				throw new BeignetError(
+					BeignetErrorCode.CONVERSION_START_REFUSED,
+					message
+				);
+			throw err;
+		}
+	}
+
+	/**
+	 * Cancel the channel's released asset conversion (#2151 Step 6c1,
+	 * section 10): the host signs this side's own double-spend of its
+	 * reserved input, and both sides go back to the channel's old type once
+	 * it is 6 blocks deep. A repeat answers the recorded cancel, repeated,
+	 * and broadcasts it again; it never signs another. Without
+	 * `satsPerVbyte` the node's conversion feerate estimate is the target,
+	 * which the engine caps at 1,000 sat/vB; a `satsPerVbyte` above 1000 is
+	 * INVALID_PARAMS. The engine's refusals throw CONVERSION_CANCEL_REFUSED
+	 * with its text.
+	 */
+	async cancelConversion(
+		channelId: ChannelIdHex,
+		satsPerVbyte?: number
+	): Promise<IConversionCancelResult> {
+		const id = requireChannelIdHex(channelId);
+		const option = conversionRateOption(satsPerVbyte);
+		if (!this.node.getChannel(id))
+			throw new BeignetError(
+				BeignetErrorCode.CHANNEL_NOT_FOUND,
+				`Channel not found: ${id.toString('hex')}`
+			);
+		try {
+			return await this.node.cancelConversion(id, option);
+		} catch (err) {
+			const message = err instanceof Error ? err.message : String(err);
+			if (isConversionRefusal(message, CANCEL_REFUSALS))
+				throw new BeignetError(
+					BeignetErrorCode.CONVERSION_CANCEL_REFUSED,
+					message
+				);
+			throw err;
+		}
+	}
+
+	/**
+	 * Raise the fee of the channel's released asset conversion with a child
+	 * of this side's own candidate output (#2151 Step 6d, section 9): the
+	 * fee payer's host signs it, so the candidate and the child together
+	 * pay the target (CPFP). A repeat answers the recorded child, repeated,
+	 * and broadcasts it again; it never signs another. Without
+	 * `satsPerVbyte` the node's conversion feerate estimate is the target,
+	 * which the engine caps at 1,000 sat/vB; a `satsPerVbyte` above 1000 is
+	 * INVALID_PARAMS. The engine's refusals throw CONVERSION_BUMP_REFUSED
+	 * with its text.
+	 */
+	async bumpConversion(
+		channelId: ChannelIdHex,
+		satsPerVbyte?: number
+	): Promise<IConversionBumpResult> {
+		const id = requireChannelIdHex(channelId);
+		const option = conversionRateOption(satsPerVbyte);
+		if (!this.node.getChannel(id))
+			throw new BeignetError(
+				BeignetErrorCode.CHANNEL_NOT_FOUND,
+				`Channel not found: ${id.toString('hex')}`
+			);
+		try {
+			return await this.node.bumpConversion(id, option);
+		} catch (err) {
+			const message = err instanceof Error ? err.message : String(err);
+			if (isConversionRefusal(message, BUMP_REFUSALS))
+				throw new BeignetError(
+					BeignetErrorCode.CONVERSION_BUMP_REFUSED,
+					message
+				);
+			throw err;
+		}
+	}
+
 	listChannels(): ChannelInfo[] {
 		return this.node.listChannels().map((ch) => this.toChannelInfo(ch));
 	}
@@ -9978,6 +11467,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		reestablishRecencyUnproven?: boolean;
 		reestablishSecretMissing?: boolean;
 		restoreRevokedRisk?: boolean;
+		auxiliary?: true;
+		conversion?: IConversionStatus;
 		fundingUnaccounted?: boolean;
 		payThroughSplice?: boolean;
 		revertedSplices?: Array<{
@@ -9985,6 +11476,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			conflictTxid: string;
 			revertedAt: number;
 		}>;
+		fundingConflict?: import('../lightning/node/types').IFundingConflictInfo;
 		localReserveMsat?: bigint;
 		localReserveWaived?: boolean;
 		remoteReserveWaived?: boolean;
@@ -10089,6 +11581,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		if (ch.reestablishSecretMissing)
 			info.reestablishSecretMissing = ch.reestablishSecretMissing;
 		if (ch.restoreRevokedRisk) info.restoreRevokedRisk = ch.restoreRevokedRisk;
+		// An asset channel says so, and no other row has the key.
+		if (ch.auxiliary) info.auxiliary = true;
+		// #2151 E1b (B1): the engine's status, every field a JSON primitive.
+		if (ch.conversion) info.conversion = { ...ch.conversion };
 		if (ch.fundingUnaccounted) info.fundingUnaccounted = ch.fundingUnaccounted;
 		if (ch.payThroughSplice !== undefined)
 			info.payThroughSplice = ch.payThroughSplice;
@@ -10096,6 +11592,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		if (ch.revertedSplices?.length) {
 			info.revertedSplices = ch.revertedSplices.map((r) => ({ ...r }));
 		}
+		// Held on an adopted splice that can never confirm (issue #2248).
+		if (ch.fundingConflict) info.fundingConflict = { ...ch.fundingConflict };
 		if (ch.isPrivate !== undefined) info.isPrivate = ch.isPrivate;
 		if (ch.feeBaseMsat !== undefined) info.feeBaseMsat = ch.feeBaseMsat;
 		if (ch.feeProportionalMillionths !== undefined)
@@ -10814,6 +12312,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		const manager = this.node.getChannelManager();
 		for (const channel of manager.listChannels()) {
 			if (!channel.acceptsNewHtlcs(true)) continue;
+			// An asset channel's bitcoin only carries asset outputs: it is no
+			// balance held with a primary, and no channel a bitcoin receive
+			// could fill.
+			if (channel.getFullState().auxiliaryState) continue;
 			const channelId = channel.getChannelId();
 			const peer = channelId ? manager.getPeerForChannel(channelId) : null;
 			if (!peer) continue;
@@ -11419,6 +12921,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				info.amountSats = Number(inv.amountMsat / 1000n);
 			}
 			if (inv.description) info.description = inv.description;
+			if (inv.auxiliary === true) info.auxiliary = true;
 			return info;
 		});
 	}
@@ -11640,7 +13143,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 */
 	private _openAsyncSpendClaim(
 		paymentHashHex: string,
-		amountSats: number
+		amountSats: number,
+		part?: string
 	): AsyncSpendClaim | undefined {
 		if (this._dailySpendLimitSats === undefined) return undefined;
 		this._expireAsyncSpendClaims();
@@ -11660,7 +13164,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		const claim: AsyncSpendClaim = {
 			sats: amountSats,
 			expiresAt: Date.now() + ASYNC_SPEND_CLAIM_TTL_MS,
-			reserved: true
+			reserved: true,
+			...(part !== undefined ? { part } : {})
 		};
 		const claims = this._asyncSpendClaims.get(paymentHashHex);
 		if (claims) claims.push(claim);
@@ -11786,9 +13291,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 */
 	private _chargeAsyncSpendClaim(
 		paymentHashHex: string,
-		opts: { claim?: AsyncSpendClaim; actualSats?: number } = {}
+		opts: { claim?: AsyncSpendClaim; actualSats?: number; whole?: boolean } = {}
 	): void {
-		const { claim, actualSats } = opts;
+		const { claim, actualSats, whole } = opts;
 		this._expireAsyncSpendClaims();
 		const claims = this._asyncSpendClaims.get(paymentHashHex);
 		if (!claims || claims.length === 0) return;
@@ -11814,7 +13319,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		// _checkSpendLimit never sees the same sats counted twice. The record
 		// is the one write for all of it.
 		this._releaseClaimReservation(charged);
-		if (actualSats !== undefined && actualSats > charged.sats) {
+		// A payment sent in parts (issue #2098, step 9) is charged its parts
+		// together, above any one claim by design.
+		if (actualSats !== undefined && actualSats > charged.sats && !whole) {
 			this.log(
 				'warn',
 				'Payment settled above its reservation; charged in full',
@@ -12005,7 +13512,10 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				typeof entry.expiresAt === 'number' &&
 				Number.isFinite(entry.expiresAt) &&
 				typeof entry.reserved === 'boolean' &&
-				(entry.settled === undefined || typeof entry.settled === 'boolean')
+				(entry.settled === undefined || typeof entry.settled === 'boolean') &&
+				(entry.part === undefined ||
+					(typeof entry.part === 'string' &&
+						/^[0-9a-f]{64}:offered-(0|[1-9][0-9]*)$/.test(entry.part)))
 			);
 		};
 		let restored = 0;
@@ -12036,12 +13546,28 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			}
 			// Copied field by field: only the claim's own fields come back
 			// from disk. A settled hash's claims come back unreserved.
+			// Issue #2098, step 9: the claim of a part that is no longer listed
+			// (never sent, at the node's restore) or listed failed holds
+			// nothing, while the payment's other parts still hold theirs.
+			const partEnded = (part: string | undefined): boolean => {
+				if (part === undefined || outcome === 'settled') return false;
+				try {
+					const listed = this.node
+						.getAuxiliaryPaymentHtlcs(paymentHash)
+						.find((entry) => assetPartKey(entry) === part);
+					return !listed || listed.failed === true;
+				} catch {
+					return false;
+				}
+			};
 			const kept = claims.map(
 				(entry): AsyncSpendClaim => ({
 					sats: entry.sats,
 					expiresAt: entry.expiresAt,
-					reserved: entry.reserved && outcome !== 'settled',
-					...(entry.settled ? { settled: true } : {})
+					reserved:
+						entry.reserved && outcome !== 'settled' && !partEnded(entry.part),
+					...(entry.settled ? { settled: true } : {}),
+					...(entry.part !== undefined ? { part: entry.part } : {})
 				})
 			);
 			this._asyncSpendClaims.set(paymentHashHex, kept);
@@ -12059,8 +13585,12 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		// can say (issue #1008).
 		for (const paymentHashHex of toCharge) {
 			const record = this._settledRecordAtBoot(paymentHashHex);
+			const parts = this._assetPartsSpendSats(
+				Buffer.from(paymentHashHex, 'hex')
+			);
 			this._chargeAsyncSpendClaim(paymentHashHex, {
-				actualSats: record ? sentSats(record) : undefined
+				actualSats: parts ?? (record ? sentSats(record) : undefined),
+				...(parts !== undefined ? { whole: true } : {})
 			});
 			charged++;
 		}
@@ -12226,8 +13756,67 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		if ((this.directFundingSender?.inFlight() ?? 0) > 0) return true;
 		// A swap whose funding or refund is owed to the network must see it out.
 		if ((this.node.getSwapProvider()?.inFlightFundings() ?? 0) > 0) return true;
+		// Issue #2098, step 7: so must a forward with an asset leg, and the
+		// ends of its legs its host has not taken yet: a build without such
+		// forwards keeps none of them. Drain mode refuses new ones
+		// (admitAssetForward), so those in flight end.
+		if (this._gatesAssetPayments && this.assetForwardsInFlight()) return true;
+		// #2187 Step 6d (1.3 with v1.1 MUST-2): so does any channel of the
+		// private splice profile that an earlier build could not finish; a
+		// read that throws holds. Only the drain moves anything (`move`).
+		if (this._gatesAssetPayments) {
+			try {
+				if (this.node.assetPaymentsDrain(!!this._draining).length > 0)
+					return true;
+			} catch {
+				return true;
+			}
+		}
 		const payments = this.node.listPayments();
 		return payments.some((p) => p.status === 'PENDING');
+	}
+
+	/**
+	 * The channels of the private splice profile that still hold a drained
+	 * stop, each with its holds (#2187 Step 6d, 1.3 with v1.1 MUST-2): the
+	 * engine's `assetPaymentsDrain`, read without moving anything, with hex
+	 * ids. `[]` on a node without asset channels or without a node (a
+	 * pending restore); a read that throws answers the zero id with
+	 * `unreadable`.
+	 */
+	drainHolds(): { channelId: string; holds: string[] }[] {
+		if (!this._gatesAssetPayments || this._restorePending) return [];
+		try {
+			return this.node
+				.assetPaymentsDrain(false)
+				.map((e): { channelId: string; holds: string[] } => ({
+					channelId: e.channelId.toString('hex'),
+					holds: [...e.holds]
+				}));
+		} catch {
+			return [{ channelId: '00'.repeat(32), holds: ['unreadable'] }];
+		}
+	}
+
+	/**
+	 * Issue #2098, step 7: whether an asset channel of the node has a forward
+	 * with an asset leg in flight, or an end of one its host has not taken
+	 * (getAuxiliaryChannelInfo's forwardsInFlight and
+	 * undeliveredForwardLegEnds). A node that cannot answer has none.
+	 */
+	private assetForwardsInFlight(): boolean {
+		try {
+			return this.node.listChannels().some((channel) => {
+				if (channel.auxiliary !== true) return false;
+				const info = this.node.getAuxiliaryChannelInfo(channel.channelId);
+				return (
+					(info?.forwardsInFlight ?? 0) > 0 ||
+					(info?.undeliveredForwardLegEnds ?? 0) > 0
+				);
+			});
+		} catch {
+			return false;
+		}
 	}
 
 	private _checkDraining(): void {
@@ -12464,8 +14053,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			});
 		}
 
-		// 9. Active channels check
-		const readyChannels = this.getReadyChannels();
+		// 9. Active channels check. An asset channel is no channel for the
+		// payment of an invoice.
+		const readyChannels = this.getReadyChannels().filter((ch) => !ch.auxiliary);
 		if (readyChannels.length === 0) {
 			checks.push({
 				name: 'CHANNELS',
@@ -12824,10 +14414,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 					cleanup();
 					// The handler in create() ran first and released the claim
 					// if nothing is out for the hash any more.
-					const failDesc =
-						info.failureCode !== undefined
-							? describeFailureCode(info.failureCode)
-							: 'unknown';
+					const failDesc = paymentFailureDescription(info) ?? 'unknown';
 					reject(
 						new BeignetError(
 							'PAYMENT_FAILED',
@@ -13244,10 +14831,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 					cleanup();
 					// The handler in create() ran first and released the claim
 					// if nothing is out for the hash any more.
-					const failDesc =
-						info.failureCode !== undefined
-							? describeFailureCode(info.failureCode)
-							: 'unknown';
+					const failDesc = paymentFailureDescription(info) ?? 'unknown';
 					reject(
 						new BeignetError(
 							'PAYMENT_FAILED',
@@ -13484,7 +15068,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			outScid: f.outScid,
 			amountInMsat: f.amountInMsat.toString(),
 			amountOutMsat: f.amountOutMsat.toString(),
-			feeMsat: f.feeMsat.toString()
+			feeMsat: f.feeMsat.toString(),
+			...forwardMarks(f)
 		}));
 	}
 
@@ -13496,7 +15081,17 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		return {
 			count: summary.count,
 			volumeOutMsat: summary.volumeOutMsat.toString(),
-			feesEarnedMsat: summary.feesEarnedMsat.toString()
+			feesEarnedMsat: summary.feesEarnedMsat.toString(),
+			// Issue #2098, step 7: the forwards with an asset leg, apart.
+			...(summary.auxiliary
+				? {
+						auxiliary: {
+							count: summary.auxiliary.count,
+							volumeOutMsat: summary.auxiliary.volumeOutMsat.toString(),
+							feesEarnedMsat: summary.auxiliary.feesEarnedMsat.toString()
+						}
+				  }
+				: {})
 		};
 	}
 
@@ -13675,7 +15270,19 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			completedAt: proof.completedAt,
 			invoice: proof.invoice,
 			hopCount: proof.route?.hops.length,
-			feeSats: feeMsat !== undefined ? spendLimitSats(feeMsat) : undefined
+			feeSats: feeMsat !== undefined ? spendLimitSats(feeMsat) : undefined,
+			// The amount and the fee of an asset payment are the bitcoin that
+			// carried it: the proof says so, and what it was worth.
+			...(record.auxiliary
+				? {
+						auxiliary: true as const,
+						...(record.auxiliaryValueMsat !== undefined
+							? {
+									auxiliaryValueSats: spendLimitSats(record.auxiliaryValueMsat)
+							  }
+							: {})
+				  }
+				: {})
 		};
 	}
 
@@ -13802,7 +15409,21 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * the failure envelope and a status to match.
 	 */
 	cancelPayment(paymentHash: PaymentHashHex): { ok: true } {
-		this.node.failPayment(requirePaymentHashHex(paymentHash));
+		const hash = requirePaymentHashHex(paymentHash);
+		// The engine does not fail a payment it cannot follow, and an
+		// `ok` here would say it had.
+		const record = this.node.getPayment(hash);
+		if (record?.status === PaymentStatus.PENDING && record.unresolved) {
+			const err = new BeignetError(
+				'PAYMENT_UNRESOLVED',
+				'The payment has an HTLC on a channel a restore left out ' +
+					`(${record.unresolved.channelIds.join(', ')}); it may have ` +
+					'been paid, so it is not cancelled'
+			);
+			err.paymentHash = hash.toString('hex');
+			throw err;
+		}
+		this.node.failPayment(hash);
 		return { ok: true };
 	}
 
@@ -13847,6 +15468,43 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * The amount and fee come from paymentAmountSats and paymentFeeMsat, which
 	 * the proof and the stats share, so every surface reports one figure.
 	 */
+	/**
+	 * `{ auxiliary: true }` for an asset channel the node holds, and nothing
+	 * for any other channel: what a channel event carries beside its id
+	 * (issue #2093). A node without a provider holds none, so its events are
+	 * the bytes they were.
+	 */
+	private assetChannelMark(channelId: Buffer): { auxiliary?: true } {
+		try {
+			return this.node.getAuxiliaryChannelInfo(channelId) !== undefined ||
+				this.node.getChannel(channelId)?.auxiliary
+				? { auxiliary: true }
+				: {};
+		} catch {
+			return {};
+		}
+	}
+
+	/** The daemon's invoice:settled data, from the node's. */
+	private invoiceSettledInfo(data: {
+		paymentHash: Buffer;
+		bolt11: string;
+		amountMsat: bigint;
+		auxiliary?: true;
+	}): {
+		paymentHash: string;
+		bolt11: string;
+		amountSats: number;
+		auxiliary?: true;
+	} {
+		return {
+			paymentHash: data.paymentHash.toString('hex'),
+			bolt11: data.bolt11,
+			amountSats: Number(data.amountMsat / 1000n),
+			...(data.auxiliary ? { auxiliary: true as const } : {})
+		};
+	}
+
 	private toPaymentInfo(p: IPaymentInfo): PaymentInfo {
 		const info: PaymentInfo = {
 			...(p.payAll
@@ -13866,15 +15524,24 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			direction: p.direction,
 			createdAt: p.createdAt
 		};
+		// An asset payment says so, and what it was worth: its amount and
+		// fee here are the bitcoin that carried it (issue #2093).
+		if (p.auxiliary) {
+			info.auxiliary = true;
+			if (p.auxiliaryValueMsat !== undefined) {
+				info.auxiliaryValueSats = spendLimitSats(p.auxiliaryValueMsat);
+			}
+		}
+		const unresolved = paymentUnresolved(p);
+		if (unresolved) info.unresolved = unresolved;
 		if (p.preimage) info.preimage = p.preimage.toString('hex');
 		if (p.completedAt !== undefined) info.completedAt = p.completedAt;
 		if (p.failureCode !== undefined) {
 			info.failureCode = p.failureCode;
-			info.failureDescription = describeFailureCode(p.failureCode);
-		} else if (p.failureReason) {
-			// A local failure has no onion code, so without this the API reports a
-			// FAILED payment with nothing at all to explain it.
-			info.failureDescription = p.failureReason;
+		}
+		const failureDescription = paymentFailureDescription(p);
+		if (failureDescription !== undefined) {
+			info.failureDescription = failureDescription;
 		}
 		const feeMsat = paymentFeeMsat(p);
 		if (feeMsat !== undefined) info.feeSats = spendLimitSats(feeMsat);
@@ -14003,6 +15670,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		peerPubkey: string,
 		params: {
 			amountSats: number;
+			finalTaproot?: boolean;
+			dualFundedAssets?: boolean;
 			fundingFeeratePerkw?: number;
 			commitmentFeeratePerkw?: number;
 			locktime?: number;
@@ -14016,6 +15685,41 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		}
 	): ChannelInfo {
 		requireOpenAmounts(params.amountSats);
+		if (
+			params.finalTaproot !== undefined &&
+			typeof params.finalTaproot !== 'boolean'
+		)
+			throw new BeignetError(
+				'INVALID_PARAMS',
+				'finalTaproot must be a boolean'
+			);
+		if (
+			params.dualFundedAssets !== undefined &&
+			typeof params.dualFundedAssets !== 'boolean'
+		)
+			throw new BeignetError(
+				'INVALID_PARAMS',
+				'dualFundedAssets must be a boolean'
+			);
+		if (params.finalTaproot && params.dualFundedAssets)
+			throw new BeignetError('INVALID_PARAMS', 'Choose one v2 opening profile');
+		if (params.finalTaproot || params.dualFundedAssets) {
+			const supported = [
+				'amountSats',
+				'fundingFeeratePerkw',
+				'commitmentFeeratePerkw',
+				'locktime',
+				'dualFundedAssets',
+				'finalTaproot'
+			];
+			for (const [field, value] of Object.entries(params)) {
+				if (value !== undefined && !supported.includes(field))
+					throw new BeignetError(
+						'INVALID_PARAMS',
+						'Unsupported final Taproot opening option: ' + field
+					);
+			}
+		}
 		if (params.fundingFeeratePerkw !== undefined)
 			requireU32(params.fundingFeeratePerkw, 'fundingFeeratePerkw');
 		if (params.commitmentFeeratePerkw !== undefined)
@@ -14063,6 +15767,12 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		const channel = fundingOrRefuse(() =>
 			this.node.openChannelV2(peerPubkey, {
 				fundingSatoshis: BigInt(params.amountSats),
+				...(params.dualFundedAssets === undefined
+					? {}
+					: { dualFundedAssets: params.dualFundedAssets }),
+				...(params.finalTaproot === undefined
+					? {}
+					: { finalTaproot: params.finalTaproot }),
 				fundingFeeratePerkw: params.fundingFeeratePerkw,
 				commitmentFeeratePerkw: params.commitmentFeeratePerkw,
 				locktime: params.locktime,
@@ -14086,7 +15796,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			localBalanceSats: Number(balances.localMsat / 1000n),
 			remoteBalanceSats: Number(balances.remoteMsat / 1000n),
 			capacitySats: params.amountSats,
-			isAnchor: isAnchorChannel(state.channelType)
+			isAnchor:
+				state.commitmentProfile === 'simple-taproot-final' ||
+				isAnchorChannel(state.channelType)
 		};
 	}
 
@@ -14108,6 +15820,33 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				this._decodeSpliceDestination(destinationAddress)
 			)
 		);
+	}
+
+	async startAssetSplice(
+		channelId: ChannelIdHex,
+		fundingFeeratePerkw: number,
+		minimumDepth: number
+	): Promise<{ started: true }> {
+		const id = requireChannelIdHex(channelId);
+		requireU32(
+			fundingFeeratePerkw,
+			'fundingFeeratePerkw',
+			1,
+			MAX_SPLICE_FEERATE_PERKW
+		);
+		requireU32(minimumDepth, 'minimumDepth', 1, 6);
+		try {
+			await this.node.startAssetSplice(id, {
+				fundingFeeratePerkw,
+				minimumDepth
+			});
+			return { started: true };
+		} catch (error) {
+			throw new BeignetError(
+				BeignetErrorCode.SPLICE_REFUSED,
+				error instanceof Error ? error.message : String(error)
+			);
+		}
 	}
 
 	spliceIn(
@@ -14193,9 +15932,17 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		// midnight reset, which errs on the safe side.
 		let externalSpendSats: number | undefined;
 		if (destinationScript !== undefined) {
+			// Only a plain final channel has an update status, also in generation 6.
+			const taprootSharedInput =
+				(this._bootOpts?.finalCommitmentUpdates === true ||
+					this._bootOpts?.assetConversion === true) &&
+				!!this.node
+					.getChannelManager()
+					.finalUpdateStatus(idBuf.toString('hex'));
 			const feeSats = Number(
 				spliceFeeSats(
 					estimateSpliceTxWeight({
+						taprootSharedInput,
 						walletInputCount: 0,
 						destinationScriptLen: destinationScript.length
 					}),
@@ -14382,6 +16129,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			const channelId = channel.getChannelId();
 			if (!channelId) continue;
 			if (channel.getState() !== ChannelState.NORMAL) continue;
+			// An asset channel is never spliced, and its bitcoin only carries
+			// asset outputs: it is no channel a send could be taken from.
+			if (channel.getFullState().auxiliaryState) continue;
 			if (channel.spliceBusyReason()) continue;
 			if (channel.getFullState().spliceInFlight) continue;
 			const peer = manager.getPeerForChannel(channelId);
@@ -15110,10 +16860,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 					cleanup();
 					// The handler in create() ran first and released the claim
 					// if nothing is out for the hash any more.
-					const failDesc =
-						info.failureCode !== undefined
-							? describeFailureCode(info.failureCode)
-							: 'unknown';
+					const failDesc = paymentFailureDescription(info) ?? 'unknown';
 					reject(
 						new BeignetError(
 							'PAYMENT_FAILED',
@@ -15178,7 +16925,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		const paid = live
 			? settlesInvoice(live)
 			: settlesInvoice(this.storage.loadPayment(inv.paymentHash));
-		return this.toInvoiceInfo(inv, paid);
+		return this.toInvoiceInfo(inv, paid, live);
 	}
 
 	/**
@@ -15214,11 +16961,15 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				}
 				paid = durablePaid.has(inv.paymentHash);
 			}
-			return this.toInvoiceInfo(inv, paid);
+			return this.toInvoiceInfo(inv, paid, live);
 		});
 	}
 
-	private toInvoiceInfo(inv: IInvoiceInfo, paid: boolean): InvoiceInfo {
+	private toInvoiceInfo(
+		inv: IInvoiceInfo,
+		paid: boolean,
+		record?: IPaymentInfo
+	): InvoiceInfo {
 		const info: InvoiceInfo = {
 			bolt11: inv.bolt11,
 			paymentHash: inv.paymentHash
@@ -15229,6 +16980,12 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		if (inv.description) info.description = inv.description;
 		if (inv.expiry !== undefined) info.expiry = inv.expiry;
 		if (inv.createdAt !== undefined) info.createdAt = inv.createdAt;
+		if (inv.auxiliary) info.auxiliary = true;
+		// An HTLC of it was on a channel a restore left out: the invoice
+		// says what its payment record says. A pruned record is a settled
+		// one, and carries no mark.
+		const unresolved = !paid && record ? paymentUnresolved(record) : undefined;
+		if (unresolved) info.unresolved = unresolved;
 		if (paid) {
 			info.status = 'PAID';
 		} else if (
@@ -15333,10 +17090,33 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 
 		// 3. AUTO_RECONNECT_ENABLED (WARNING)
 		const nodeInfo = this.node.getNodeInfo();
-		const channels = this.node.listChannels();
+		// The channel checks below are about sending and receiving bitcoin.
+		// An asset channel is no second channel for that, and its bitcoin
+		// only carries asset outputs, so it says nothing about depletion:
+		// none of them reads it.
+		const listed = this.node.listChannels();
+		const channels = listed.filter((ch) => !ch.auxiliary);
 		const readyChannels = channels.filter(
 			(ch) => ch.state === 'NORMAL' && !isHeldRestore(ch)
 		);
+		// A wallet whose only channels are asset channels has channels, and
+		// none that these checks count. The four checks that tell a wallet
+		// with no channel that it has none, or none that is active, say what
+		// they left out then, in words that no wallet without an asset
+		// channel is ever told. Status and score are untouched.
+		const assetOnly =
+			channels.length === 0 && listed.some((ch) => ch.auxiliary);
+		const noChannels = assetOnly
+			? {
+					anchor:
+						'No ordinary Lightning channel yet (anchor will be used by default); asset channels are not counted here',
+					sufficient:
+						'No ordinary Lightning channel yet; asset channels are not counted here'
+			  }
+			: {
+					anchor: 'No channels yet (anchor will be used by default)',
+					sufficient: 'No channels yet'
+			  };
 
 		checks.push({
 			name: 'AUTO_RECONNECT_ENABLED',
@@ -15358,7 +17138,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			message: hasAnchor
 				? 'Anchor channels in use (recommended for fee bumping)'
 				: channels.length === 0
-				? 'No channels yet (anchor will be used by default)'
+				? noChannels.anchor
 				: 'No anchor channels — consider opening anchor channels for improved fee management'
 		});
 
@@ -15370,6 +17150,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			message:
 				readyChannels.length > 0
 					? `${readyChannels.length} active channel(s)`
+					: assetOnly
+					? 'No active ordinary Lightning channel: open one to send and receive bitcoin over Lightning; asset channels are not counted here'
 					: 'No active channels — open a channel to send/receive payments'
 		});
 
@@ -15428,7 +17210,7 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				readyChannels.length >= 2
 					? `${readyChannels.length} ready channels (redundancy OK)`
 					: channels.length === 0
-					? 'No channels yet'
+					? noChannels.sufficient
 					: `Only ${readyChannels.length} ready channel — single channel is a point of failure`
 		});
 
@@ -15451,7 +17233,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 			severity: 'INFO',
 			message:
 				readyChannels.length === 0
-					? 'No active channels to assess'
+					? assetOnly
+						? 'No active ordinary Lightning channel to assess; asset channels are not counted here'
+						: 'No active channels to assess'
 					: depletedChannels.length < readyChannels.length
 					? 'Channel balances are healthy'
 					: `All ${readyChannels.length} channel(s) are >90% depleted in one direction`
@@ -15565,12 +17349,18 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		let sendableMsat = 0n;
 		let maxSendableMsat = 0n;
 		for (const ch of this.node.listChannels()) {
+			// An asset channel is left out, as the engine's snapshot leaves
+			// it out: its bitcoin cannot be sent as a Lightning payment.
+			if (ch.auxiliary) continue;
 			maxSendableMsat += ch.spendableOutboundMsat ?? 0n;
 			// A held restore is NORMAL with htlcUsable false, so this two-clause
 			// test admitted it on the first clause alone (issue #469). Its
 			// balance is real, but it can carry nothing, so it contributes no
 			// sendable sats and reserves nothing worth reporting.
 			if (isHeldRestore(ch)) continue;
+			// Held on an adopted splice that can never confirm (issue #2248):
+			// its balance is on a funding the chain cannot take.
+			if (ch.fundingConflict) continue;
 			if (ch.state !== ChannelState.NORMAL && !ch.htlcUsable) continue;
 			const chReserveMsat = ch.localReserveMsat ?? 0n;
 			reserveMsat += chReserveMsat;
@@ -15638,6 +17428,19 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				BeignetErrorCode.INVALID_PARAMS,
 				'maxFeeSats must be a non-negative integer'
 			);
+		// Refused before the fee cap is charged: a rebalance moves bitcoin,
+		// and the bitcoin of an asset channel only carries its units.
+		for (const [name, id] of [
+			['fromChannelId', fromIdBuf],
+			['toChannelId', toIdBuf]
+		] as const) {
+			if (this.assetChannelMark(id).auxiliary) {
+				throw new BeignetError(
+					BeignetErrorCode.INVALID_PARAMS,
+					`${name} is an asset channel, and an asset channel is not rebalanced`
+				);
+			}
+		}
 		this._checkDraining();
 		// A shutdown waits on any backup in flight before the engine learns of
 		// it, so the engine would still send.
@@ -16131,6 +17934,215 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		return this.toPaymentInfo(payment);
 	}
 
+	/**
+	 * The gate on every asset payment this node originates (issue #2093,
+	 * step 13): admitted exactly as sendToRoute admits a route. Drain mode,
+	 * the per-payment and daily limits, and a claim on the daily budget
+	 * under the payment hash, all on what the route asks the first hop to
+	 * carry, in sats: the payment's worth and every routing fee, and never
+	 * less than the bitcoin its HTLC carries. The settlement is charged by
+	 * the payment:sent handler in create(), which finds the claim under the
+	 * hash as it does for every other pay path.
+	 *
+	 * A refusal is returned with its own code (SPENDING_LIMIT_EXCEEDED,
+	 * SERVICE_DRAINING) and its sentence, and reaches whoever sent the
+	 * payment as AuxiliaryPaymentError ASSET_PAYMENT_REFUSED with that code
+	 * in `reason`. Nothing was recorded or sent, and nothing is claimed.
+	 */
+	private admitAssetPayment(
+		payment: Parameters<AuxiliaryPaymentGate>[0]
+	): ReturnType<AuxiliaryPaymentGate> {
+		const sentMsat =
+			payment.routeAmountMsat > payment.wireAmountMsat
+				? payment.routeAmountMsat
+				: payment.wireAmountMsat;
+		// Issue #2098, step 9: an HTLC of a host that sets sendInParts comes
+		// with its total and its id, and is admitted as a part of its
+		// payment, which is judged whole.
+		const part =
+			payment.totalMsat !== undefined && payment.htlcId !== undefined
+				? `${payment.channelId.toString('hex')}:offered-${payment.htlcId}`
+				: undefined;
+		let claim: AsyncSpendClaim | undefined;
+		try {
+			this._checkDraining();
+			claim =
+				part !== undefined
+					? this._admitAssetPart(payment.paymentHash, sentMsat, part)
+					: this._admitLightningSpend(
+							payment.paymentHash.toString('hex'),
+							sentMsat,
+							0n
+					  );
+		} catch (err) {
+			if (err instanceof BeignetError) {
+				return { reason: err.code, message: err.message };
+			}
+			throw err;
+		}
+		if (claim) {
+			// The send that asked is synchronous and is not this daemon's to
+			// wrap. Once it has returned or thrown, a claim whose payment
+			// dispatched nothing holds no budget (issue #474): the engine
+			// refused it after the gate, with no record or a failed one. A
+			// part's claim goes when its own part was not sent or has failed.
+			const held = claim;
+			const paymentHash = Buffer.from(payment.paymentHash);
+			queueMicrotask(() => {
+				if (!held.reserved) return;
+				try {
+					if (part !== undefined) {
+						const listed = this.node
+							.getAuxiliaryPaymentHtlcs(paymentHash)
+							.find((entry) => assetPartKey(entry) === part);
+						if (listed && !listed.failed) return;
+					} else {
+						if (this.node.hasHtlcInFlight(paymentHash)) return;
+						const record = this.node.getPayment(paymentHash);
+						if (record?.status === PaymentStatus.PENDING) return;
+					}
+				} catch {
+					// A node that cannot answer is one that sends nothing.
+				}
+				this._releaseAsyncSpendClaim(held);
+			});
+		}
+		return undefined;
+	}
+
+	/**
+	 * Issue #2098, step 9: the admission of a part of an asset payment sent
+	 * in parts. The per-payment limit is judged on the payment whole: what
+	 * its parts that have not failed and this one ask their first hops to
+	 * carry, each never less than its carrier. The daily limit is judged on
+	 * this part, beside every claim held, as for any payment. The claim is
+	 * tied to the part.
+	 */
+	private _admitAssetPart(
+		paymentHash: Buffer,
+		sentMsat: bigint,
+		part: string
+	): AsyncSpendClaim | undefined {
+		const spendSats = paymentAdmissionSats(sentMsat, 0n);
+		if (spendSats === 0) return undefined;
+		const amountSats = spendLimitSats(sentMsat);
+		// An HTLC id is taken again only after the channel refused the part
+		// that had it: that part's claim, if its release has not run yet, goes
+		// now, so the part sent in its place does not count it.
+		for (const claim of this._asyncSpendClaims.get(
+			paymentHash.toString('hex')
+		) ?? []) {
+			if (claim.part === part && claim.reserved) {
+				this._releaseAsyncSpendClaim(claim);
+			}
+		}
+		const out = this._assetPartsOutSats(paymentHash);
+		this._checkMaxPayment(out + spendSats, out + amountSats);
+		this._checkSpendLimit(spendSats, amountSats);
+		return this._openAsyncSpendClaim(
+			paymentHash.toString('hex'),
+			spendSats,
+			part
+		);
+	}
+
+	/**
+	 * Issue #2098, step 9: what the parts of an asset payment sent in parts
+	 * that have not failed ask their first hops to carry, in sats, each
+	 * never less than its carrier and rounded up on its own, as each was
+	 * admitted. Zero for a payment with none.
+	 */
+	private _assetPartsOutSats(paymentHash: Buffer): number {
+		return this._assetPartsSpendSats(paymentHash) ?? 0;
+	}
+
+	/**
+	 * Issue #2098, step 9: the figure a payment sent in parts is charged at
+	 * its settle, live and at the boot reconciliation alike: what every part
+	 * that did not fail asked its first hop to carry, each never less than
+	 * its carrier, in sats. Undefined for a payment that was not sent in
+	 * parts, which is charged as before.
+	 */
+	private _assetPartsSpendSats(paymentHash: Buffer): number | undefined {
+		let parts: ReturnType<LightningNode['getAuxiliaryPaymentHtlcs']>;
+		try {
+			// Only the node's own record of an asset payment says it was sent
+			// in parts; a key of that name on any other record is a label.
+			if (this.node.getPayment(paymentHash)?.auxiliary !== true) {
+				return undefined;
+			}
+			parts = this.node.getAuxiliaryPaymentHtlcs(paymentHash);
+		} catch {
+			return undefined;
+		}
+		const sent = parts.filter(
+			(entry) =>
+				entry.routeAmountMsat !== undefined &&
+				entry.wireAmountMsat !== undefined
+		);
+		if (sent.length === 0) return undefined;
+		return sent
+			.filter((entry) => !entry.failed)
+			.reduce(
+				(sum, entry) =>
+					sum +
+					spendLimitSats(
+						entry.routeAmountMsat! > entry.wireAmountMsat!
+							? entry.routeAmountMsat!
+							: entry.wireAmountMsat!
+					),
+				0
+			);
+	}
+
+	/**
+	 * Issue #2098, step 9: a part of an asset payment sent in parts ended
+	 * without paying (`failed`), or ended on the chain, which the engine's
+	 * listing says how: its claim gives its reservation back. The claims of
+	 * the payment's other parts are kept.
+	 */
+	private _releaseAssetPartClaim(
+		paymentHash: Buffer,
+		part: string,
+		failed: boolean
+	): void {
+		const claims = this._asyncSpendClaims.get(paymentHash.toString('hex'));
+		const claim = claims?.find(
+			(entry) => entry.part === part && entry.reserved
+		);
+		if (!claim) return;
+		if (!failed) {
+			try {
+				const listed = this.node
+					.getAuxiliaryPaymentHtlcs(paymentHash)
+					.find((entry) => assetPartKey(entry) === part);
+				if (!listed?.failed) return;
+			} catch {
+				return;
+			}
+		}
+		this._releaseAsyncSpendClaim(claim);
+	}
+
+	/**
+	 * The gate on every forward with an asset leg through this node (issue
+	 * #2098, step 7). Drain mode, which stops this wallet's own payments,
+	 * also refuses such a forward before anything of it is offered, so that
+	 * a drain before a stop or a downgrade starts no new one and lets those
+	 * in flight end. Every other forward goes through: no limit of this
+	 * daemon's counts a forward, and an ordinary forward is not refused by
+	 * drain mode either. The refusal carries SERVICE_DRAINING as its code.
+	 */
+	private admitAssetForward(): ReturnType<AuxiliaryForwardGate> {
+		if (this._draining) {
+			return {
+				reason: 'SERVICE_DRAINING',
+				message: 'Node is draining: no new forwards with an asset leg'
+			};
+		}
+		return undefined;
+	}
+
 	// ─────────────── Channel Readiness Helpers ───────────────
 
 	getReadyChannels(): ChannelInfo[] {
@@ -16155,6 +18167,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 
 		for (const ch of this.node.listChannels()) {
 			if (ch.state !== ChannelState.NORMAL || isHeldRestore(ch)) continue;
+			// An asset channel sends no bitcoin payment.
+			if (ch.auxiliary) continue;
 			// Subtract channel reserve — we must maintain this minimum balance
 			const reserveMsat = ch.localReserveMsat ?? 0n;
 			const available =
@@ -16190,6 +18204,8 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 
 		for (const ch of this.node.listChannels()) {
 			if (ch.state !== ChannelState.NORMAL || isHeldRestore(ch)) continue;
+			// An asset channel receives no bitcoin payment.
+			if (ch.auxiliary) continue;
 			// Subtract channel reserve — remote must maintain this minimum balance
 			const reserveMsat = ch.remoteReserveMsat ?? 0n;
 			const available =
@@ -16310,10 +18326,13 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * terms (issue #967).
 	 */
 	private canCarryHtlc(): boolean {
+		// What waits on this is the payment of invoices, and none goes over
+		// an asset channel: it is neither the channel that can carry one
+		// nor a channel worth waiting for.
 		const live = this.node
 			.getChannelManager()
 			.listChannels()
-			.filter(canBecomeUsable);
+			.filter((ch) => canBecomeUsable(ch) && !ch.getFullState().auxiliaryState);
 		return live.length === 0 || live.some((ch) => ch.acceptsNewHtlcs());
 	}
 
@@ -16498,7 +18517,12 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	// ─────────────── Statistics ───────────────
 
 	getStats(windowMs?: number): NodeStats {
-		const payments = this.node.listPayments();
+		// A payment that asset HTLCs carried is in no bitcoin total: its
+		// amount and its fee are not what was paid (issue #2093). The daily
+		// spending limit still charges it.
+		const payments = this.node
+			.listPayments()
+			.filter((payment) => !payment.auxiliary);
 		const now = Date.now();
 		let sent = 0;
 		let received = 0;
@@ -16683,6 +18707,24 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 
 	// ─────────────── Database Backup ───────────────
 
+	/** Export an authenticated channel checkpoint for offline repair on this wallet's original device. */
+	async backupAssetChannelFrame(
+		channelId: string,
+		destPath: string
+	): Promise<void> {
+		const sqlite = this.sqlite();
+		if (!sqlite?.canRecoverAssetSplice)
+			throw new BeignetError(
+				'INVALID_PARAMS',
+				'Asset channel recovery frames require the enrolled original wallet'
+			);
+		writeAssetChannelFrame(
+			destPath,
+			deriveBackupMacKey(this.walletSeed()),
+			() => sqlite.createAssetChannelRecoveryFrame(channelId)
+		);
+	}
+
 	/** Back up the database to `destPath`, with its MAC in backupMacPath(destPath). */
 	async backup(destPath: string): Promise<void> {
 		const sqlite = this.sqlite();
@@ -16822,7 +18864,12 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 	 * advertises option_provide_storage (and to capable peers on connect).
 	 */
 	private refreshStaticChannelBackup(): void {
-		if (this.destroyed || this._restartRequired) return;
+		if (
+			this.destroyed ||
+			this._restartRequired ||
+			this._bootOpts?.finalTaprootWallet
+		)
+			return;
 		try {
 			const { encoded, channelCount } = this.exportStaticChannelBackup();
 			if (!this.peerStorageEnabled) return;
@@ -17548,6 +19595,16 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		return this.node;
 	}
 
+	/** The host of options.extensions, for the daemon; absent without any. */
+	get extensionHost(): ExtensionHost | undefined {
+		return this._extensionHost;
+	}
+
+	/** One entry per extension with its state, as GET /extensions answers. */
+	describeExtensions(): IExtensionInfo[] {
+		return this._extensionHost?.describe() ?? [];
+	}
+
 	/**
 	 * The node's current SqliteStorage. An in-process capsule resume closes
 	 * it and installs a new one, so anything that persists through it reads
@@ -17629,17 +19686,46 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 				/* best-effort: backup errors already surface via backup:failed */
 			});
 		}
+		// Extensions stop while the wallet and the database still work. Their
+		// wait comes out of timeoutMs, and is at most half of it, so the bound
+		// the caller gave holds for the two waits together: the CLI exits by
+		// force a few seconds after it, and a stop hook that hangs must not
+		// push the wallet's stop and the database's close past that exit
+		// (issue #958). No await without an extension, so the shutdown keeps
+		// its timing.
+		//
+		// The extension that supplies the node's asset channels is the
+		// exception: the node calls its provider for every commitment while
+		// it drains its in-flight HTLCs, so that extension is left running,
+		// with its storage open, and is stopped and fenced after the drain.
+		// The drain then gets three quarters of what is left, and the
+		// extension's stop the rest.
+		let drainMs = timeoutMs;
+		const began = Date.now();
+		const provider = this._assetProviderId;
+		if (this._extensionHost) {
+			await this._extensionHost.shutdown(timeoutMs / 2);
+			drainMs = Math.max(0, timeoutMs - (Date.now() - began));
+			if (provider !== undefined) drainMs = Math.floor((drainMs * 3) / 4);
+		}
 		// A restore-pending daemon never built the node or the wallet. The
 		// node closes only its view of the database: the wallet writes
 		// through the database too, and its stop() waits for a refresh in
 		// flight and its queued writes. The node stops first, since its chain
 		// backend and funding provider use the wallet (issue #958).
 		try {
-			await (this.node as LightningNode | undefined)?.gracefulShutdown(
-				timeoutMs
-			);
+			await (this.node as LightningNode | undefined)?.gracefulShutdown(drainMs);
 		} finally {
-			await this.stopWalletAndCloseStorage();
+			try {
+				// No await without a provider's extension to stop.
+				if (provider !== undefined) {
+					await this._extensionHost?.finishShutdown(
+						Math.max(0, timeoutMs - (Date.now() - began))
+					);
+				}
+			} finally {
+				await this.stopWalletAndCloseStorage();
+			}
 		}
 	}
 
@@ -17682,7 +19768,9 @@ export class BeignetNode extends TypedEmitter<BeignetNodeEvents> {
 		// A restore-pending daemon never built the node or the wallet; the
 		// definite-assignment assertions on the fields do not change that.
 		// The node closes only its view of the database, as in
-		// gracefulShutdown (issue #958).
+		// gracefulShutdown (issue #958). Extensions are fenced without a wait:
+		// destroy() reaches wallet.stop() before its first await.
+		this._extensionHost?.abort();
 		try {
 			(this.node as LightningNode | undefined)?.destroy();
 		} finally {

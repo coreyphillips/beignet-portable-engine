@@ -89,6 +89,12 @@ await node.destroy();
 | `websocketPort?` | `number` | Accept inbound Lightning peers over WebSocket (RFC 6455) on this port. Opt-in and additive: coexists with the TCP listener on listenPort. |
 | `maxInboundPeers?` | `number` | Inbound peer connections (default 125); once this many are up, only peers holding a channel with this node are admitted. |
 | `preferAnchors?` | `boolean` | Open anchor channels (default true); false opens legacy static_remotekey channels. |
+| `finalTaprootWallet?` | `boolean` | Opt in to an original, freshly generated regtest type-80 wallet. |
+| `finalCommitmentUpdates?` | `boolean` | Enroll a new regtest wallet for type-80 payments, splicing and closes. |
+| `dualFundedAssets?` | `boolean` | Enroll a fresh regtest wallet for dual-funded asset channel opening. |
+| `assetSplice?` | `boolean` | Enroll a fresh regtest wallet for asset channel splices. |
+| `assetSpliceRecovery?` | `boolean` | Enroll a fresh regtest wallet for revocable asset payouts across splices. |
+| `assetConversion?` | `boolean` | Enroll a fresh regtest wallet that runs plain final channels and recoverable asset channels side by side. |
 | `largeChannels?` | `boolean` | option_wumbo (large_channels, default false): advertise the bit and lift the 2^24 sat funding cap (up to 10 BTC) for peers that also advertise it. |
 | `autoBootstrap?` | `boolean` | Connect to DNS seed peers (BOLT 10) at startup (default false). |
 | `autoReconnect?` | `boolean` | Enable auto-reconnection to peers (default true) |
@@ -134,6 +140,7 @@ await node.destroy();
 | `logLevel?` | `LogLevel` | Log level (default 'info'). Set to 'silent' to suppress. |
 | `wireTrace?` | `boolean \| string[]` | Forwarded to LightningNode's wireTrace: log non-gossip wire messages (type and length) at info, for every peer (true) or the listed pubkeys. |
 | `logger?` | `ILogger` | Leveled diagnostic logger. When set, every log entry that passes logLevel is forwarded to it (in addition to the 'log' event) and it is injected into the underlying Wallet and LightningNode. When unset, behavior is unchanged: BeignetNode only emits 'log' events and the wallet keeps its default console output. |
+| `extensions?` | `readonly IBeignetExtension[]` | Host extensions to run inside this node (docs/EXTENSIONS.md). Each is attached once the on-chain wallet exists and again after every in-process rebuild; the daemon serves its routes under `/x/<id>`. A malformed entry refuses create() with INVALID_PARAMS, and one that throws while running is reported by `GET /extensions` and left out. |
 | `electrumServers?` | `Array<{ host: string; port: number; tls?: boolean }>` | Multiple Electrum servers for failover redundancy |
 | `backupPath?` | `string` | Path for automated periodic backups (enables backup scheduling) |
 | `backupIntervalMs?` | `number` | Backup interval in milliseconds (default: 6 hours, requires backupPath) |
@@ -273,6 +280,7 @@ The signatures name three of those IDs: `ChannelIdHex` and `PaymentHashHex` (32 
 | `openChannelV2(pubkey, params)` | `ChannelInfo` | Open dual-funded v2 channel |
 | `closeChannel(channelId, acceptStaleStateRisk?, address?)` | `Promise<{ ok, error? }>` | Cooperative close (`await` it): optional `address` pays an external destination and records the signed payout in on-chain history. Without it, the payout goes to a wallet-scanned address on the change chain, never to a handed-out receive address. A capsule-restored channel needs `acceptStaleStateRisk: true`, because a mutual close signs the balances that row carries |
 | `forceCloseChannel(channelId, acceptStaleStateRisk?)` | `{ ok, error?, commitmentTxid? }` | Force close; the sweep pays the wallet's change chain, never a handed-out receive address. A capsule-restored channel needs `acceptStaleStateRisk: true` |
+| `startAssetSplice(channelIdHex, fundingFeeratePerkw, minimumDepth)` | `Promise<{ started: true }>` | Begin a private asset splice on an enrolled regtest wallet |
 | `spliceIn(channelId, amountSats, feerate)` | `SpliceResult` | Add funds to existing channel |
 | `spliceOut(channelId, amountSats, feerate, destinationAddress?)` | `SpliceResult` | Withdraw funds from channel, to the wallet or an external address. An address-targeted splice-out counts amount + fee against `maxPaymentSats` and `dailySpendLimitSats` |
 | `quoteChannelSend(address, amountSats, feeratePerkw)` | `Promise<ChannelSendQuote>` | Quote paying an address out of the channels (issue #1922): one channel when its splice-out bound covers amount + fee (the largest spendable balance), else one transaction out of several channels, debited largest first with the fee split in proportion. Amount + fee is checked against `maxPaymentSats` and `dailySpendLimitSats`. Nothing moves; the quote lasts two minutes |
@@ -312,6 +320,24 @@ forgotten hold can never force an on-chain timeout. Typical uses: escrow-style
 flows, just-in-time inventory checks, atomic swaps (the reverse swap provider
 below mints them; the submarine provider pays a peer's ordinary invoice).
 
+A parked HTLC whose ordinary channel closes on the chain can no longer be
+failed back or fulfilled in the channel, so the sweeper leaves it and the hold
+ends with the chain. `cancelHoldInvoice` answers `HOLD_RESOLUTION_PENDING` and
+changes nothing: the payer takes the HTLC back at its expiry.
+`settleHoldInvoice` more than 18 blocks before the expiry hands the preimage to
+the claim on the chain and succeeds. The invoice ends SETTLED once that claim
+is 100 blocks deep, and CANCELLED once the payer's timeout is, or once the
+expiry has passed with the commitment 100 blocks deep and no preimage given.
+Inside those 18 blocks the settle answers `HOLD_RESOLUTION_PENDING`, but the
+preimage still goes to the claim, so the invoice can still end SETTLED. An HTLC
+under the dust limit has no output to claim: its settle answers
+`HOLD_RESOLUTION_PENDING`, and the invoice ends CANCELLED once the commitment
+is 100 blocks deep. On a channel that is not taproot, a payer who knows the
+preimage can take the HTLC back after its expiry through the preimage branch of
+its own HTLC-timeout transaction, which carries this node's signature: that
+spend shows the preimage, and the invoice ends SETTLED although nothing was
+claimed.
+
 Hold progress fires events (`hold:accepted`, `hold:settled`, `hold:cancelled`),
 relayed over SSE and webhooks. `hold:accepted` fires for each new parked part,
 including partial MPP payments. Before funding a swap, compare
@@ -330,7 +356,7 @@ verify the Lightning leg outlives its on-chain refund before funding.
 | `payInvoiceSafe(bolt11, opts?)` | `Promise<PaymentInfo>` | Takes `payInvoice`'s options (the positional form is deprecated here too). Like `payInvoice` but **never throws**: catches all errors and resolves with the hash's existing record when there is one (after a timeout with an HTLC still out, the `PENDING` record, which no further route is tried for and which is failed when that HTLC fails or its on-chain timeout resolves; for a duplicate refusal, the record the engine refused from) and otherwise with `status: 'FAILED'`. The `failureDescription` field contains `[ERROR_CODE] message` for machine parsing. |
 | `sendPaymentAsync(bolt11, maxFeeSats?, amountSats?, metadata?, cltvLimit?)` | `{ paymentHash, status: 'PENDING' \| 'FAILED' }` | Fire-and-forget pay. Returns immediately, `FAILED` when the engine refused the submission outright (an expired invoice, an HTLC the channel would not take). Poll `getPayment()` for settlement. Drain mode and the spending limits are applied at submission, so it can throw `SERVICE_DRAINING` or `SPENDING_LIMIT_EXCEEDED`; the limits use the invoice's own amount whenever it carries one, since that is what gets paid. |
 | `payInvoiceWithRetry(bolt11, opts?)` | `Promise<RetryPaymentResult>` | Pay with exponential backoff retry. `opts: { maxRetries? (3), backoffMs? (2000), maxFeeSats?, amountSats?, metadata?, cltvLimit? }`. Emits `payment:retry` events. |
-| `cancelPayment(paymentHash)` | `{ ok: true }` | Cancel a pending outbound payment (marks as FAILED). The HTLC cannot be retracted, so a cancelled payment keeps holding its amount against the daily limit until that HTLC settles or fails back, or the 24h window ends; `getDailySpendInfo().pendingSats` shows what is held. |
+| `cancelPayment(paymentHash)` | `{ ok: true }` | Cancel a pending outbound payment (marks as FAILED). The HTLC cannot be retracted, so a cancelled payment keeps holding its amount against the daily limit until that HTLC settles or fails back, or the 24h window ends; `getDailySpendInfo().pendingSats` shows what is held. A payment with `unresolved` on its row is refused with `PAYMENT_UNRESOLVED`: it may have been paid. |
 | `listPayments(filter?)` | `PaymentInfo[]` | List payments sorted by createdAt desc. Filter by `status`, `direction`, `since`, `limit`, `offset`, `metadataKey`, `metadataValue`. Reads through to the node database: a completed or failed payment stays listed with its status after the engine prunes its in-memory record (24 hours after completion, oldest first past 10,000), however long the node has been running. A database read that fails fails the call rather than returning a shorter list. |
 | `getPayment(paymentHash)` | `PaymentInfo \| null` | Get specific payment: the in-memory record, else its database row, so a payment is found however long ago it completed |
 | `paymentOutcome(paymentHash)` | `'settled' \| 'live' \| 'gone'` | Where an outgoing payment stands, judged as the engine judges a duplicate: `settled` once paid, `live` while its record is `PENDING` or an HTLC for it can still settle, `gone` otherwise, when paying again cannot pay twice |
@@ -381,7 +407,7 @@ verify the Lightning leg outlives its on-chain refund before funding.
 
 | Method | Returns | Description |
 |--------|---------|-------------|
-| `getPaymentProof(paymentHash)` | `PaymentProof \| null` | Cryptographic proof of a completed payment (preimage, invoice, route info) |
+| `getPaymentProof(paymentHash)` | `PaymentProof \| null` | Cryptographic proof of a completed payment (preimage, invoice, route info) The proof of a payment that asset HTLCs carried has `auxiliary: true` and `auxiliaryValueSats`, since its `amountSats` and `feeSats` are the bitcoin that carried the asset. |
 | `verifyPaymentProof(paymentHash)` | `PaymentProofVerification` | Verify proof cryptographically: `sha256(preimage) === paymentHash`. Returns `{ valid, proof?, error? }` |
 
 #### Payment Queue
@@ -406,7 +432,7 @@ Entries survive a restart. The queue dispatches the restored ones once some chan
 | `getChannelSuggestions(count?)` | `ChannelSuggestion[]` | Graph-based channel open suggestions scored by connectivity, capacity, freshness, relevance |
 | `getFeeSnapshot()` | `FeeSnapshot \| null` | On-chain fee trend analysis with open/wait recommendation |
 | `getAdvisorRecommendations()` | `AdvisorRecommendations` | Liquidity analysis plus the concrete circular-rebalance plan (read-only) |
-| `rebalanceChannel(fromId, toId, amountSats, maxFeeSats)` | `Promise<RebalanceResult>` | Circular rebalance (self-payment out fromId, back in toId). Aborts without paying if the route fee exceeds `maxFeeSats`. The fee counts against `dailySpendLimitSats` |
+| `rebalanceChannel(fromId, toId, amountSats, maxFeeSats)` | `Promise<RebalanceResult>` | Circular rebalance (self-payment out fromId, back in toId). Aborts without paying if the route fee exceeds `maxFeeSats`. The fee counts against `dailySpendLimitSats` A rebalance that names an asset channel, from or to, is refused with `INVALID_PARAMS` before the fee cap is charged. |
 | `executeRebalances(budgetSatsPerDay?)` | `Promise<RebalanceExecutionSummary>` | Run the advisor's rebalance plan under a per-UTC-day fee budget (persisted; restarts never overspend the day). The fees count against `dailySpendLimitSats` |
 | `listPrimaries()` | `PrimariesInfo` | The ranked receive primaries (issue #1922): each one's `rank`, address, `thresholdSat`, `balanceSat` (our local balance summed over our usable channels with it), `channelCount`, `belowThreshold`, `isReceiveTarget` and `selectionOrder`, plus `fillThresholdSat` and `receiveTarget`. The target is the first primary in rank order below the threshold; when every one is at or above it, the lowest balance, ties to the higher rank. `createJitInvoice`, `getJitQuote`, `createDirectFundingRequest` and the `/receive/*` routes walk `selectionOrder` when the caller names no peer |
 | `addPrimary({ pubkey, host?, port?, uri?, rank? })` | `PrimariesInfo` | Add a primary at `rank` (1-based, default last), reached by `host`/`port` or by a `uri` (`pubkey@address`, ws://, wss:// and iroh: included). Refuses a malformed pubkey, a duplicate, a bad port, a host without a port, an out-of-range rank or a 33rd entry with `INVALID_PARAMS`. Persisted |
@@ -427,6 +453,7 @@ Automatic execution is **off by default**: pass `autoRebalance: { enabled: true,
 | Method | Returns | Description |
 |--------|---------|-------------|
 | `backup(destPath)` | `Promise<void>` | Create online backup of SQLite database, with its MAC in `<destPath>.hmac` |
+| `backupAssetChannelFrame(channelId, destPath)` | `Promise<void>` | Export an encrypted recovery frame for one funded regtest channel of a generation 5 wallet, or any channel of a generation 6 wallet, to a new file |
 | `storageFiles()` | `string[]` | The live database, its sidecars and the instance lock (paths `POST /backup` refuses to write over) |
 
 Storage encryption: the SQLite database is encrypted at rest by default with a
@@ -494,10 +521,16 @@ With `peerStorageEnabled` (default true) the node advertises
 |--------|---------|-------------|
 | `restoreFromScb(encoded)` | `Promise<{ recovering, skipped, channelCount }>` | Recover channels from an SCB blob (daemon: `POST /restore/scb` with `{ encoded }` or `{ path }`; CLI: `beignet restore scb <file>`) |
 | `beignet restore db <backupFile> [--unauthenticated]` | JSON result | Copy an authenticated database backup into place (OFFLINE, local CLI operation - no daemon call) |
+| `beignet restore asset-channel <channelId> <backupFile>` | JSON result | Repair one funded regtest channel on its enrolled original device while the daemon is stopped: an asset channel, or any channel of a generation 6 wallet. |
 | `restoreFromGuardians()` | `Promise<{ exact, framesApplied, guardiansRepaired, epoch }>` | Restore from guardian replicas and start the node on the restored state (daemon: `POST /recovery/restore` with `{ confirm: true }`; CLI: `beignet recovery restore`) |
-| `restoreFromCapsules({ unfenced? })` | `Promise<{ tier, channelCount, framesApplied, head, newestSeenHead, rejectedCandidates, restartRequired, unfenced?, recovering?, skipped? }>` | Peer-storage mode: restore from the Recovery Capsules storage peers returned this session (daemon: `POST /recovery/restore-capsule` with `{ confirm: true }`; CLI: `beignet recovery restore-capsule`). Tier 2 installs the exact state into a fresh database and holds the daemon until a restart; Tier 1 recovers the embedded SCB on the live node |
+| `restoreFromCapsules({ unfenced?, omitAssetChannels? })` | `Promise<{ tier, channelCount, framesApplied, head, newestSeenHead, rejectedCandidates, restartRequired, unfenced?, recovering?, skipped?, omittedAssetChannels? }>` | Peer-storage mode: restore from the Recovery Capsules storage peers returned this session (daemon: `POST /recovery/restore-capsule` with `{ confirm: true }`; CLI: `beignet recovery restore-capsule`). Tier 2 installs the exact state into a fresh database and holds the daemon until a restart; Tier 1 recovers the embedded SCB on the live node. `omitAssetChannels: true` leaves the asset channels the capsule holds out in place of refusing the restore, and lists them in `omittedAssetChannels` as `{ channelId, peerPubkey, capacitySats }`; the payments that were in flight on one are listed by hash in `unresolvedPayments` and stay PENDING with `unresolved` on their rows ([docs/EXTENSIONS.md](../../docs/EXTENSIONS.md)) |
 
-Three very different restore modes:
+After a regtest channel enrolled with `--asset-splice-recovery` is funded and ready, run `beignet backup asset-channel <channelId> <destPath>` to save an encrypted local recovery frame. Choose a new filename for each export. Frames taken before and after a splice are hash-linked on the original device. Keep the asset extension's matching recovery backup alongside the engine backup.
+
+Both `--asset-splice` and `--asset-splice-recovery` wallets also support a full SQLite snapshot through `beignet backup <destPath>`. Keep its `.hmac` file. To repair one channel, stop the daemon on the enrolled device and run `beignet restore asset-channel <channelId> <backupFile>` with its original database, signer and device journal present. The command recognizes either supported format, restores missing opening records and checks the saved journal prefix against the device's current history. The result reports `snapshotSequence` and `currentSequence` for the splice journal, plus `frameSequence` for a channel frame. A generation 6 repair also reports `currentType`, the per-stream `streams` sequences, and `unreadable` when the channel's conversion records do not read. The repair then commits, and the next start holds that channel as a restart would: one report, wallet funding held for sends, opens and splices, and a released entry's force close refused. Check `unreadable` even when `ok` is true. An earlier backup can recover later confirmed payouts using the records on that device. Guardian and peer-storage recovery have their own formats.
+
+A wallet initialized with `--asset-conversion` (generation 6) runs plain final Taproot channels and asset channels of the `--asset-splice-recovery` profile side by side. Its channels, plain and asset, take the same recovery frames, snapshots and `beignet restore asset-channel` repair, each by its recorded type. It opens and accepts a plain channel only with a peer that also advertises bit 463 ([docs/EXTENSIONS.md](../../docs/EXTENSIONS.md)).
+
 
 - **SCB restore = on-chain recovery only.** The backup holds no commitment
   state, so the channels themselves cannot be resumed. Each entry is
@@ -813,7 +846,15 @@ Operational notes:
   (at seed import) rather than defaulting it on. Refusals are the manual
   route's, made once and reported under `autoApply.lastReason` on
   `GET /recovery/status` (phases `idle`, `settling`, `applying`, `applied`,
-  `refused`); a database that already holds state is never a target.
+  `refused`); a database that already holds state is never a target. A
+  capsule that holds asset channels is refused as the route refuses it and
+  no channel is left out without being asked: `autoApply.refusal` then
+  holds the route's code and its `assetChannels` list, the
+  `capsule:auto-refused` progress event carries the same `refusal`, and
+  the capsule stays a candidate for the confirmed call with
+  `omitAssetChannels`. At Tier 1, where an asset entry of the backup is
+  skipped and the rest recovered, the entries skipped are listed under
+  `autoApply.skippedAssetChannels`.
 - Recovery events relayed over SSE and webhooks (always on):
   `recovery:durable`, `recovery:fenced`, `recovery:backfill-lost`,
   `recovery:reestablish-held`, `recovery:capsule-retrieved`,
@@ -931,13 +972,14 @@ and `remainingSats` subtracts it, so it is what the next payment can pass.
 |--------|---------|-------------|
 | `setDraining(enabled)` | `void` | Enable/disable drain mode. When enabled, every payment entry point (`payInvoice()`, `sendPaymentAsync()`, `sendKeysend()`, `payOffer()`) throws `SERVICE_DRAINING`. `payOffer()` re-checks after the invoice request, so a drain that starts during it still stops the payment. |
 | `isDraining()` | `boolean` | Whether the node is currently draining |
-| `hasPendingPayments()` | `boolean` | Whether there are in-flight payments |
+| `hasPendingPayments()` | `boolean` | Whether there are in-flight payments, or other work a drained stop waits for: a direct-funding send, a swap's funding, and on a node with asset channels a forward with an asset leg in flight or an end of one its host has not taken, and a channel of the private splice profile that holds (`drainHolds()`); a read of those holds that throws answers true. It moves nothing unless the node drains |
+| `drainHolds()` | `{ channelId: string; holds: string[] }[]` | The channels of the private splice profile that would still hold a drained stop, each with its holds (`htlcs`, `undeliveredOutcomes`, `forwardsInFlight`, `undeliveredForwardLegEnds`, `outbox`, `undelivered`, `roundInProgress`, `chainClaims`, `reconnect`, `unreadable`); `[]` on a node without asset channels. `POST /stop` with `drain` answers it as `held`, beside `timedOut` |
 
 #### Lifecycle
 
 | Method | Returns | Description |
 |--------|---------|-------------|
-| `gracefulShutdown(timeoutMs?)` | `Promise<void>` | Graceful shutdown: drains in-flight HTLCs, persists state, then stops the node, then the on-chain wallet, then closes the database, so the wallet's last writes land (default 30s timeout) |
+| `gracefulShutdown(timeoutMs?)` | `Promise<void>` | Graceful shutdown: drains in-flight HTLCs, persists state, then stops the node, then the on-chain wallet, then closes the database, so the wallet's last writes land (default 30s timeout). With host extensions, their `stop('shutdown')` hooks run first and their wait is part of `timeoutMs`, at most half of it and at most 5 seconds; the HTLC drain gets what is left |
 | `destroy()` | `Promise<void>` | Immediate shutdown (stops the node, then the on-chain wallet, then closes the database) |
 
 ### Events
@@ -959,7 +1001,7 @@ The table is generated from `BeignetNodeEvents` by `npm run docs:tables`. The SS
 | `payment:sent` | `(info: PaymentInfo)` | yes | Outgoing payment completed. |
 | `payment:failed` | `(info: PaymentInfo)` | yes | Outgoing payment failed. |
 | `payment:retry` | `(data: { paymentHash: PaymentHashHex; attempt: number; maxRetries: number; nextRetryMs: number; error: string })` | no | payInvoiceWithRetry is about to wait nextRetryMs and try again after a retryable failure. |
-| `invoice:settled` | `(data: { paymentHash: PaymentHashHex; bolt11: string; amountSats: number })` | yes | An invoice this node issued was paid. A keysend fires only `payment:received`. |
+| `invoice:settled` | `(data: { paymentHash: PaymentHashHex; bolt11: string; amountSats: number; auxiliary?: true })` | yes | An invoice this node issued was paid. A keysend fires only `payment:received`. |
 | `hold:accepted` | `(data: HoldInvoiceEvent)` | yes | A part joined a hold invoice's parked set (issue #746), fired for each new part, including partial MPP payments. Before funding a swap, compare BigInt(heldAmountMsat) with the full expected amount in msat: ACCEPTED alone does not mean the invoice is fully funded. |
 | `hold:settled` | `(data: HoldInvoiceEvent)` | yes | A hold invoice's preimage was revealed and every parked part fulfilled. |
 | `hold:cancelled` | `(data: HoldInvoiceEvent & { reason: HoldCancelReason })` | yes | A hold invoice was cancelled and every parked part failed back. |
@@ -967,21 +1009,23 @@ The table is generated from `BeignetNodeEvents` by `npm run docs:tables`. The SS
 | `transaction:sent` | `(info: OnchainTxInfo)` | yes | An outgoing on-chain transaction first appeared; the same rules as `transaction:received`. |
 | `transaction:confirmed` | `(info: OnchainTxInfo)` | yes | A transaction the wallet already held moved from the mempool into a block, in either direction (`info.type` says which). At most one per transaction. |
 | `onchain:rbf` | `(data: { txids: TxidHex[] })` | no | A replacement was observed: the listed txids were replaced (RBF) and are dead; whatever was watching them should stop (issue #548). |
-| `channel:opening` | `(data: { channelId: ChannelIdHex; fundingTxid: TxidHex })` | yes | Funding was negotiated and the funding transaction broadcast or watched. |
-| `channel:ready` | `(data: { channelId: ChannelIdHex })` | yes | The channel reached NORMAL state. |
-| `channel:usable` | `(data: { channelId: ChannelIdHex })` | no | The channel can take a new HTLC again: it reached NORMAL on channel_ready, finished reestablishing on a reconnect, a splice locked or unwound, or its funding quarantine lifted. Fires on every reconnect. The payment queues start and retry on it (issue #967). |
-| `channel:pending-close` | `(data: { channelId: ChannelIdHex; initiator: 'local' \| 'remote' })` | yes | A cooperative close started, by this node (`local`) or the peer (`remote`). |
-| `channel:force-closing` | `(data: { channelId: ChannelIdHex; initiator: 'local' \| 'remote' })` | yes | A force close started: this node broadcast its commitment (`local`) or the peer's appeared on chain (`remote`). |
-| `channel:closed` | `(data: { channelId: ChannelIdHex })` | yes | The funding output was spent and the spend classified. Outputs may still be unswept: `channel:resolved` is the terminal event. |
-| `channel:resolved` | `(data: { channelId: ChannelIdHex })` | yes | The true terminal event of a close: every on-chain output of the channel is irrevocably swept or claimed and the channel state becomes CLOSED. |
-| `channel:voided` | `(data: { channelId: ChannelIdHex })` | no | The channel was removed with nothing to close on chain, and its persisted state was durably deleted: its unconfirmed funding tx vanished from mempool and chain, or the open was aborted or abandoned before any funding existed. |
+| `channel:opening` | `(data: { channelId: ChannelIdHex; fundingTxid: TxidHex; auxiliary?: true })` | yes | Funding was negotiated and the funding transaction broadcast or watched. |
+| `channel:ready` | `(data: { channelId: ChannelIdHex; auxiliary?: true })` | yes | The channel reached NORMAL state. |
+| `channel:usable` | `(data: { channelId: ChannelIdHex; auxiliary?: true })` | no | The channel can take a new HTLC again: it reached NORMAL on channel_ready, finished reestablishing on a reconnect, a splice locked or unwound, its funding quarantine lifted, or the hold of an adopted zero-conf splice lifted (issue #2248). Fires on every reconnect. The payment queues start and retry on it (issue #967). |
+| `channel:pending-close` | `(data: { channelId: ChannelIdHex; initiator: 'local' \| 'remote'; auxiliary?: true })` | yes | A cooperative close started, by this node (`local`) or the peer (`remote`). |
+| `channel:force-closing` | `(data: { channelId: ChannelIdHex; initiator: 'local' \| 'remote'; auxiliary?: true })` | yes | A force close started: this node broadcast its commitment (`local`) or the peer's appeared on chain (`remote`). |
+| `channel:closed` | `(data: { channelId: ChannelIdHex; auxiliary?: true })` | yes | The funding output was spent and the spend classified. Outputs may still be unswept: `channel:resolved` is the terminal event. |
+| `channel:resolved` | `(data: { channelId: ChannelIdHex; auxiliary?: true })` | yes | The true terminal event of a close: every on-chain output of the channel is irrevocably swept or claimed and the channel state becomes CLOSED. |
+| `channel:voided` | `(data: { channelId: ChannelIdHex; auxiliary?: true })` | no | The channel was removed with nothing to close on chain, and its persisted state was durably deleted: its unconfirmed funding tx vanished from mempool and chain, or the open was aborted or abandoned before any funding existed. |
 | `splice:complete` | `(data: { channelId: ChannelIdHex; fundingTxid?: TxidHex })` | yes | splice_locked exchanged both ways: the channel runs on the new funding (fundingTxid, display order). |
 | `splice:aborted` | `(data: { channelId: ChannelIdHex; reason: string })` | yes | A splice negotiation was unwound by tx_abort before its point of no return. |
 | `channel-send:stage` | `(data: { id: string; compositeId?: string; stage: ChannelSendStage; txid?: TxidHex; reason?: string })` | yes | A channel send (issue #1922) reached a stage: a single-channel splice-out is STARTED, then LOCKED or ABORTED as its channel's splice completes or aborts; a composite reports its record's stage (PLANNED, NEGOTIATING, COMMITTED, PEERS_SIGNED, RELEASED, BROADCAST, LOCKED, ABORTED or CONFLICTED, with the reason), every stage from PLANNED on. `id` is the quote id the execute call returned, or the composite id for a composite restored without one; `txid` (display order) is the new funding transaction, for a composite from COMMITTED on. |
 | `splice:conflicted` | `(data: { channelId: ChannelIdHex; spliceTxid: TxidHex; conflictTxid: TxidHex; inputIndex: number; height: number })` | yes | An input of an in-flight splice that this node does not vouch for was spent by conflictTxid, confirmed six deep while the splice is not on chain: the splice can never confirm, and the peer is being asked to revert (issue #760). |
+| `splice:funding-conflicted` | `(data: { channelId: ChannelIdHex; spliceTxid: TxidHex; conflictTxid: TxidHex; inputIndex: number; height: number; previousFundingTxid?: TxidHex })` | yes | A zero-conf splice the channel adopted at zero confirmations can never confirm: an input of it was spent by conflictTxid, now six deep (issue #2248). The channel is held: the splice is no longer rebroadcast, the channel lists fundingConflict with htlcUsable false, and its balance moves to conflictedSats. Raised once per splice and conflict, with node:error code SPLICE_FUNDING_CONFLICT. |
+| `splice:funding-conflict-cleared` | `(data: { channelId: ChannelIdHex; spliceTxid: TxidHex; conflictTxid: TxidHex })` | yes | The chain shows a held splice after all, in the mempool or in a block (issue #2248): the hold is lifted and the splice rebroadcast again. |
 | `splice:reverted` | `(data: { channelId: ChannelIdHex; spliceTxid: TxidHex; conflictTxid: TxidHex })` | yes | Both sides verified the conflict on their own chain view and returned to the pre-splice funding; the channel is NORMAL on the old outpoint (issue #760). |
-| `htlc:forwarded` | `(data: { inChannelId: ChannelIdHex; outChannelId: ChannelIdHex; amountInMsat: string; amountOutMsat: string; feeMsat: string })` | `htlcEvents` | A forward through this node settled and earned feeMsat. Msat values are decimal strings. |
-| `htlc:forward-refused` | `(data: { inChannelId: ChannelIdHex; outChannelId: ChannelIdHex; amountMsat: string; paymentHash: PaymentHashHex; reason: string; channelErrorCode?: ChannelErrorCode })` | yes | The outgoing channel refused to add a forward, so it was failed back to the sender with temporary_channel_failure. Someone else's payment was turned away, so it is not a `node:error`. `reason` is the channel's refusal text, `channelErrorCode` its code when it gave one (INSUFFICIENT_BALANCE, LIMIT_EXCEEDED, ...), `amountMsat` the amount it would have carried as a decimal string. |
+| `htlc:forwarded` | `(data: { inChannelId: ChannelIdHex; outChannelId: ChannelIdHex; amountInMsat: string; amountOutMsat: string; feeMsat: string; auxiliary?: true; inAuxiliaryAmount?: string; inWireAmountMsat?: string; outAuxiliaryAmount?: string; outWireAmountMsat?: string; nextHopScid?: string })` | `htlcEvents` | A forward through this node settled and earned feeMsat. Msat values are decimal strings. A forward with an asset leg (issue #2098, step 7) carries `auxiliary: true` and the fields of ForwardingEventInfo beside it, as strings. |
+| `htlc:forward-refused` | `(data: { inChannelId: ChannelIdHex; outChannelId: ChannelIdHex; amountMsat: string; paymentHash: PaymentHashHex; reason: string; channelErrorCode?: ChannelErrorCode; auxiliary?: true })` | yes | The outgoing channel refused to add a forward, so it was failed back to the sender with temporary_channel_failure. Someone else's payment was turned away, so it is not a `node:error`. `reason` is the channel's refusal text, `channelErrorCode` its code when it gave one (INSUFFICIENT_BALANCE, LIMIT_EXCEEDED, ...), `amountMsat` the amount it would have carried as a decimal string. |
 | `htlc:fulfilled` | `(data: { channelId: ChannelIdHex; htlcId: string })` | `htlcEvents` | The peer fulfilled an HTLC this node offered: a part of its own payment or the outgoing leg of a forward. Raised once per HTLC: a reconnect or restart raises it again only when this node had not yet stored what the fulfil settled (the preimage, the forward or the payment record). |
 | `htlc:failed` | `(data: { channelId: ChannelIdHex; htlcId: string })` | `htlcEvents` | The peer failed an HTLC this node offered: a part of its own payment or the outgoing leg of a forward. |
 | `peer:connect` | `(data: { pubkey: string })` | yes | A peer connected. |
@@ -1002,7 +1046,7 @@ The table is generated from `BeignetNodeEvents` by `npm run docs:tables`. The SS
 | `recovery:reestablish-held` | `(data: { peerPubkey: string; channelId: ChannelIdHex; expiresAt: number })` | yes | peer-storage mode: a peer's channel_reestablish for a channel this node has no record of was held instead of failed (issue #462). Apply a Recovery Capsule before expiresAt or the peer force-closes. |
 | `recovery:guardian_unreachable` | `(data: { detail: string; sequence?: string })` | yes | A durability barrier could not reach a guardian. |
 | `recovery:capsule-retrieved` | `(data: { fromPeer: string; writerEpoch: string; latestSequence: string; inline: boolean; channelCount: number; candidates: number })` | yes | A storage peer returned a Recovery Capsule that became (or replaced) this node's best candidate from that peer (issue #690). Only newer heads are announced, so an equal-head re-send after a reconnect is silent. candidates counts the peers holding a valid capsule. |
-| `recovery:restore-progress` | `(data: { type: string; detail: string })` | yes | A step of a guardian or capsule restore. |
+| `recovery:restore-progress` | `(data: { type: string; detail: string; refusal?: AssetRestoreRefusal })` | yes | A step of a guardian or capsule restore. The `capsule:auto-refused` step of an automatic apply refused for the asset channels the capsule holds also carries `refusal`, with the code and the channels. |
 | `recovery:restored` | `(data: { exact: boolean; framesApplied: number; guardiansRepaired: number; epoch: string; tier?: 1 \| 2; restartRequired?: boolean; resumed?: boolean })` | yes | A guardian or capsule restore finished. |
 | `guardian:set-registered` | `(data: { detail: string; setId?: string })` | yes | Guardian hosting (issue #699): this node started serving a guardian set. |
 | `guardian:quota-refused` | `(data: { detail: string; setId?: string })` | yes | Guardian hosting: a quota refused a registration or a write. |
@@ -1115,6 +1159,8 @@ interface BalanceInfo {
   lightning: number;        // sats
   total: number;            // sats
   unsettledSats?: number;   // sats locked in in-flight HTLCs
+  assetChannelSats?: number;        // sats on this side of asset channels that are not closing and not over (opening, open, peer away, failed); only with one, in neither lightning nor total
+  assetChannelClosingSats?: number; // sats on this side of asset channels that are closing (see below); only with one
 }
 
 interface PeerInfo {
@@ -1141,6 +1187,18 @@ interface ChannelInfo {
   pendingSpliceTxid?: string;              // the in-flight splice's txid, display order; present exactly when pendingSpliceLocalBalanceSats is (issue #1060)
   previousFundingTxids?: string[];         // fundings retired by adopted splices, oldest first, display order; absent when never spliced (issue #1060)
   lockedFundingTxids?: string[];           // fundings this channel locked (both channel_ready, or both splice_locked), oldest first, display order; kept through close. Not listed or absent means not known, not never locked: a channel from an earlier version is seeded only with what its stored state proves. On a zero-conf channel a lock comes before confirmation (issue #1899)
+  conversion?: {            // a final channel's asset conversion status, its newest attempt; absent with none (#2151 E1b)
+    state: 'pending' | 'withdrawn' | 'released' | 'funded' | 'cancelled'
+      | 'adopted' | 'reverted' | 'parent-closed' | 'stuck' | 'unreadable';
+    attempt?: string; direction?: 'to-plain' | 'to-asset';
+    giver?: 'opener' | 'acceptor'; isInitiator?: boolean;
+    agreementDigest?: string; candidateTxid?: string;
+    reason?: string;        // withdrawn only; a peer's decline is untrusted text
+    orphan?: true;          // pending only: an open record no attempt holds
+    unanswered?: true; conflicted?: true; bumpTxid?: string; cancelTxid?: string;
+    held?: true;            // the conversion holds the channel: listed ERRORED
+    revertedConfirmed?: true;
+  };
   closeStatus?: {           // present for closing/closed channels
     closer: 'local' | 'remote' | 'cooperative' | 'unknown';
     reason?: string;        // 'user' or an automatic close code; absent for peer closes
@@ -1441,7 +1499,9 @@ interface LogEntry {
 }
 ```
 
-`pendingCloseBalanceSats` is the local balance of every SHUTTING_DOWN, NEGOTIATING_CLOSING and FORCE_CLOSED channel whose funds the wallet does not count yet. A FORCE_CLOSED channel leaves the figure in the same read in which the wallet history first holds the sweep of its balance output (our to_remote on the peer's commitment, our to_local on ours), which the wallet counts from the mempool on, so a sat of the channel is in `onchainBalanceSats` or in `pendingCloseBalanceSats`, never both. If the wallet drops the sweep again (evicted, replaced, a restart before its first sync), the channel is back in the figure in that read.
+`assetChannelClosingSats` (on `getBalance()` and `GET /balance`) is the local balance of every asset channel that is SHUTTING_DOWN, NEGOTIATING_CLOSING, or FORCE_CLOSED with this wallet's balance output not yet spent in a block. An asset channel is in no figure for bitcoin on its way back to the wallet, `pendingCloseBalanceSats` included, because its bitcoin stays under the asset outputs that the close or the sweep pays; this figure is where it is read while the channel closes, which after a force close is the whole of the closer's delay. It is absent from the answer of a wallet with no such channel. Every asset channel that is not over is in exactly one of the two figures: `assetChannelSats` holds each one that is not closing, whatever its state (still opening; open; waiting for its peer; failed and not yet closed), and `assetChannelClosingSats` each one that is. A channel is counted once its funding transaction is out: one this wallet funds from the moment the node has broadcast the transaction and the network took it, one the peer funds from the moment the node has seen it confirmed. Until then it is in neither, whatever its state, because the coins a funding transaction spends are still in `onchain` while the transaction only exists: an opening given up between `funding_created` and the broadcast is never counted. A funding the host signs and publishes itself is counted from its confirmation, since the node does not see that broadcast. The broadcast is what the running node saw: after a restart a channel whose funding is still unconfirmed is counted again once the node has handed the retained transaction to the network again, which it does when it starts and on every block. A closed channel and a force closed one whose balance output has been spent are in neither.
+
+`pendingCloseBalanceSats` is the local balance of every SHUTTING_DOWN, NEGOTIATING_CLOSING and FORCE_CLOSED channel whose funds the wallet does not count yet. A FORCE_CLOSED channel leaves the figure in the same read in which the wallet history first holds the sweep of its balance output (our to_remote on the peer's commitment, our to_local on ours), which the wallet counts from the mempool on, so a sat of the channel is in `onchainBalanceSats` or in `pendingCloseBalanceSats`, never both. If the wallet drops the sweep again (evicted, replaced, a restart before its first sync), the channel is back in the figure in that read. A sweep that paid the funding-key fallback address, which the wallet does not scan, ends the count in the read in which the wallet history first holds the transaction that spends it: the automatic timeout force closes of earlier versions swept there even with a wallet address available, and a node with no wallet address still does. `recover-fallback-funds`, which the daemon also runs at start once Electrum is connected, is that transaction: it pays those sats into the wallet, which counts them from the mempool on. Until it runs the sats stay in `pendingCloseBalanceSats`, also once the sweep is in a block, so while the channel is force closed they are in one figure, never in both and never in neither.
 
 ### Channel States
 
@@ -1451,6 +1511,7 @@ Channels progress through these states:
 |-------|-------------------|-------------|
 | `AWAITING_FUNDING_CONFIRMED` | No | Funding tx broadcast, waiting for on-chain confirmations |
 | `AWAITING_CHANNEL_READY` | No | Funding confirmed, exchanging `channel_ready` messages |
+| `CHANNEL_READY` | No | Private final type-80 peers have exchanged readiness at funding depth |
 | `NORMAL` | **Yes** | Fully operational — HTLCs can be sent and received |
 | `AWAITING_REESTABLISH` | No | Reconnected after disconnect, re-syncing state |
 | `SHUTTING_DOWN` | No | Cooperative close initiated, no new HTLCs |
@@ -1501,6 +1562,12 @@ not repeat a 4xx unchanged.
 | `NOT_BOOSTABLE` | Wallet | 409 | Transaction cannot be fee-bumped (unknown, confirmed, or not RBF/CPFP-able) |
 | `NOTHING_TO_CONSOLIDATE` | Wallet | 409 | Consolidation needs at least two spendable UTXOs |
 | `INSTANCE_ALREADY_RUNNING` | Wallet | n/a | Another instance holds the data-dir lock (startup only, never over HTTP) |
+| `ASSET_PROVIDER_REQUIRED` | Node | 409 | The database holds asset channels and no attached extension supplies the provider that runs them; the node is not started and no row is changed ([docs/EXTENSIONS.md](../../docs/EXTENSIONS.md)). From a capsule restore, `error.details.assetChannels` lists the channels, and `omitAssetChannels` restores without them |
+| `ASSET_PROVIDER_CONFLICT` | Node | 409 | Two attached extensions both supply an asset channel provider; the node is not started |
+| `ASSET_PROVIDER_FAILED` | Node | 409 | The extension whose asset channel provider the node was built with refused the node in `bind()`; the node is not started. All three refuse a start, and reach HTTP only from a route that rebuilds the node |
+| `ASSET_RESTORE_REFUSED` | Node | 409 | A restore holds asset channels and the extension that supplies the node's asset channels did not say it can restore them (`canRestore`); nothing of the restore was installed. With no such extension attached the refusal is `ASSET_PROVIDER_REQUIRED`. From a capsule restore, `error.details.assetChannels` lists the channels as `{ channelId, peerPubkey, capacitySats }`, and `POST /recovery/restore-capsule` with `omitAssetChannels: true` restores without them |
+| `PAYMENT_UNRESOLVED` | Node | 409 | The payment has an HTLC on an asset channel a capsule restore left out (`unresolved` on its row). It may have been paid, so it is not cancelled and stays PENDING |
+| `ASSET_GUARDIAN_START_REFUSED` | Node | 409 | The wallet holds asset channels and was started in a guardian recovery mode (`async-remote` or `quorum`). Nothing was started and nothing reached a guardian. Close the asset channels, or start without the guardian backup (`peer-storage` or `off`). |
 | `PAYMENT_FAILED` | Payments | 502 | Lightning payment failed |
 | `FEE_EXCEEDS_MAX` | Payments | 409 | Every route costs more than the caller's `maxFeeSats` / `maxFeeMsat`; nothing was sent (permanent: the same request meets the same cap) |
 | `PAYMENT_TIMEOUT` | Payments | 504 | Payment did not settle within timeout. The payment is failed only when no HTLC is out for it; with one still in flight the record stays `PENDING` until it resolves, no further route is tried, and the record is failed when the HTLC fails or its on-chain timeout resolves; the message says so (issue #976). The error carries the payment's `paymentHash` (issue #1094) |
@@ -1540,6 +1607,8 @@ not repeat a 4xx unchanged.
 | `FORBIDDEN` | Node | 403 | Valid API key without the scope a route requires |
 | `SERVICE_DRAINING` | Node | 409 | Node is draining, no new payments accepted |
 | `IDEMPOTENCY_CONFLICT` | HTTP | 409 | Same idempotency key used with different request body |
+| `EXTENSION_ERROR` | HTTP | set by the extension | A refusal from a host extension's route; `error.extension` carries `{ id, code, details? }` ([docs/EXTENSIONS.md](../../docs/EXTENSIONS.md)) |
+| `EXTENSION_UNAVAILABLE` | HTTP | 503 | A route of a host extension that failed or is stopped; retryable |
 | `RATE_LIMITED` | HTTP | 429 | Too many requests (token bucket rate limiter) |
 
 `SEND_FAILED`, `CLOSE_FAILED`, `FORCE_CLOSE_FAILED`, `ZERO_CONF_FAILED` and the
@@ -1654,6 +1723,8 @@ A channel send (issue #1922) pays an address out of the channels in two calls. `
 
 A 2xx means the splice **started**. Its outcome arrives on the `splice:complete`, `splice:aborted`, `splice:reverted` and `node:error` events (a depth-locked splice whose external input was spent elsewhere is reverted to the old funding by agreement with the peer, issue #760; `splice:conflicted` and `node:error` code `SPLICE_INPUT_CONFLICT` precede it).
 
+A zero-conf splice the channel adopts at zero confirmations can still be made unminable by a competing spend of one of its inputs (issue #2248). Once that spend is six deep the channel is held: `node:error` code `SPLICE_FUNDING_CONFLICT` and `splice:funding-conflicted` say so once, the splice is no longer rebroadcast, `GET /channels` lists `fundingConflict` (the splice, the conflict, its input and height, the earlier funding, `closeOnSplice` for a channel already force closed on the splice, and `exit`) with `htlcUsable` false and `maxSendableSats` 0, and `GET /balance` moves the channel's balance out of `lightning` and `total` into `conflictedSats` (with `conflictedIncludesSplice` for a splice adopted before its offsets were kept); a held channel that is errored, or force closed on the splice, counts the same way in `erroredBalanceSats` and `pendingCloseBalanceSats`. Only the chain showing the splice lifts the hold, with `splice:funding-conflict-cleared`. While held the channel signs nothing on the dead funding: payments over it, settles, fee updates, splices (`SPLICE_REFUSED`) and cooperative closes are refused with a reason naming the splice, the input, the conflict and its height; the peer's `commitment_signed` and `shutdown` get a warning and a disconnect, and the peer is warned once per connection after reestablish. While our commitment on the earlier funding is provably safe (`exit` `earlier-funding-close`: our commitment number is still the adoption's and the signatures kept then cover it), every force close, the operator's, the HTLC deadline backstops', the stuck channel scan's and the one the peer's `error` brings, publishes that commitment instead, and a close already on the splice is re-driven onto it. Otherwise force closes, `acceptStaleStateRisk` included, are refused with the same reason and why no earlier commitment is safe (`exitBlockedBy`), each HTLC deadline backstop that declines raises `HTLC_DEADLINE_HELD` naming the `funding-conflict` hold, and the stuck channel scan leaves the channel alone. From the first confirmation of the competing spend until the sixth, a lighter hold refuses only new HTLCs, both ways. See docs/SPLICE-LOCK-DEPTH.md section 3.
+
 `SPLICE_BUSY` is the one refusal to retry unchanged: the channel would splice but is held off by a state that ends on its own (a splice already in progress, a previous abort still awaiting the peer's echo, a quiescence session the peer owns, HTLCs still settling, the peer reconnecting). `isRetryableError` agrees; every other refusal code is permanent for the request as sent.
 
 ---
@@ -1667,13 +1738,17 @@ All output is JSON. Add `--pretty` for indented output.
 ### Setup
 
 ```bash
-beignet init [--network regtest] [--alias mynode]
+beignet init [--network regtest] [--alias mynode] [--final-taproot-wallet] [--final-commitment-updates | --dual-funded-assets | --asset-splice | --asset-splice-recovery | --asset-conversion]
 beignet start [--port 2112] [--host 0.0.0.0] [--daemon] [--anchors] [--api-token <token>] \
   [--backup-path /path/to/backup.db] [--backup-interval 21600000] \
   [--daily-spend-limit 100000] [--tls-cert /path/cert.pem] [--tls-key /path/key.pem] \
-  [--htlc-events] [--log-level info]
+  [--htlc-events] [--log-level info] [--extension /abs/path/module.js]
 beignet stop
 ```
+
+`--extension` (repeatable, or `BEIGNET_EXTENSIONS`) names a host extension to
+run inside the daemon, by the absolute path of its module. A flag with no path
+after it refuses the start. See [docs/EXTENSIONS.md](../../docs/EXTENSIONS.md).
 
 Seed generation is CLI-only: `beignet init` creates the mnemonic (or you supply
 one via `BEIGNET_MNEMONIC`/config); the daemon never generates or replaces a
@@ -1764,6 +1839,9 @@ beignet node uri --host mynode.example.com
 
 beignet node wait-ready --timeout 30000
 # Blocks until the node is operational
+
+beignet extensions
+# {"ok":true,"result":{"api":"beignet-extension-api/1","extensions":[]}}
 ```
 
 ### On-chain
@@ -1926,10 +2004,25 @@ that primary's relay later.
 
 ### Channels
 
+For a private Bitcoin type-80 channel, initialize a fresh regtest wallet on each Beignet peer with `beignet init --network regtest --final-commitment-updates`. Fund the opener, connect the peers and run `beignet channel open-v2 <pubkey> <sats> --final-taproot`. HTTP clients can send `POST /channel/open-v2` with `finalTaproot` set to `true`.
+
+For a two-contributor asset opening, initialize both fresh regtest wallets with `beignet init --network regtest --dual-funded-assets`, attach an asset extension with the `dualFunding:v1` provider on both nodes, and configure the contributions in that extension. Run `beignet channel open-v2 <pubkey> <sats> --dual-funded-assets` or set `dualFundedAssets` to `true` in the HTTP request. The channel becomes ready after the configured confirmation depth and successful proof import on both wallets. See [the extension contract](../../docs/EXTENSIONS.md#dual-funded-asset-opening-on-regtest).
+
+
+Each original wallet saves its unilateral exit before sending funding witnesses. After the funding reaches the negotiated depth and the peers exchange `channel_ready`, `GET /channels` reports `NORMAL`. The daemon can then pay and receive invoices. It also forwards: a payment through this node to the peer of a plain final channel, or from that peer onward, is routed like an ordinary private channel's, by the alias this node sent in `channel_ready`. A node with no usable ordinary channel, such as a wallet behind its primary, puts a route hint for the channel in its invoices, with the fee and CLTV delta its peer sent it. The forwarding history lists these forwards. The channel's forwarding fee is the node's forwarding default; per-channel policies do not apply to it yet. Keep a confirmed wallet coin for fees: a forwarded payment's claim on the chain needs one. After restart it checks the funding and reestablishes with the peer before sending another update. A reorg that removes the necessary funding depth suspends payments.
+
+Use the ordinary splice-in and splice-out commands to change the channel capacity. Both parties retain enforceable commitments for the old and new funding while the splice awaits matching locks. Ordinary payments during that interval commit to each live funding outpoint. The daemon supports one pending splice per channel. It declines fee replacement during opening and splicing. Once both peers lock the new funding at the negotiated depth, subsequent updates spend the new outpoint. If a peer discards an unsigned splice on disconnect, the original wallet releases its selected inputs and a retry uses new funding keys.
+
+Use `beignet channel close <channelId>` for a cooperative close or `beignet channel forceclose <channelId>` to publish the current unilateral exit. An original daemon with a chain connection claims its eligible outputs to the wallet after the applicable delay. A local HTLC second-stage transaction also needs a spendable wallet fee input.
+
+Restart with the original wallet directory and device journal. An encrypted SQLite backup preserves public messages and recovery records. Selecting a current unilateral exit or issuing new signatures requires the original device journal. Keep the original device through final settlement. A whole-device rollback can also roll back that journal. The same goes for a clone or a snapshot of its volume: the signer cannot tell it from the original, so never start one beside the original, and never go back to one. With Docker Desktop for Mac, keep the wallet directory in a Docker volume: files in a bind mount there can get new inodes, and the wallet then refuses to start.
+
+The earlier `--final-taproot-wallet` enrollment still provides the opening and readiness profile for existing regtest wallets. It reaches `CHANNEL_READY`. Commitment updates require fresh enrollment with the new switch.
+
 ```bash
 beignet channel open <pubkey> <sats> [pushSats]
 beignet channel open-zeroconf <pubkey> <sats> [pushSats]
-beignet channel open-v2 <pubkey> <sats> [fundingFeeratePerkw] [--request-funds <sats>] [--blockheight <n>] [--max-lease-rates '<json>']
+beignet channel open-v2 <pubkey> <sats> [fundingFeeratePerkw] [--final-taproot] [--request-funds <sats>] [--blockheight <n>] [--max-lease-rates '<json>']
 # The lease flags buy inbound liquidity (option_will_fund) at or under the
 # given rate ceiling; --blockheight defaults to the node's current tip.
 beignet channel open-and-wait <pubkey> <sats> [pushSats] [--timeout 60000]
@@ -1960,6 +2053,56 @@ beignet channel forceclose <channelId> --offline [--network <network>] [--accept
 # then prints the commitment txid. Run it again on a channel already force
 # closed and it rebroadcasts the commitment.
 beignet channel rebroadcast-close <channelId>
+beignet channel export-earlier-signature <channelId> [--offline [--network <network>]] [--out <file>]
+# For a peer whose channel is held on a zero-conf splice it adopted before
+# 0.47.1 (docs/SPLICE-LOCK-DEPTH.md, "A row adopted before 0.47.1"): this
+# node's cached signature over the peer's commitment, read only, printed or
+# written to --out as the file the peer imports. Any commitment_signed this
+# node sends on the channel replaces the cache and makes the export useless,
+# so export with --offline (the daemon stopped, no peers) before the node
+# reconnects to that peer.
+beignet channel import-earlier-signature <channelId> <file> [--earlier-funding-sats <n>] [--local-offset-msat <n>] [--offline [--network <network>]]
+# Imports the peer's export onto a channel held on a splice adopted before
+# 0.47.1, so its exit on the earlier funding opens. Only the peer's two
+# signatures come from the file: the key comes from the kept splice, the
+# value is pinned by this node's own signature on it (from the chain, or
+# --earlier-funding-sats), and the split by this node's own cached signature,
+# or else by --local-offset-msat (the earlier funding's balance minus the
+# adopted one's, from your own records; negative for a splice-in of ours). A
+# refusal is 409 EARLIER_SIGNATURE_IMPORT_REFUSED naming the check, with
+# nothing written. A channel already force closed on the dead splice is
+# re-driven onto the earlier funding, and the automatic closes may close the
+# channel there at the next block. --offline waits for Electrum and for that
+# re-driven close's broadcast, and names `channel forceclose <id> --offline`
+# when it is not seen.
+beignet channel conversion-cancel <channelId> [--sats-per-vbyte <n>]
+# Cancels the channel's released asset conversion: the host signs this
+# side's own double-spend of its reserved input, and both sides go back to
+# the channel's old type once it is 6 blocks deep. Without the flag the
+# node's conversion feerate estimate is used. The target rate is at most
+# 1000 sat/vB: a larger flag is refused, and the engine caps its estimate
+# there. The fee floor (the candidate's whole fee plus 1 sat/vB) is not
+# capped, so against a large candidate the cancel may pay more.
+# A repeat answers the recorded cancel (repeated: true) and broadcasts it
+# again; it never signs another.
+beignet channel conversion-start <channelId> <reference>
+# Starts converting a generation 6 channel to its other type under the host's
+# agreement <reference>, 1 to 64 bytes in hex. Either side may start. It
+# returns once the terms are sent, with the attempt id, the terms digest and
+# the direction, and the conversion goes on with the peer. A refusal is 409
+# CONVERSION_START_REFUSED with the engine's text.
+# The start is not cancelled when its caller goes away. A retry while it runs
+# is refused with "A conversion of this channel is in progress" (409), and the
+# first start goes on. A retry after the attempt ended starts a new attempt
+# under the same reference. GET /channel's conversion is pending with its
+# attempt, and an end before its record is withdrawn with the reason.
+beignet channel conversion-bump <channelId> [--sats-per-vbyte <n>]
+# Raises the fee of the channel's released asset conversion: the host signs a
+# child that spends this side's own output of the candidate, so the candidate
+# and the child together pay the target rate (CPFP). Only the side that pays
+# the conversion's funding fee may bump. Without the flag the node's
+# conversion feerate estimate is used; the rate is at most 1000 sat/vB. A
+# repeat answers the recorded child (repeated: true) and broadcasts it again.
 beignet channel splice-in <channelId> <sats> <feeratePerkw>
 beignet channel splice-out <channelId> <sats> <feeratePerkw> [address]
 # [address] pays the spliced-out funds to an external address directly (one
@@ -2003,6 +2146,14 @@ Ledger of settled forwards (HTLCs this node relayed where both legs
 fulfilled), with the fee earned per forward. Records persist in the node
 database (capped at 100k rows, oldest pruned first). Msat values are decimal
 strings. Failed forwards are not recorded.
+
+A forward with an asset leg (issue #2098) carries `"auxiliary":true`. Its
+amounts are what each leg was worth, never a carrier: the host's value of an
+incoming asset leg in, the amount the onion asked the node to forward out.
+`inAuxiliaryAmount` and `inWireAmountMsat`, `outAuxiliaryAmount` and
+`outWireAmountMsat` give the units and carrier of each asset leg, and
+`nextHopScid` the next hop the onion named. The summary counts such forwards
+apart, in `auxiliary`, so its bitcoin totals count ordinary forwards only.
 
 ```bash
 beignet forwards --since 1751000000000 --limit 50
@@ -2148,6 +2299,8 @@ beignet recovery restore-capsule  # peer-storage mode: restore from the
                             # --unfenced: guardian set gone; restores a
                             # guardian-backed capsule WITHOUT fencing the
                             # old writer (never for quorum journals)
+                            # --omit-asset-channels: leave the asset
+                            # channels the capsule holds out of the restore
 beignet recovery capsule-guardians  # the best retrieved capsule's guardian set
 beignet recovery resolve-guardian <node id>@host:port  # a beignet node as a guardian entry
 beignet recovery rotate-guardians <e> <e> <e>  # move to a new guardian set, channels running
@@ -2378,6 +2531,7 @@ Environment variables override the config file but are overridden by CLI flags.
 | `BEIGNET_TOR_PROXY` | SOCKS5 proxy as `host:port` for outbound Lightning peer and watchtower connections (e.g. Tor at `127.0.0.1:9050`); `.onion` peers need one. Unset, `.onion` peers fall back to `127.0.0.1:9050` and everything else is dialed directly |
 | `BEIGNET_TOR_PROXY_ONION_ONLY` | `true` to use `BEIGNET_TOR_PROXY` for `.onion` hosts only and dial public clearnet hosts directly (hybrid mode, LND's `tor.skip-proxy-for-clearnet-targets`); exact `true`/`false`, anything else is ignored. Needs `BEIGNET_TOR_PROXY`, or startup is refused |
 | `BEIGNET_HTLC_EVENTS` | `true` to relay per-HTLC events over SSE + webhooks |
+| `BEIGNET_EXTENSIONS` | Host extensions to run inside the daemon: comma-separated absolute paths of modules that export `beignetExtension` ([docs/EXTENSIONS.md](../../docs/EXTENSIONS.md)). Environment and `--extension` only, never `config.json`. A path that is relative, missing, or writable by another user refuses the start |
 | `BEIGNET_EAGER_GOSSIP_VERIFY` | `true` to verify foreign gossip signatures at intake instead of lazily at serve time (default: lazy; exact `true`/`false`, anything else is ignored) |
 | `BEIGNET_LOG_LEVEL` | Daemon stderr log level: `debug`, `info`, `warn`, `error`, `silent` (default: silent) |
 | `BEIGNET_WIRE_TRACE` | Log every non-gossip wire message (direction, type, length; no payloads) at `info`: `1` for every peer, or comma-separated peer pubkeys (default: off) |
@@ -2766,7 +2920,7 @@ that matters.
 
 The daemon exposes these endpoints on `127.0.0.1:2112` (configurable via `daemonHost`/`daemonPort`). All POST endpoints accept JSON bodies. HTTPS is supported when started with `--tls-cert` and `--tls-key`. A malformed request (an unparseable request target, or a `Host` header that is not a valid host) answers `400 INVALID_PARAMS` and never terminates the process; `beignet start` also logs any unhandled rejection or uncaught exception with its stack and keeps running.
 
-These endpoints support the `X-Idempotency-Key` header (24h cache): `/invoice/pay`, `/invoice/pay-safe`, `/invoice/pay-async`, `/invoice/pay-retry`, `/keysend`, `/keysend/safe`, `/l402/fetch`, `/rebalance`, `/advisor/execute-rebalances`, `/direct-funding/send`, `/send`, `/send-max`, `/offer/pay`, `/channel/splice-out`, `/channel-send/execute`, `/channel/open`, `/channel/open-v2`, `/channel/open-zeroconf`, `/channel/connect-and-open`. A repeat with the same key and body returns the cached response; the same key with a different body returns `409 IDEMPOTENCY_CONFLICT`. A thrown error is not cached, so a keyed retry after one runs again, with one exception: a keyed `/offer/pay` or `/keysend` that answered `PAYMENT_TIMEOUT` is remembered by its payment hash, because a rerun would pay under a fresh hash (a new invoice, a new preimage) and could pay twice (issues #1094, #1133). A retry of it answers `200` with the payment once it completed, `409 DUPLICATE_PAYMENT` carrying `paymentHash` while an HTLC for it can still settle, and runs again only once nothing sent for it can. Any other `POST` that carries the header answers `400 INVALID_PARAMS` without running. The cache is in memory, so it does not survive a daemon restart, except for these payment hashes: a keyed `/offer/pay` or `/keysend` stores its hash before the HTLC goes out and keeps it after a `PAYMENT_TIMEOUT`, so a retry after a restart or a crash is answered the same way (issues #1132, #1153). A hash that cannot be stored refuses the payment with `503 NOT_PERSISTED`, and nothing is sent.
+These endpoints support the `X-Idempotency-Key` header (24h cache): `/invoice/pay`, `/invoice/pay-safe`, `/invoice/pay-async`, `/invoice/pay-retry`, `/keysend`, `/keysend/safe`, `/l402/fetch`, `/rebalance`, `/advisor/execute-rebalances`, `/direct-funding/send`, `/send`, `/send-max`, `/offer/pay`, `/channel/asset-splice`, `/channel/splice-out`, `/channel-send/execute`, `/channel/open`, `/channel/open-v2`, `/channel/open-zeroconf`, `/channel/connect-and-open`. A repeat with the same key and body returns the cached response; the same key with a different body returns `409 IDEMPOTENCY_CONFLICT`. A thrown error is not cached, so a keyed retry after one runs again, with one exception: a keyed `/offer/pay` or `/keysend` that answered `PAYMENT_TIMEOUT` is remembered by its payment hash, because a rerun would pay under a fresh hash (a new invoice, a new preimage) and could pay twice (issues #1094, #1133). A retry of it answers `200` with the payment once it completed, `409 DUPLICATE_PAYMENT` carrying `paymentHash` while an HTLC for it can still settle, and runs again only once nothing sent for it can. Any other `POST` that carries the header answers `400 INVALID_PARAMS` without running. The cache is in memory, so it does not survive a daemon restart, except for these payment hashes: a keyed `/offer/pay` or `/keysend` stores its hash before the HTLC goes out and keeps it after a `PAYMENT_TIMEOUT`, so a retry after a restart or a crash is answered the same way (issues #1132, #1153). A hash that cannot be stored refuses the payment with `503 NOT_PERSISTED`, and nothing is sent.
 
 ### Authentication
 
@@ -2836,10 +2990,10 @@ The matching commands are `wallet sweep-prepare <requestJson|requestFile>`, `wal
 | GET | `/channels/ready` | -- | List channels that are NORMAL and will accept a new HTLC (a capsule-restored channel holding for recency is excluded) |
 | GET | `/can-send` | `?amountSats=<n>` | Check send capacity |
 | GET | `/can-receive` | `?amountSats=<n>` | Check receive capacity |
-| GET | `/payments` | `?status=&direction=&since=&limit=&offset=` | List payments (filterable), newest first. One page per call: `limit` defaults to and may not exceed 1000, so page with `offset`. Read through to the node database, so a completed or failed payment stays listed after the engine prunes its in-memory record (24 hours after completion); a database read that fails answers 500, never a shorter list |
-| GET | `/forwards` | `?since=&until=&limit=&offset=&channelId=` | Settled forwards with fees earned (msat values as strings) |
-| GET | `/forwards/summary` | `?since=` | Forwarding totals: `{ count, volumeOutMsat, feesEarnedMsat }` |
-| GET | `/invoices` | -- | List created invoices. `status` is `PAID` on a completed receive, from the in-memory record or the database row once the engine has pruned it, so a paid invoice never reads `EXPIRED` or `PENDING` later |
+| GET | `/payments` | `?status=&direction=&since=&limit=&offset=` | List payments (filterable), newest first. One page per call: `limit` defaults to and may not exceed 1000, so page with `offset`. Read through to the node database, so a completed or failed payment stays listed after the engine prunes its in-memory record (24 hours after completion); a database read that fails answers 500, never a shorter list. A PENDING row with `unresolved: { code: 'CHANNEL_OMITTED_AT_RESTORE', channelIds }` is a payment that had an HTLC on an asset channel a capsule restore left out: the wallet cannot learn whether it was paid, never reports it paid or failed, and does not send it again |
+| GET | `/forwards` | `?since=&until=&limit=&offset=&channelId=` | Settled forwards with fees earned (msat values as strings); a forward with an asset leg is marked `auxiliary` |
+| GET | `/forwards/summary` | `?since=` | Forwarding totals over ordinary forwards: `{ count, volumeOutMsat, feesEarnedMsat }`, with `auxiliary` (the same totals over forwards with an asset leg) when there is one |
+| GET | `/invoices` | -- | List created invoices. `status` is `PAID` on a completed receive, from the in-memory record or the database row once the engine has pruned it, so a paid invoice never reads `EXPIRED` or `PENDING` later. An invoice that is not `PAID` carries the `unresolved` of its payment record when an HTLC of it was on an asset channel a capsule restore left out |
 | GET | `/channel` | `?channelId=<hex>` | Get channel (query param or body) |
 | GET | `/channel/health` | `?channelId=<hex>` | Channel health assessment with liquidity warnings |
 | GET | `/payment` | `?paymentHash=<hex>` | Get payment (query param or body): the in-memory record, else its database row, so a payment is found however long ago it completed |
@@ -2874,13 +3028,19 @@ The matching commands are `wallet sweep-prepare <requestJson|requestFile>`, `wal
 | POST | `/trusted-peer/remove` | `{ pubkey }` | Remove trusted peer |
 | POST | `/channel/open` | `{ pubkey, amountSats, pushSats? }` | Open channel |
 | POST | `/channel/open-zeroconf` | `{ pubkey, amountSats, pushSats? }` | Open zero-conf channel |
-| POST | `/channel/open-v2` | `{ pubkey, amountSats, fundingFeeratePerkw?, ... }` | Open dual-funded v2 channel |
+| POST | `/channel/open-v2` | `{ pubkey, amountSats, fundingFeeratePerkw?, finalTaproot?, dualFundedAssets?, ... }` | Open a v2 channel. Enrolled regtest wallets can request private final type 80. |
 | POST | `/channels/ensure-minimum` | `{ count, satsPerChannel, timeoutMs? }` | Auto-open channels to meet minimum count |
 | POST | `/channel/connect-and-open` | `{ pubkey, host, port, amountSats, pushSats? }` | Connect + open in one call |
 | POST | `/channel/open-and-wait` | `{ pubkey, amountSats, pushSats?, timeoutMs? }` | Open channel + wait for NORMAL state |
 | POST | `/channel/close` | `{ channelId, acceptStaleStateRisk? }` | Coop close; the payout goes to the wallet's change chain, never a handed-out receive address. The flag is required for a capsule-restored channel |
 | POST | `/channel/forceclose` | `{ channelId, acceptStaleStateRisk? }` | Force close; the sweep pays the wallet's change chain, never a handed-out receive address. The flag is required for a capsule-restored channel |
 | POST | `/channel/rebroadcast-close` | `{ channelId }` | Rebroadcast the recorded close tx of a force-closed channel (or an unconfirmed mutual close); idempotent, always rebuilds from the latest state |
+| POST | `/channel/export-earlier-signature` | `{ channelId }` | This node's cached signature over the peer's commitment, read only, for a held peer's import (issue #2248). Admin only. A refusal is 409 `EARLIER_SIGNATURE_EXPORT_REFUSED` |
+| POST | `/channel/import-earlier-signature` | `{ channelId, file, earlierFundingSatoshis?, localOffsetMsat? }` | Import the peer's export onto a channel held on a splice adopted before 0.47.1, opening its exit on the earlier funding; answers `{ imported, exit, localCommitmentNumber, redriven }`. Admin only. A refusal is 409 `EARLIER_SIGNATURE_IMPORT_REFUSED`; a node whose chain watcher did not start, or whose restored funding watches were not read within 60 s, is 503 `CHAIN_NOT_SYNCED` |
+| POST | `/channel/conversion-start` | `{ channelId, reference }` | Start converting a generation 6 channel to its other type under the host's agreement `reference` (1 to 64 bytes in hex); it answers once the terms are sent, with `attempt`, `termsDigest` and `direction`. A retry while it runs is 409 with the in-progress text. A refusal is 409 `CONVERSION_START_REFUSED` |
+| POST | `/channel/conversion-cancel` | `{ channelId, satsPerVbyte? }` | Cancel the channel's released asset conversion with this side's own double-spend of its reserved input; a repeat answers the recorded cancel (`repeated: true`). `satsPerVbyte` is at most 1000 (400 `INVALID_PARAMS` above it). A refusal is 409 `CONVERSION_CANCEL_REFUSED` |
+| POST | `/channel/conversion-bump` | `{ channelId, satsPerVbyte? }` | Raise the released asset conversion's fee with a child of this side's own candidate output (CPFP, fee payer only). A repeat answers the recorded child (repeated: true) and broadcasts it again. `satsPerVbyte` is at most 1000 (400 `INVALID_PARAMS` above it). A refusal is 409 `CONVERSION_BUMP_REFUSED`. |
+| POST | `/channel/asset-splice` | `{ channelId, fundingFeeratePerkw, minimumDepth }` | Start a private regtest asset splice. Watch `splice:complete` for adoption |
 | POST | `/channel/splice-in` | `{ channelId, amountSats, feeratePerkw }` | Splice-in funds. A 2xx means the splice started; a refusal is a failure envelope (404 `CHANNEL_NOT_FOUND`, 409 `SPLICING_NOT_NEGOTIATED` / `FUNDING_PROVIDER_REQUIRED` / `SPLICE_REFUSED`, 503 `SPLICE_BUSY`, 400 `INVALID_PARAMS`) |
 | POST | `/channel/splice-out` | `{ channelId, amountSats, feeratePerkw, address? }` | Splice-out funds, optionally to an external address. Same refusal codes, plus 409 `INSUFFICIENT_BALANCE` |
 | POST | `/channel-send/quote` | `{ address, amountSats, feeratePerkw }` | Quote paying an address out of one channel or several in one transaction (issue #1922). 403 `SPENDING_LIMIT_EXCEEDED`, 409 `INSUFFICIENT_BALANCE` or `SPLICE_REFUSED` (with each channel's reason), 503 `SPLICE_BUSY` or `NOT_PERSISTED` |
@@ -2909,13 +3069,13 @@ The matching commands are `wallet sweep-prepare <requestJson|requestFile>`, `wal
 | POST | `/invoice/create-hold` | `{ paymentHash, amountMsat?, amountSats?, description?, expiry?, minFinalCltvExpiry? }` | Create hold invoice for a caller-supplied payment hash (HTLCs park until settle/cancel). `minFinalCltvExpiry` is 1..2016 blocks; on a swap leg it has to clear the on-chain refund timeout plus the 18-block hold cancellation margin and the refund's own resolution time |
 | POST | `/invoice/settle-hold` | `{ preimage }` | Settle a parked hold invoice (fulfills all MPP parts) |
 | POST | `/invoice/cancel-hold` | `{ paymentHash }` | Cancel a hold invoice; fails parked HTLCs back |
-| GET | `/invoices/held` | -- | List hold invoices with state + parked totals. Each row also carries `minFinalCltvExpiry` (the delta the invoice advertised and the final hop enforces on every arriving HTLC) and the realised expiry of the parked set: `earliestExpiry`, `cancelMarginBlocks` and `cancelHeight` (null before any part is committed). A swap provider checks `earliestExpiry` against its on-chain refund timeout before funding instead of trusting the advertised delta |
+| GET | `/invoices/held` | -- | List hold invoices with state + parked totals. Each row also carries `minFinalCltvExpiry` (the delta the invoice advertised and the final hop enforces on every arriving HTLC) and the realised expiry of the parked set: `earliestExpiry`, `cancelMarginBlocks` and `cancelHeight` (null before any part is committed). A swap provider checks `earliestExpiry` against its on-chain refund timeout before funding instead of trusting the advertised delta. A row has `auxiliary: true` while a parked part of its set is an asset HTLC and after such a set settled, and no other row has the field; `heldAmountMsat` is then what the node holds for those HTLCs |
 | POST | `/invoice/decode` | `{ bolt11 }` | Decode invoice |
 | POST | `/invoice/pay` | `{ bolt11, timeoutMs?, maxFeeSats?, maxFeeMsat?, amountSats?, metadata?, cltvLimit? }` | Pay invoice (`amountSats` for amount-less invoices, `metadata` for labels). Without `maxFeeSats`/`maxFeeMsat` the routing fee is capped at 1% of the amount, never below 50 sats; `maxPaymentSats` and the daily limit count the amount plus the cap (403 `SPENDING_LIMIT_EXCEEDED`, the message says whether to lower `maxFeeSats` or the amount). `cltvLimit` bounds the payment's total CLTV expiry in blocks above the current tip; no route under it answers `409 CLTV_EXCEEDS_MAX` with nothing sent, and a node without a tip yet answers `503 CHAIN_NOT_SYNCED`. |
 | POST | `/invoice/pay-safe` | `{ bolt11, timeoutMs?, maxFeeSats?, maxFeeMsat?, amountSats?, metadata?, cltvLimit? }` | Pay invoice; resolves with `status: 'FAILED'` on failure instead of error. Same fee cap and limits as `/invoice/pay`; a limit refusal is reported in `failureDescription`. |
 | POST | `/invoice/pay-retry` | `{ bolt11, maxRetries?, backoffMs?, maxFeeSats?, amountSats?, metadata?, cltvLimit? }` | Pay with exponential backoff retry. Returns `RetryPaymentResult` with `attempts`. |
 | POST | `/invoice/pay-async` | `{ bolt11, maxFeeSats?, amountSats?, metadata?, cltvLimit? }` | Fire-and-forget pay; returns `{ paymentHash, status }` immediately. Poll `GET /payment` for settlement. Answers 409 while draining and 403 over a spending limit. A refusal carries the same code and status as `/invoice/pay`: 409 `DUPLICATE_PAYMENT` for a hash already paid or still in flight, 502 `NO_ROUTE`, 400 `INVALID_INVOICE`, and so on, never a bare 502 `PAYMENT_FAILED` (issue #991). |
-| POST | `/payment/cancel` | `{ paymentHash }` | Cancel a pending outbound payment (marks as FAILED) |
+| POST | `/payment/cancel` | `{ paymentHash }` | Cancel a pending outbound payment (marks as FAILED). 409 `PAYMENT_UNRESOLVED` for a payment with `unresolved` on its row |
 | POST | `/payment/metadata` | `{ paymentHash, metadata }` | Attach key-value metadata to an existing payment |
 | POST | `/route/estimate` | `{ bolt11, amountSats? }` | Estimate route fee without sending |
 | POST | `/route/probe` | `{ destination, amountSats }` | Probe route viability to a destination |
@@ -2925,7 +3085,7 @@ The matching commands are `wallet sweep-prepare <requestJson|requestFile>`, `wal
 | GET | `/graph/describe` | `?limit=&offset=` | Paged channel dump (limit defaults to 500, capped at 500) |
 | POST | `/route/query` | `{ destination, amountSats, maxFeeSats? }` | Compute a route WITHOUT sending; hops feed `/payment/send-to-route` |
 | POST | `/payment/send-to-route` | `{ paymentHash, route: { hops }, paymentSecret? }` | Send a payment along an explicit route from `/route/query`. Answers 409 while draining and 403 over a spending limit, judged on what the first hop carries (amount plus every fee); a first hop below the final amount or a negative amount is 400 `INVALID_PARAMS` |
-| POST | `/backup` | `{ destPath, overwrite? }` | Create online database backup. An existing `destPath` is 400 `INVALID_PARAMS` unless `overwrite: true`; the live database, its sidecars, the instance lock, `config.json` and `daemon.pid` are refused even then |
+| POST | `/backup` | `{ destPath, channelId?, overwrite? }` | Admin export. A database backup returns `path` and `macPath` and accepts `overwrite: true` for an existing backup. Supplying a generation 5 channel ID exports an encrypted recovery frame to a new file and returns `path` and `channelId`. The daemon protects its live database, sidecars, instance lock, `config.json` and `daemon.pid`. |
 | GET | `/backup/scb` | - | Export encrypted static channel backup `{ encoded, channelCount, path }` |
 | POST | `/backup/trigger` | -- | Run the configured scheduled backup now (no-op when `backupPath` unset) |
 | POST | `/message/sign` | `{ message }` | Sign message with the node key (LND-compatible zbase32 signature) |
@@ -2950,6 +3110,7 @@ The matching commands are `wallet sweep-prepare <requestJson|requestFile>`, `wal
 | GET | `/node/uri` | `?host=<addr>` | Node connection URI (`pubkey@host:port`). Optional external host override. |
 | POST | `/payment/estimate` | `{ bolt11, amountSats? }` | Payment intelligence: success probability, route quality, fees |
 | GET | `/liquidity` | -- | Liquidity analysis with recommendations |
+| GET | `/extensions` | -- | Host extensions running in this daemon ([docs/EXTENSIONS.md](../../docs/EXTENSIONS.md)): `{ api, extensions: [{ id, version, state, generation, error?, routes, events, status? }] }`. Each extension's own routes are served under `/x/<id>`, and a refusal from one answers `EXTENSION_ERROR` with the extension's id and code under `error.extension` |
 | GET | `/channel/suggestions` | `?count=<n>` | Graph-based channel open suggestions |
 | GET | `/fees` | -- | On-chain fee trend analysis |
 | GET | `/logs` | `?category=&since=&limit=` | Query persistent action log |
@@ -2972,14 +3133,14 @@ The matching commands are `wallet sweep-prepare <requestJson|requestFile>`, `wal
 | GET | `/auth/keys` | -- | List named API keys: names, scopes, revoked/expired flags, expiresAt/rotatedAt (never secrets; admin scope) |
 | POST | `/auth/keys/revoke` | `{ name }` | Disable a named API key immediately (admin scope; persisted, survives restarts) |
 | POST | `/auth/keys/rotate` | `{ name }` | Mint a new random secret for a named key; returned once, old secret dies immediately (admin scope; persisted) |
-| GET | `/recovery/status` | -- | Recovery Protocol status: mode, guardian set, daemon state (`disabled`/`running`/`restore-required`/`restoring`/`restart-required`/`fenced`), the node view (startup gate, durability, last durable sequence, per-channel recovery status), and the Recovery Capsules storage peers returned this session (`capsules`, whose `best` names the guardian locators the capsule carries, credentials redacted), plus `autoApply` (the automatic capsule application: enabled, phase, settleUntil, lastReason). 404 on an older daemon = predates the feature; 200 with `disabled` = supported but off |
+| GET | `/recovery/status` | -- | Recovery Protocol status: mode, guardian set, daemon state (`disabled`/`running`/`restore-required`/`restoring`/`restart-required`/`fenced`), the node view (startup gate, durability, last durable sequence, per-channel recovery status), and the Recovery Capsules storage peers returned this session (`capsules`, whose `best` names the guardian locators the capsule carries, credentials redacted), plus `autoApply` (the automatic capsule application: enabled, phase, settleUntil, lastReason, `refusal: { code, assetChannels }` when it was refused for the asset channels the capsule holds, and `skippedAssetChannels` when it applied a backup at Tier 1 and skipped asset entries of it). 404 on an older daemon = predates the feature; 200 with `disabled` = supported but off |
 | POST | `/recovery/restore` | `{ confirm: true }` | Restore from guardian replicas and start the node on the restored state (restore-pending daemons only; channels RESUME instead of force-closing; the takeover permanently fences the previous writer). Progress streams over SSE as `recovery:restore-progress` |
-| POST | `/recovery/restore-capsule` | `{ confirm: true, unfenced?: boolean }` | Peer-storage mode: restore from the Recovery Capsules storage peers returned this session. Tier 2 installs the exact state into a fresh database and holds the daemon until a restart (503 `NODE_RESTART_REQUIRED` elsewhere); Tier 1 recovers the embedded SCB on the live node. Progress streams over SSE as `recovery:restore-progress` |
+| POST | `/recovery/restore-capsule` | `{ confirm: true, unfenced?: boolean, omitAssetChannels?: boolean }` | Peer-storage mode: restore from the Recovery Capsules storage peers returned this session. Tier 2 installs the exact state into a fresh database and holds the daemon until a restart (503 `NODE_RESTART_REQUIRED` elsewhere); Tier 1 recovers the embedded SCB on the live node. A capsule that holds asset channels the wallet cannot restore is refused with the channels under `error.details.assetChannels`; `omitAssetChannels: true` leaves them out and answers them under `omittedAssetChannels`, with the payments that were in flight on one under `unresolvedPayments`. Progress streams over SSE as `recovery:restore-progress` |
 | GET | `/guardian/status` | -- | The guardian this node serves to others: `{ serving }` plus guardian id, token requirement, sessions, served sets (members, namespaces, bytes) and limits whenever hosting is on. `serving` is false when hosting is off, and also while the Lightning listener guardians dial is not bound, when `listenError` says why (issue #861) |
 | POST | `/recovery/rotate-guardians` | `{ guardians: [3 entries], confirm: true }` | Move this wallet to a new guardian set (one member or all three) with the channels running (wire 5.9): register with the incoming set under the current lease at the next generation, backfill, switch, retire the outgoing set. The env keeps naming the old set until updated; the journal's set is in force and the status route reports `configuredSetStale` |
 | POST | `/recovery/resolve-guardian` | `{ uri }` | A beignet node's `<node id>@host:port` to a guardian entry `<guardianId>@bolt8://<node id>@host:port`, by asking its guardian over a bolt8 session. Adopts nothing |
 | POST | `/recovery/capsule-guardians` | `{ confirm: true }` | The guardian set the best retrieved capsule names, INCLUDING transport credentials, as config-file entries for `recoveryGuardians`. The status route redacts credentials; this admin handoff is how a seed restore whose guardians need authentication gets them back. Nothing is adopted or persisted |
-| POST | `/stop` | `{ drain?, drainTimeoutMs? }` | Stop daemon. `drain: true` waits for in-flight payments before shutting down. |
+| POST | `/stop` | `{ drain?, drainTimeoutMs? }` | Stop daemon. `drain: true` waits for in-flight payments before shutting down (up to `drainTimeoutMs`, 60 s by default), and answers `timedOut` (the wait ended at the timeout with work pending) and `held` (the channels of the private splice profile that still held it, with their holds: `drainHolds()`). |
 
 ### Server-Sent Events (SSE)
 
@@ -3004,7 +3165,7 @@ The SSE column of the [Events](#events) table lists which events the stream and 
   | `BROADCAST_FAILED` | The chain watcher could not hand a transaction to the backend; it retries on the next block | `true` when the node itself also holds the transaction (a pending funding, an in-flight or adopted but unconfirmed splice) |
   | `BROADCAST_PERMANENT_FAILURE` | The watcher's retries ran out and it dropped the transaction from its queue | `true` means the node still re-sends it on every block until it confirms; `false` (a close, a sweep) means nothing else will |
   | `SPLICE_BROADCAST_REFUSED` | The backend refused a fully signed splice the node re-sends every block; raised once per transaction and reason, with the backend's reason in the message | always `true` |
-- The `hold:*` events carry `{paymentHash, state, heldAmountMsat, htlcCount, minFinalCltvExpiry, earliestExpiry, cancelMarginBlocks, cancelHeight}`, plus `reason` (`api` or `expiry-scan`) on `hold:cancelled`. The amount, count and expiry fields describe the set acted on. Terminal events retain these totals even though a subsequent `GET /invoices/held` row has zero parked parts. `hold:accepted` fires once per new MPP part with the running total. Before funding, require `BigInt(heldAmountMsat)` to cover the full expected amount. For an amountless invoice, use the amount agreed with the payer.
+- The `hold:*` events carry `{paymentHash, state, heldAmountMsat, htlcCount, minFinalCltvExpiry, earliestExpiry, cancelMarginBlocks, cancelHeight}`, plus `reason` (`api` or `expiry-scan`) on `hold:cancelled`. The amount, count and expiry fields describe the set acted on. Terminal events retain these totals even though a subsequent `GET /invoices/held` row has zero parked parts. `hold:accepted` fires once per new MPP part with the running total. Before funding, require `BigInt(heldAmountMsat)` to cover the full expected amount. For an amountless invoice, use the amount agreed with the payer. A `hold:*` event has `auxiliary: true` when a part of the set it acted on is an asset HTLC, and no other has the field.
 
 Per-HTLC events (`htlc:forwarded`, `htlc:fulfilled`, `htlc:failed`) are relayed only when the daemon is started with `--htlc-events` (config `htlcEvents: true`, env `BEIGNET_HTLC_EVENTS=true`); routing nodes generate one event per HTLC, so they are off by default. `htlc:forward-refused` is the exception and is always relayed: it is a forward the outgoing channel refused to add (failed back with `temporary_channel_failure`), which earlier versions reported as a `CHANNEL_ERROR` `node:error` with the same text a refused send of the node's own carries. The daemon also logs it at info as `HTLC forward refused`.
 

@@ -12,6 +12,8 @@ const aliases = {
 	tls: 'tls',
 	dns: 'unsupported',
 	os: 'unsupported',
+	util: 'unsupported',
+	v8: 'unsupported',
 	zlib: 'zlib',
 	'better-sqlite3': 'better-sqlite3'
 };

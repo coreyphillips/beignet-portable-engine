@@ -76,16 +76,9 @@ export enum Feature {
 	SPLICE = 62,
 	/** option_zero_reserve, init and node announcement scope (BOLTs proposal 1140). */
 	OPTION_ZERO_RESERVE = 64,
-	/**
-	 * Simple taproot channels (option_taproot, lightning/bolts PR #995): MuSig2
-	 * key-spend P2TR funding + taproot commitment/HTLC outputs.
-	 *
-	 * Bits 180/181 — LND's *staging* assignment (`simple-taproot-chans-x`), which
-	 * is what LND v0.20 actually advertises (verified live: getinfo shows feature
-	 * 181). The "final" bits 80/81 are reserved in the spec but NOT yet activated
-	 * by any production node, so we negotiate the staging bit for interop. With
-	 * base=180, setOptional() advertises bit 181, matching LND exactly.
-	 */
+	/** Final simple Taproot channel type. Live opening requires final-format signing. */
+	OPTION_SIMPLE_TAPROOT = 80,
+	/** Staging simple Taproot channel type used by existing channels and the asset overlay. */
 	OPTION_TAPROOT = 180,
 	/**
 	 * Liquidity ads / option_will_fund (bLIP-0051): advertises that this node
@@ -93,8 +86,10 @@ export enum Feature {
 	 * bit pending a spec assignment.
 	 */
 	OPTION_WILL_FUND = 112,
-	// beignet's own experimental bits sit in the 440-445 block and on the
-	// 454/455 pair (446-453 are reserved for the taproot asset channel work).
+	// beignet's own experimental bits sit in the 440-445 block, on the
+	// 454/455 pair and in the 456-467 block of private regtest asset channel
+	// profiles, conversion, payments and close (446-453 are reserved for the taproot
+	// asset channel work).
 	// None may share a bit with another implementation or the bLIP-2 registry: a peer that
 	// reads our bit as its own feature sends messages we do not know, and we
 	// disconnect (560-563 collided with eclair's on-the-fly funding, #1886).
@@ -135,7 +130,58 @@ export enum Feature {
 	 * tx_complete, so the bit is what makes the selection safe, not what makes
 	 * the input acceptable.
 	 */
-	OPTION_COMPOSITE_SPLICE_INPUTS = 454
+	OPTION_COMPOSITE_SPLICE_INPUTS = 454,
+	/**
+	 * Taproot asset channel overlay, the pair LND and tapd deploy: the required
+	 * bit is 2026 and its optional partner is 2025, the bit below it rather
+	 * than the bit above. setOptional(), hasFeature() and isOptional() map
+	 * this one feature to 2025. Advertised only by a node configured with
+	 * `auxiliaryChannels`; a node without it neither sets nor understands
+	 * the pair.
+	 */
+	OPTION_TAPROOT_OVERLAY = 2026,
+	/**
+	 * Asset channel HTLC signatures that bind the complete second-level
+	 * output set (bits 450/451, in the block reserved for asset channels).
+	 * Meaningful only on an overlay channel.
+	 */
+	OPTION_ASSET_FIXED_HTLC_OUTPUTS = 450,
+	/**
+	 * Optional scoped custody for the asset HTLC children of a revoked
+	 * commitment (bits 452/453). Requires fixed asset HTLC outputs.
+	 */
+	OPTION_ASSET_CHILD_CUSTODY = 452,
+	/** Private, two-contributor asset opening version 1 (init pair 456/457). */
+	OPTION_DUAL_FUNDED_ASSETS = 456,
+	/** Private regtest asset splice v1, optional bit 459. */
+	OPTION_ASSET_SPLICE = 458,
+	OPTION_ASSET_SPLICE_RECOVERY = 460,
+	/**
+	 * Private regtest asset conversion v1, optional bit 463. Between two
+	 * generation 6 peers it also stands for the plain final type and its
+	 * simple close.
+	 */
+	OPTION_ASSET_CONVERSION = 462,
+	/**
+	 * Private regtest routed asset payments (#2187), optional bit 465:
+	 * version 2 update rounds carry an onion and a host record. Requires bit
+	 * 461, and so 459 and 457, with quiescence and splicing.
+	 */
+	OPTION_ASSET_SPLICE_PAYMENTS = 464,
+	/**
+	 * Private regtest cooperative close of an asset channel of the splice
+	 * profile (#2226), optional bit 467. Requires bit 461.
+	 */
+	OPTION_ASSET_CLOSE = 466
+}
+
+/**
+ * The optional bit of a feature. Every feature pairs its even bit with the
+ * odd bit above it except the deployed taproot overlay, whose optional bit
+ * is 2025.
+ */
+function optionalBit(feature: number): number {
+	return feature === Feature.OPTION_TAPROOT_OVERLAY ? 2025 : feature + 1;
 }
 
 /**
@@ -231,7 +277,7 @@ export class FeatureFlags {
 	 * @param feature - Feature enum value (even bit position)
 	 */
 	setOptional(feature: Feature): void {
-		this.setBit(feature + 1);
+		this.setBit(optionalBit(feature));
 	}
 
 	/**
@@ -240,7 +286,7 @@ export class FeatureFlags {
 	 * @returns True if either the even or odd bit is set
 	 */
 	hasFeature(feature: Feature): boolean {
-		return this.hasBit(feature) || this.hasBit(feature + 1);
+		return this.hasBit(feature) || this.hasBit(optionalBit(feature));
 	}
 
 	/**
@@ -256,7 +302,7 @@ export class FeatureFlags {
 	 * @param feature - Feature enum value (even bit position)
 	 */
 	isOptional(feature: Feature): boolean {
-		return this.hasBit(feature + 1);
+		return this.hasBit(optionalBit(feature));
 	}
 
 	/**
@@ -331,6 +377,35 @@ export class FeatureFlags {
 }
 
 /**
+ * What a node has to advertise beside the taproot overlay, with the name
+ * each goes by. LND checks a peer's feature vector against its dependency
+ * map and drops the connection when a feature is set without what it
+ * depends on: the overlay needs simple taproot channels, the TLV onion and
+ * SCID aliases; simple taproot needs zero-fee-HTLC anchors and explicit
+ * channel types; and those anchors need static_remotekey.
+ */
+export const TAPROOT_OVERLAY_DEPENDENCIES: ReadonlyArray<
+	readonly [Feature, string]
+> = [
+	[Feature.OPTION_TAPROOT, 'option_simple_taproot (180/181)'],
+	[Feature.TLV_ONION, 'var_onion_optin (8/9)'],
+	[Feature.SCID_ALIAS, 'option_scid_alias (46/47)'],
+	[Feature.ANCHOR_ZERO_FEE_HTLC, 'option_anchors_zero_fee_htlc_tx (22/23)'],
+	[Feature.CHANNEL_TYPE, 'option_channel_type (44/45)'],
+	[Feature.STATIC_REMOTE_KEY, 'option_static_remotekey (12/13)']
+];
+
+/** What the required-feature check may assume about the local node. */
+export interface IRequiredFeatureOptions {
+	/**
+	 * The node runs asset channels (an auxiliary channel provider is
+	 * configured), so the optional bit of the taproot overlay is 2025, as
+	 * deployed. Unset, bit 2026 is paired like any other feature.
+	 */
+	taprootOverlay?: boolean;
+}
+
+/**
  * Check if a remote peer requires features we don't support (BOLT 1).
  *
  * A required feature has its even bit set. We support it if either the
@@ -340,7 +415,8 @@ export class FeatureFlags {
  */
 export function hasUnsupportedRequiredFeatures(
 	localFeatures: FeatureFlags,
-	remoteFeatures: FeatureFlags
+	remoteFeatures: FeatureFlags,
+	options: IRequiredFeatureOptions = {}
 ): number[] {
 	const unsupported: number[] = [];
 	const maxBit = remoteFeatures.maxBit();
@@ -364,10 +440,14 @@ export function hasUnsupportedRequiredFeatures(
 				unsupported.push(bit);
 				continue;
 			}
-			// We support this feature if we have either the even or odd bit set
+			// We support this feature if we have either the even or odd bit set.
+			// The overlay's optional bit is 2025 only for a node that runs
+			// asset channels. For every other node bit 2026 pairs with 2027,
+			// as any feature does, so its handshakes end as they always did.
+			const partner = options.taprootOverlay ? optionalBit(bit) : bit + 1;
 			if (
 				!localFeatures.hasBit(bit) &&
-				!localFeatures.hasBit(bit + 1) &&
+				!localFeatures.hasBit(partner) &&
 				!implemented.hasBit(bit) &&
 				!implemented.hasBit(bit + 1)
 			) {

@@ -6,7 +6,17 @@
  * output spends) and translates them into ChannelManager calls.
  */
 
+import { collectFinalPeerSecretConflicts } from '../storage/final-peer-secrets';
+import { clearReportMark, markReportCurrent } from './report-tip';
+import { isUnansweredRead, UNANSWERED_READS_REPORTED } from './unanswered-read';
 import { EventEmitter } from 'events';
+import type { IAssetSpliceInclusionRecovery } from './asset-splice-inclusion';
+import type {
+	AssetSpliceInclusionLookup,
+	AssetSpliceParentLookup
+} from '../channel/asset-splice-confirmation';
+import type { IFinalFundingReference } from '../channel/final-splice-candidate';
+import type { IAssetSpliceAnchor } from '../channel/asset-splice-lock';
 import { sha256 } from '../crypto/provider';
 import * as bitcoin from 'bitcoinjs-lib';
 import { ecc } from '../../utils/ecc';
@@ -17,9 +27,20 @@ import { createFundingScript } from '../script/funding';
 import { createTaprootFundingScript } from '../script/funding-taproot';
 import { isTaprootChannel } from '../channel/types';
 import { decodeShortChannelId } from '../gossip/types';
-import type { IFundingSpendScan } from './types';
+import type { IFinalOutputClaim } from './final-output-claims';
+import type { IFundingSpendScan, SpendCheck } from './types';
 import { IRREVOCABLE_DEPTH } from './types';
+
 import { isDuplicateBroadcastRejection } from './broadcast-rejection';
+import { assetCloseBuild, carriesPreimage } from './asset-close-recovery';
+
+/**
+ * The depth at which an offered asset HTLC of the private splice profile
+ * with no output on a confirmed commitment ends failed (#2187 Step 6a,
+ * section 4.2): the claims' failBackDepth, kept here since this module
+ * imports only types from the claims.
+ */
+const ASSET_FAIL_BACK_DEPTH = 6;
 
 bitcoin.initEccLib(ecc);
 
@@ -39,14 +60,30 @@ export class ChainBackendUnavailableError extends Error {
  * Abstract chain backend interface. Can be backed by Electrum, Esplora, etc.
  */
 export interface IChainBackend {
-	/** Subscribe to new block headers. Callback receives block height. */
-	subscribeToHeaders(onNewBlock: (height: number) => void): Promise<void>;
+	/**
+	 * Subscribe to new block headers. Callback receives block height, and
+	 * `linked` when the block is known to build on the one handed on before
+	 * it. Without it a taller block can belong to a replacement chain (#2319).
+	 */
+	subscribeToHeaders(
+		onNewBlock: (height: number, linked?: boolean) => void
+	): Promise<void>;
+	/** Changes, including the mempool. The returned disposer removes just this watch. */
+	watchScriptHash?(
+		scriptHash: string,
+		onChange: () => void
+	): Promise<() => void>;
 	/** Subscribe to activity on a script hash. Callback fires when status changes. */
 	subscribeToScriptHash(
 		scriptHash: string,
 		onChange: () => void
 	): Promise<void>;
-	/** Get transaction history for a script hash. Returns array of {txid, height}. height=0 means unconfirmed. */
+	/**
+	 * Get transaction history for a script hash. Returns array of {txid,
+	 * height}. height=0 means unconfirmed. It lists mempool transactions
+	 * (height 0 or below): a released conversion's timeout reads a candidate
+	 * missing from it as absent and cancels it (#2151 Step 6c1, section 7).
+	 */
 	getScriptHashHistory(
 		scriptHash: string
 	): Promise<Array<{ txid: string; height: number }>>;
@@ -63,6 +100,12 @@ export interface IChainBackend {
 		txid: string,
 		height: number
 	): Promise<{ blockHeight: number; txIndex: number }>;
+	/** Bind a regtest splice txid to its funding block and a locally accepted chain tip. */
+	getAssetSpliceInclusion?(
+		txid: string,
+		height: number,
+		recovery?: IAssetSpliceInclusionRecovery
+	): Promise<{ txid: string; blockHash: string; confirmations: number }>;
 	/**
 	 * List unspent outputs for a script hash (Electrum
 	 * blockchain.scripthash.listunspent). Optional; used to verify that a
@@ -81,6 +124,8 @@ export interface IChainBackend {
 
 /** A funding output being watched for confirmation */
 interface IWatchedFunding {
+	/** A private final opening requires ongoing proof of this unspent amount at depth. */
+	finalFundingValueSat?: number;
 	channelId: Buffer;
 	txid: string; // hex, display byte order (as Electrum history reports it)
 	outputIndex: number;
@@ -97,6 +142,8 @@ interface IWatchedFunding {
 	 * different txid and must trigger the breach path.
 	 */
 	ignoreSpendTxid?: string;
+	/** Current asset splice checks in a row whose read had no answer (#2383). */
+	unansweredReads?: number;
 	/**
 	 * Consecutive confirmation checks in which the funding tx was absent from
 	 * the script's history entirely (neither mempool nor chain). A zero-conf
@@ -265,6 +312,8 @@ interface IWatchedOutput {
 	rescanRequested: boolean;
 	activeScanInvalidated: boolean;
 	activeScanSequence?: number;
+	/** Settles when the scan running now, follow-ups included, has ended. */
+	scanSettled?: Promise<void>;
 }
 
 /**
@@ -328,7 +377,88 @@ interface IWatchedSpliceInput {
 	 * Transactions are immutable, so the answer keeps.
 	 */
 	spendsOutpoint: Map<string, boolean>;
+	/**
+	 * An input of a zero-conf splice the channel already adopted (issue
+	 * #2248), rather than one in flight. Such a watch also reports a
+	 * confirmed competing spend below SPLICE_CONFLICT_DEPTH, through
+	 * 'splice:input-conflict-seen'.
+	 */
+	adopted?: boolean;
+	/**
+	 * The spender and depth last reported through
+	 * 'splice:input-conflict-seen', so each depth is reported once.
+	 */
+	reportedSeen?: string;
+	/**
+	 * An adopted watch's last check failed fetching the outpoint's parent
+	 * transaction, one the server may not hold at all (replaced or evicted,
+	 * issue #763). Cleared once the parent is read.
+	 */
+	parentUnavailable?: boolean;
+	/**
+	 * That failure has been raised once through 'error' for this input and
+	 * parent; later ones only go to 'splice:input-parent-missing', until the
+	 * parent appears or the watch ends (issue #2248).
+	 */
+	parentErrorReported?: boolean;
 }
+
+/**
+ * What one check of a watched splice input found (issue #2248): nothing,
+ * a confirmed competing spend at its depth, or no answer yet because the
+ * first header has not arrived. Internal to the watcher: `stale` (the watch
+ * was replaced or the watcher restarted during the reads, or a header
+ * arrived during them, so an emit was not current) and `unresolved`
+ * (the parent transaction the server returned does not name the outpoint)
+ * are mapped before a caller sees them.
+ */
+type SpliceInputCheck =
+	| { outcome: 'none' }
+	| {
+			outcome: 'conflict';
+			conflictTxid: string;
+			height: number;
+			depth: number;
+	  }
+	| { outcome: 'not-ready' }
+	| { outcome: 'stale' }
+	| { outcome: 'unresolved' };
+
+/**
+ * The per-input first read of an adopted splice's inputs (issue #2248,
+ * readSpliceInputsNow), one answer per watched input.
+ */
+export type SpliceInputRead = { inputIndex: number } & (
+	| { outcome: 'none' }
+	| {
+			outcome: 'conflict';
+			conflictTxid: string;
+			height: number;
+			depth: number;
+	  }
+	| { outcome: 'not-ready' }
+);
+
+/**
+ * A held splice's input read again (issue #2248, readSpliceInputConflict),
+ * in precedence order: the splice in a block; a confirmed spender of the
+ * outpoint, SPLICE_CONFLICT_DEPTH deep or not (any spender, so a record
+ * whose conflict was replaced and mined moves to it); the splice in the
+ * history unconfirmed; the recorded conflict in the history unconfirmed;
+ * neither. Txids display byte order.
+ */
+export type SpliceConflictRead =
+	| { state: 'splice-confirmed'; height: number }
+	| {
+			state: 'deep' | 'shallow';
+			conflictTxid: string;
+			inputIndex: number;
+			height: number;
+			depth: number;
+	  }
+	| { state: 'splice-seen' }
+	| { state: 'mempool' }
+	| { state: 'absent' };
 
 /** Registry key for one watched splice input. */
 function spliceInputWatchKey(
@@ -344,17 +474,135 @@ function spliceInputWatchKey(
  * depend on the concrete manager. ChannelManager satisfies it.
  */
 export interface IChainWatcherChannelManager {
-	on<K extends 'watch:funding' | 'broadcast:tx' | 'watch:output'>(
+	on<
+		K extends
+			| 'watch:funding'
+			| 'broadcast:tx'
+			| 'broadcast:void'
+			| 'watch:output'
+	>(
 		event: K,
 		listener: ChannelManagerEvents[K]
 	): void;
-	off<K extends 'watch:funding' | 'broadcast:tx' | 'watch:output'>(
+	off<
+		K extends
+			| 'watch:funding'
+			| 'broadcast:tx'
+			| 'broadcast:void'
+			| 'watch:output'
+	>(
 		event: K,
 		listener: ChannelManagerEvents[K]
 	): void;
 	listChannels(): Channel[];
-	handleNewBlock(blockHeight: number): void;
+	handleNewBlock(blockHeight: number, linked?: boolean): void;
 	handleFundingConfirmed(channelId: Buffer, confirmedTxidHex?: TxidHex): void;
+	observeAssetFundingBroadcast?(txid: string, raw: Buffer): void;
+	observeAssetOpeningPayout?(
+		id: Buffer,
+		parent: string,
+		confirmed: boolean
+	): void;
+	/**
+	 * #2360: one claims pass, at a tip this session has seen, found every
+	 * claim of this node's on `close`, a commitment the asset builder
+	 * matched with the profile's rules, done: each output it claims or may
+	 * take, and each second-level output of its own, spent 6 deep, with
+	 * each import of that spend answered. Called at each such pass until it
+	 * answers true, the record held: that close is then read no more in
+	 * this process (review NOTE-1).
+	 */
+	observeAssetCloseRecovered?(id: Buffer, close: bitcoin.Transaction): boolean;
+	hasAssetSpliceWatch?(id: string, txid: string): boolean;
+	/**
+	 * Whether a spend of a final funding output is a released asset
+	 * conversion candidate of the channel (#2151 Step 4c1, 7.3): its
+	 * successor, not a close. A throw counts as false.
+	 */
+	observeConversionSpend?(
+		channelIdHex: string,
+		spendingTx: bitcoin.Transaction,
+		height: number
+	): boolean;
+	/**
+	 * Whether `spendingTxid`, spending the watched `spent` output, is the
+	 * channel's next funding on its latest record's ancestor chain (#2151
+	 * Step 5b, section 1): not a close. A throw counts as false.
+	 */
+	fundingLineageSpend?(
+		channelIdHex: string,
+		spent: { txid: string; outputIndex: number },
+		spendingTxid: string
+	): boolean;
+	isAssetSpliceSuccessor?(
+		id: string,
+		txid: string,
+		parentOutpoint: string
+	): boolean;
+	/**
+	 * A transaction spends a final funding outpoint 6 deep (#2187 Step 6d,
+	 * 3.1): the anchor groups of that outpoint's commitments end with it.
+	 * `spender` fetches its raw only when a group waits.
+	 */
+	endAssetAnchorGroups?(
+		id: string,
+		outpoint: string,
+		spender: () => Promise<Buffer>
+	): Promise<void>;
+	beginFinalFundingObservation?(
+		id: string,
+		txid: string,
+		index: number,
+		minimumDepth: number,
+		current: () => boolean
+	): (() => void) | undefined;
+	suspendAssetSpliceFunding?(id: string, txid: string): void;
+	/** Takes the watcher's spend check, or none (ChannelManager.setSpendCheck). */
+	setSpendCheck?(check: SpendCheck | undefined): void;
+	/** `unspent`: this scan found the splice's output unspent. */
+	observeAssetSpliceFunding?(
+		id: string,
+		txid: string,
+		height: number | undefined,
+		prove: AssetSpliceInclusionLookup,
+		current: () => boolean,
+		proveMempoolParent?: AssetSpliceParentLookup,
+		unspent?: boolean
+	): Promise<void>;
+	/** A released conversion candidate with a lock entry (#2151 Step 5a, 2.3). */
+	hasConversionLock?(id: string, txid: string): boolean;
+	/** The candidate observed at `height`; `prove` is absent when the backend has no inclusion lookup; `tip` is the watcher's (#2151 Step 5b); `unspent`: this scan found the candidate's output unspent (#2383). */
+	observeConversionFunding?(
+		id: string,
+		txid: string,
+		height: number | undefined,
+		prove: ((height: number) => Promise<IAssetSpliceAnchor>) | undefined,
+		fresh: () => boolean,
+		tip?: number,
+		unspent?: boolean
+	): Promise<void>;
+	/** `txid` is the watched funding's (#2151 Step 4c2, section 5). */
+	assetOpeningAnchor?(
+		id: string,
+		txid?: string
+	): { missingWitnesses: boolean } | undefined;
+	observeAssetOpeningAnchor?(
+		id: string,
+		atDepth: boolean,
+		observed?: bitcoin.Transaction,
+		height?: number
+	): void;
+	finalSpliceParent?(
+		id: string,
+		txid: string
+	): IFinalFundingReference | undefined;
+	forgetFinalFundingConfirmation?(id: Buffer, txid?: string): void;
+	observeFinalFunding?(
+		id: string,
+		txid: string,
+		height: number | undefined,
+		parentAtDepth: boolean
+	): void;
 	handleFundingSpent(
 		channelId: Buffer,
 		spendingTx: bitcoin.Transaction,
@@ -381,6 +629,49 @@ export interface IChainWatcherChannelManager {
 }
 
 export interface IChainWatcherConfig {
+	/** Claims for an observed final commitment, using this wallet's destination and fee estimate. */
+	finalOutputClaims?: (
+		channelId: Buffer,
+		parent: bitcoin.Transaction,
+		destination: Buffer,
+		feeRate: number,
+		trimmed?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void,
+		absent?: (
+			hash: Buffer,
+			htlcId: bigint,
+			preimage?: Buffer,
+			received?: true
+		) => void
+	) => IFinalOutputClaim[];
+	sponsorFinalClaim?: (
+		id: Buffer,
+		tx: bitcoin.Transaction,
+		rate: number
+	) => Promise<bitcoin.Transaction>;
+	finalPreimage?: (hash: Buffer, preimage: Buffer) => void;
+	finalTimeout?: (id: Buffer, hash: Buffer, htlcId: bigint) => void;
+	/** An offered asset HTLC of the private splice profile ended failed on the chain (#2187 Step 6a). */
+	finalAssetTimeout?: (id: Buffer, hash: Buffer, htlcId: bigint) => void;
+	/** An offered asset HTLC of the private splice profile claimed with its preimage (#2187 Step 6a). */
+	finalAssetClaimed?: (
+		id: Buffer,
+		hash: Buffer,
+		htlcId: bigint,
+		preimage: Buffer
+	) => void;
+	/**
+	 * A received asset HTLC of the private splice profile ended on the
+	 * chain (#2187 Step 6b), 6 deep: fulfilled by a spend that shows its
+	 * preimage, failed by one that does not, or failed with no output on
+	 * the confirmed commitment. On a revoked commitment every received HTLC
+	 * ends failed.
+	 */
+	finalAssetReceived?: (
+		id: Buffer,
+		hash: Buffer,
+		htlcId: bigint,
+		outcome: 'fulfilled' | 'failed'
+	) => void;
 	backend: IChainBackend;
 	channelManager: IChainWatcherChannelManager;
 	/** Destination script for sweep outputs (P2WPKH). Falls back to zeros if not set. */
@@ -569,6 +860,8 @@ export async function classifyAnnouncedChannelFunding(
  * - 'funding:unseen' (channelId: Buffer, txid: string): a transaction reported
  *   by 'funding:seen' is not in a block any more (reorged back to the mempool,
  *   or absent past the missing debounce)
+ * - 'funding:depth-lost' (channelId: Buffer, txid: string): a final opening
+ *   no longer has live evidence for its unspent funding at the required depth
  * - 'funding:spent' (channelId: Buffer, spendingTx: Transaction)
  * - 'funding:missing' (channelId: Buffer, txid: string): the watched funding
  *   tx disappeared from mempool AND chain before confirming (evicted/replaced).
@@ -585,12 +878,33 @@ export async function classifyAnnouncedChannelFunding(
  *   outputIndex: number): a superseded pre-splice outpoint was seen spent by
  *   the splice, so its extra watch and the durable record behind it retire
  * - 'splice:input-conflict' (channelId: Buffer, spliceTxid: string,
- *   conflictTxid: string, inputIndex: number, height: number): an input of
+ *   conflictTxid: string, inputIndex: number, height: number, current:
+ *   boolean): an input of
  *   an in-flight splice that this node does not vouch for was spent by
  *   another transaction, confirmed SPLICE_CONFLICT_DEPTH deep while the
  *   splice itself is unconfirmed, so the splice can never confirm (issue
  *   #760). Once per watched input; again only if the spender changes. A
- *   mempool-only conflict is not reported
+ *   mempool-only conflict is not reported. A released asset conversion's
+ *   candidate watches all its non-shared inputs, its own included (#2151
+ *   Step 6b), and `height` is the conflict's block height. The sixth
+ *   argument, `current`, is false when a header arrived during the check's
+ *   reads. Such an emit is not latched, and comes again at the next block
+ *   while the conflict is still at depth (#2151 Step 6c2). An input of a
+ *   zero-conf splice the channel already adopted (issue #2248) is watched
+ *   the same way, this node's own wallet inputs included
+ * - 'splice:input-conflict-seen' (channelId: Buffer, spliceTxid: string,
+ *   conflictTxid: string, inputIndex: number, height: number, depth:
+ *   number, current: boolean): an input of an adopted zero-conf splice
+ *   (issue #2248) was spent by another transaction now confirmed, below
+ *   SPLICE_CONFLICT_DEPTH. Once per spender and depth; `current` as for
+ *   'splice:input-conflict', and a stale emit is not latched. Not a
+ *   verdict: the splice may still win a reorg
+ * - 'splice:input-parent-missing' (channelId: Buffer, spliceTxid: string,
+ *   inputIndex: number, parentTxid: string, error: string): an adopted
+ *   zero-conf splice's input could not be checked because the server gave
+ *   no parent transaction for it (issue #2248). The first such failure per
+ *   input and parent goes to 'error'; this reports the later ones, until the
+ *   parent is read or the watch ends
  * - 'announcement:depth' (channelId: Buffer, height: number, txIndex: number)
  * - 'output:spent' (txid: string, outputIndex: number)
  * - 'output:unspent' (txid: string, outputIndex: number)
@@ -631,6 +945,7 @@ export async function classifyAnnouncedChannelFunding(
  * registry holds.
  */
 interface IFailedFundingWatch {
+	key?: string;
 	watched: IWatchedFunding;
 }
 
@@ -766,7 +1081,13 @@ export class ChainWatcher extends EventEmitter {
 	private failedFundingWatches: IFailedFundingWatch[] = [];
 	private failedOutputWatches: IFailedOutputWatch[] = [];
 	private failedBroadcasts: IFailedBroadcast[] = [];
+	// Transactions the channel manager gave up, which are not retried: the
+	// commitment of an asset channel and its children, once another
+	// transaction spent the funding output in a block.
+	private voidBroadcasts = new Set<string>();
 	private currentBlockHeight = 0;
+	private tipGeneration?: number;
+	private tipObservation = 0;
 	private started = false;
 	/**
 	 * Bumped on every start() and stop(). Chain work captures the generation it
@@ -789,6 +1110,27 @@ export class ChainWatcher extends EventEmitter {
 	 */
 	private acceptingWork = true;
 	private destinationScript: Buffer;
+	private readonly finalOutputClaims?: IChainWatcherConfig['finalOutputClaims'];
+	/** Channel and height of each peer secret conflict already reported. */
+	private reportedPeerSecretConflicts?: Set<string>;
+	private readonly sponsorFinalClaim?: IChainWatcherConfig['sponsorFinalClaim'];
+	private readonly finalPreimage?: IChainWatcherConfig['finalPreimage'];
+	private readonly finalTimeout?: IChainWatcherConfig['finalTimeout'];
+	private readonly finalAssetTimeout?: IChainWatcherConfig['finalAssetTimeout'];
+	private readonly finalAssetClaimed?: IChainWatcherConfig['finalAssetClaimed'];
+	private readonly finalAssetReceived?: IChainWatcherConfig['finalAssetReceived'];
+	private readonly observedFinalTimeouts = new Set<string>();
+	/** #2187 Step 6d (3.1): the outpoints whose anchor groups' end threw, reported once. */
+	private readonly anchorEndFaults = new Set<string>();
+	/**
+	 * #2187 Step 6c1 (1.4 with v1.1 MUST-2 and NIT-9): each channel's last
+	 * full claims pass, the coins each of its outputs' claims may still take.
+	 */
+	private readonly finalSponsorNeeds = new Map<string, Map<string, number>>();
+	private readonly observedFinalPreimages = new Set<string>();
+	/** Offered asset HTLC outputs already reported claimed (#2187 Step 6a, v1.1 MUST-2). */
+	private readonly observedFinalAssetClaims = new Set<string>();
+
 	private getSweepFeeRatePerVbyte?: () => number;
 	private readonly missingDebounceMs: number;
 	private _recheckTimer: ReturnType<typeof setInterval> | null = null;
@@ -799,6 +1141,13 @@ export class ChainWatcher extends EventEmitter {
 		this.channelManager = config.channelManager;
 		this.destinationScript = config.destinationScript || Buffer.alloc(22);
 		this.getSweepFeeRatePerVbyte = config.getSweepFeeRatePerVbyte;
+		this.finalOutputClaims = config.finalOutputClaims;
+		this.sponsorFinalClaim = config.sponsorFinalClaim;
+		this.finalPreimage = config.finalPreimage;
+		this.finalTimeout = config.finalTimeout;
+		this.finalAssetTimeout = config.finalAssetTimeout;
+		this.finalAssetClaimed = config.finalAssetClaimed;
+		this.finalAssetReceived = config.finalAssetReceived;
 		this.missingDebounceMs =
 			config.missingDebounceMs ?? DEFAULT_MISSING_DEBOUNCE_MS;
 		this.confirmedTxCacheBytes =
@@ -845,9 +1194,9 @@ export class ChainWatcher extends EventEmitter {
 			// callback and re-invokes it across reconnects, and stopping the
 			// watcher does not clear it. Gate it on the generation, or headers
 			// arriving after teardown still advance the ChannelManager.
-			await this.backend.subscribeToHeaders((height: number) => {
+			await this.backend.subscribeToHeaders((height, linked) => {
 				if (!this.isCurrentGeneration(generation)) return;
-				this.handleNewBlock(height);
+				this.handleNewBlock(height, linked);
 			});
 		} catch (err) {
 			if (this.lifecycleGeneration === generation) {
@@ -907,8 +1256,9 @@ export class ChainWatcher extends EventEmitter {
 	 */
 	private isSupersededFundingWatch(entry: IFailedFundingWatch): boolean {
 		return (
-			this.watchedFundings.get(entry.watched.channelId.toString('hex')) !==
-			entry.watched
+			this.watchedFundings.get(
+				entry.key ?? entry.watched.channelId.toString('hex')
+			) !== entry.watched
 		);
 	}
 
@@ -934,7 +1284,7 @@ export class ChainWatcher extends EventEmitter {
 		this.retryFailedOutputSubscriptions(this.lifecycleGeneration);
 		// Re-check unconfirmed fundings and watched output spends directly.
 		for (const [key, watched] of this.watchedFundings) {
-			if (!watched.confirmed) {
+			if (!watched.confirmed || watched.finalFundingValueSat !== undefined) {
 				this.checkFundingConfirmation(key).catch((err) => this.emitError(err));
 				continue;
 			}
@@ -971,13 +1321,21 @@ export class ChainWatcher extends EventEmitter {
 		// longer finds its watch, whatever the ticket state says.
 		this.channelSpendScans.delete(channelId.toString('hex'));
 		this.unwatchSpliceInputs(channelId);
-		return this.watchedFundings.delete(channelId.toString('hex'));
+		const key = channelId.toString('hex');
+		const watched = this.watchedFundings.get(key);
+		if (watched?.finalFundingValueSat !== undefined)
+			this.setFinalFundingDepth(watched, 0);
+		return this.watchedFundings.delete(key);
 	}
 
 	/**
 	 * Stop watching. Clears all watched outputs.
 	 */
 	stop(): void {
+		this.observedFinalTimeouts.clear();
+		this.anchorEndFaults.clear();
+		this.observedFinalPreimages.clear();
+		this.observedFinalAssetClaims.clear();
 		// Refuses new work as well as retiring work already in flight: an outer
 		// operation that began before stop() can still call in for the first
 		// time afterwards, and it would otherwise be handed this new generation.
@@ -990,6 +1348,21 @@ export class ChainWatcher extends EventEmitter {
 			clearInterval(this._recheckTimer);
 			this._recheckTimer = null;
 		}
+		for (const watched of this.watchedFundings.values()) {
+			this.channelManager.suspendAssetSpliceFunding?.(
+				watched.channelId.toString('hex'),
+				watched.txid
+			);
+			if (watched.finalFundingValueSat !== undefined)
+				this.channelManager.observeFinalFunding?.(
+					watched.channelId.toString('hex'),
+					watched.txid,
+					undefined,
+					false
+				);
+			if (watched.finalFundingValueSat !== undefined)
+				this.setFinalFundingDepth(watched, 0);
+		}
 		this.watchedFundings.clear();
 		this.channelSpendScans.clear();
 		this.watchedOutputs.clear();
@@ -1000,6 +1373,7 @@ export class ChainWatcher extends EventEmitter {
 		this.failedFundingWatches.length = 0;
 		this.failedOutputWatches.length = 0;
 		this.failedBroadcasts.length = 0;
+		this.voidBroadcasts.clear();
 
 		// Detach from the ChannelManager, so a stopped watcher stops acting on
 		// channel events. It used to keep broadcasting after node.destroy().
@@ -1046,27 +1420,83 @@ export class ChainWatcher extends EventEmitter {
 		// naming a height the chain no longer has.
 		seenHeight?: number
 	): Promise<void> {
-		if (!this.isCurrentGeneration(generation)) return;
-		const scriptHash = computeScriptHash(scriptPubkey);
-		const key = channelId.toString('hex');
+		return this.registerFundingWatch(
+			channelId,
+			txid,
+			outputIndex,
+			minimumDepth,
+			scriptPubkey,
+			generation,
+			{
+				seenHeight,
+				seenTxid: seenHeight !== undefined ? txid : undefined,
+				candidates: candidates?.length ? candidates : undefined,
+				discoverAttemptInputs: discoverAttemptInputs?.length
+					? discoverAttemptInputs
+					: undefined
+			}
+		);
+	}
 
+	/** Keep checking the authenticated regtest funding output after it reaches depth. */
+	watchFinalFundingOutput(
+		channelId: Buffer,
+		txid: string,
+		outputIndex: number,
+		minimumDepth: number,
+		script: Buffer,
+		valueSat: number,
+		splice = false
+	): Promise<void> {
+		return this.registerFundingWatch(
+			channelId,
+			txid,
+			outputIndex,
+			minimumDepth,
+			script,
+			this.lifecycleGeneration,
+			{ finalFundingValueSat: valueSat },
+			splice
+				? channelId.toString('hex') + '/' + txid + ':' + outputIndex
+				: undefined
+		);
+	}
+
+	private async registerFundingWatch(
+		channelId: Buffer,
+		txid: string,
+		outputIndex: number,
+		minimumDepth: number,
+		script: Buffer,
+		generation: number,
+		options: Pick<
+			IWatchedFunding,
+			| 'seenHeight'
+			| 'seenTxid'
+			| 'candidates'
+			| 'discoverAttemptInputs'
+			| 'finalFundingValueSat'
+		>,
+		registryKey?: string
+	): Promise<void> {
+		if (!this.isCurrentGeneration(generation)) return;
+		const scriptHash = computeScriptHash(script);
+		const key = registryKey ?? channelId.toString('hex');
 		const watched: IWatchedFunding = {
 			channelId,
 			txid,
 			outputIndex,
 			minimumDepth,
+			script,
 			scriptHash,
 			confirmed: false,
 			confirmationHeight: 0,
 			announcementTriggered: false,
-			seenHeight,
-			seenTxid: seenHeight !== undefined ? txid : undefined,
-			candidates: candidates?.length ? candidates : undefined,
-			script: scriptPubkey,
-			discoverAttemptInputs: discoverAttemptInputs?.length
-				? discoverAttemptInputs
-				: undefined
+			...options
 		};
+		const previous = this.watchedFundings.get(key);
+		if (previous?.finalFundingValueSat !== undefined)
+			this.setFinalFundingDepth(previous, 0);
 
 		this.watchedFundings.set(key, watched);
 
@@ -1087,7 +1517,7 @@ export class ChainWatcher extends EventEmitter {
 				this.isCurrentGeneration(generation) &&
 				this.watchedFundings.get(key) === watched
 			) {
-				this.failedFundingWatches.push({ watched });
+				this.failedFundingWatches.push({ watched, key });
 			}
 			return;
 		}
@@ -1133,7 +1563,7 @@ export class ChainWatcher extends EventEmitter {
 		generation: number
 	): Promise<void> {
 		const watched = entry.watched;
-		const key = watched.channelId.toString('hex');
+		const key = entry.key ?? watched.channelId.toString('hex');
 		const live = (): boolean =>
 			this.isCurrentGeneration(generation) &&
 			this.watchedFundings.get(key) === watched;
@@ -1282,7 +1712,18 @@ export class ChainWatcher extends EventEmitter {
 	watchSpliceInput(
 		channelId: Buffer,
 		spliceTxidDisplayHex: string,
-		input: { txid: string; vout: number; script?: Buffer; inputIndex: number }
+		input: {
+			txid: string;
+			vout: number;
+			script?: Buffer;
+			inputIndex: number;
+			/**
+			 * An input of a zero-conf splice the channel already adopted
+			 * (issue #2248): the watch also reports a confirmed competing spend
+			 * below SPLICE_CONFLICT_DEPTH ('splice:input-conflict-seen').
+			 */
+			adopted?: boolean;
+		}
 	): void {
 		if (!this.acceptingWork) return;
 		const key = spliceInputWatchKey(
@@ -1294,7 +1735,8 @@ export class ChainWatcher extends EventEmitter {
 		if (
 			existing &&
 			existing.txid === input.txid &&
-			existing.vout === input.vout
+			existing.vout === input.vout &&
+			existing.adopted === (input.adopted === true ? true : undefined)
 		) {
 			return;
 		}
@@ -1305,7 +1747,8 @@ export class ChainWatcher extends EventEmitter {
 			txid: input.txid,
 			vout: input.vout,
 			scriptHash: input.script ? computeScriptHash(input.script) : undefined,
-			spendsOutpoint: new Map()
+			spendsOutpoint: new Map(),
+			...(input.adopted === true ? { adopted: true } : {})
 		});
 	}
 
@@ -1346,6 +1789,7 @@ export class ChainWatcher extends EventEmitter {
 		inputIndex: number;
 		txid: string;
 		vout: number;
+		adopted?: true;
 	}> {
 		const idHex = channelId.toString('hex');
 		const out: Array<{
@@ -1353,6 +1797,7 @@ export class ChainWatcher extends EventEmitter {
 			inputIndex: number;
 			txid: string;
 			vout: number;
+			adopted?: true;
 		}> = [];
 		for (const w of this.watchedSpliceInputs.values()) {
 			if (w.channelId.toString('hex') !== idHex) continue;
@@ -1360,10 +1805,165 @@ export class ChainWatcher extends EventEmitter {
 				spliceTxid: w.spliceTxid,
 				inputIndex: w.inputIndex,
 				txid: w.txid,
-				vout: w.vout
+				vout: w.vout,
+				...(w.adopted ? { adopted: true as const } : {})
 			});
 		}
 		return out;
+	}
+
+	/**
+	 * Read every watched input of one adopted splice now (issue #2248),
+	 * rather than at the next block or the recheck timer: the hold must be
+	 * in place before the channel's first update. Runs the per-block check
+	 * itself, so a competing spend it finds is reported through the same
+	 * events and latched the same way. One answer per watched input:
+	 * `none`, `conflict` with its depth, or `not-ready` before the first
+	 * header (or when the watch was replaced during the read, or a header
+	 * overtook it, so what it reported was stale). Rejects on a
+	 * transport failure, and when the server's parent transaction does not
+	 * name the watched outpoint.
+	 */
+	async readSpliceInputsNow(
+		channelId: Buffer,
+		spliceTxidDisplayHex: string
+	): Promise<SpliceInputRead[]> {
+		const generation = this.lifecycleGeneration;
+		const prefix = `${channelId.toString('hex')}:${spliceTxidDisplayHex}:`;
+		const watches = [...this.watchedSpliceInputs].filter(([key]) =>
+			key.startsWith(prefix)
+		);
+		return Promise.all(
+			watches.map(async ([key, watched]): Promise<SpliceInputRead> => {
+				const read = await this.checkSpliceInputConflict(
+					key,
+					watched,
+					generation
+				);
+				switch (read.outcome) {
+					case 'stale':
+						return { inputIndex: watched.inputIndex, outcome: 'not-ready' };
+					case 'unresolved':
+						throw new Error(
+							`the server's transaction ${watched.txid} names no output ${watched.vout}`
+						);
+					default:
+						return { inputIndex: watched.inputIndex, ...read };
+				}
+			})
+		);
+	}
+
+	/**
+	 * Read a held splice's competing spend again (issue #2248): the node asks
+	 * once per block for each splice it holds, and only the chain showing the
+	 * splice lifts the hold. `inputIndex` names the splice input the record
+	 * holds; without it, or when it names the shared input, the input is
+	 * found from the conflicting transaction itself. The answer is the
+	 * outpoint's script history read with the precedence SpliceConflictRead
+	 * states. Rejects on a transport failure, before the first header, and
+	 * when the server's transactions do not match their txids.
+	 */
+	async readSpliceInputConflict(
+		spliceTxHex: string,
+		conflictTxidDisplayHex: string,
+		sharedInputIndex: number | null,
+		inputIndex?: number
+	): Promise<SpliceConflictRead> {
+		if (this.currentBlockHeight <= 0) {
+			throw new Error('no chain tip yet');
+		}
+		const tip = this.currentBlockHeight;
+		const splice = bitcoin.Transaction.fromHex(spliceTxHex);
+		const spliceTxid = splice.getId();
+		const outpointOf = (i: number): string =>
+			`${Buffer.from(splice.ins[i].hash).reverse().toString('hex')}:${
+				splice.ins[i].index
+			}`;
+		let index = inputIndex;
+		if (
+			index === undefined ||
+			index === sharedInputIndex ||
+			splice.ins[index] === undefined
+		) {
+			const raw = await this.backend.getTransaction(conflictTxidDisplayHex);
+			const conflict = bitcoin.Transaction.fromBuffer(raw);
+			if (conflict.getId() !== conflictTxidDisplayHex) {
+				throw new Error(
+					`the server's transaction ${conflictTxidDisplayHex} has another txid`
+				);
+			}
+			const spent = new Set(
+				conflict.ins.map(
+					(i) => `${Buffer.from(i.hash).reverse().toString('hex')}:${i.index}`
+				)
+			);
+			index = splice.ins.findIndex(
+				(_input, i) => i !== sharedInputIndex && spent.has(outpointOf(i))
+			);
+			if (index < 0) {
+				throw new Error(
+					`${conflictTxidDisplayHex} spends no input of splice ${spliceTxid}`
+				);
+			}
+		}
+		const [prevTxid, prevVoutText] = outpointOf(index).split(':');
+		const prevVout = Number(prevVoutText);
+		const parent = bitcoin.Transaction.fromBuffer(
+			await this.backend.getTransaction(prevTxid)
+		);
+		const prevout = parent.outs[prevVout];
+		if (parent.getId() !== prevTxid || !prevout) {
+			throw new Error(
+				`the server's transaction ${prevTxid} names no output ${prevVout}`
+			);
+		}
+		const history = await this.backend.getScriptHashHistory(
+			computeScriptHash(Buffer.from(prevout.script))
+		);
+		const spliceEntry = history.find((h) => h.txid === spliceTxid);
+		if (spliceEntry && spliceEntry.height > 0) {
+			return { state: 'splice-confirmed', height: spliceEntry.height };
+		}
+		// Any confirmed spender of the outpoint, the recorded one first: a
+		// conflict replaced in the mempool and then mined is the same verdict
+		// under another txid. The parent and the splice share the script.
+		const confirmed = history.filter(
+			(h) => h.height > 0 && h.txid !== prevTxid && h.txid !== spliceTxid
+		);
+		const ordered = [
+			...confirmed.filter((h) => h.txid === conflictTxidDisplayHex),
+			...confirmed.filter((h) => h.txid !== conflictTxidDisplayHex)
+		];
+		for (const h of ordered) {
+			if (h.txid !== conflictTxidDisplayHex) {
+				const tx = bitcoin.Transaction.fromBuffer(
+					await this.backend.getTransaction(h.txid)
+				);
+				// Never trust the name the server gave the bytes.
+				const spends =
+					tx.getId() === h.txid &&
+					tx.ins.some(
+						(i) =>
+							Buffer.from(i.hash).reverse().toString('hex') === prevTxid &&
+							i.index === prevVout
+					);
+				if (!spends) continue;
+			}
+			const depth = tip - h.height + 1;
+			return {
+				state: depth >= SPLICE_CONFLICT_DEPTH ? 'deep' : 'shallow',
+				conflictTxid: h.txid,
+				inputIndex: index,
+				height: h.height,
+				depth
+			};
+		}
+		if (spliceEntry) return { state: 'splice-seen' };
+		if (history.some((h) => h.txid === conflictTxidDisplayHex)) {
+			return { state: 'mempool' };
+		}
+		return { state: 'absent' };
 	}
 
 	/**
@@ -1374,36 +1974,87 @@ export class ChainWatcher extends EventEmitter {
 	private checkSpliceInputConflicts(generation: number): void {
 		for (const [key, watched] of this.watchedSpliceInputs) {
 			this.checkSpliceInputConflict(key, watched, generation).catch((err) =>
-				this.emitError(err)
+				this.reportSpliceInputCheckError(watched, err)
 			);
 		}
+	}
+
+	/**
+	 * A failed sweep of one splice input, through 'error' as before, except
+	 * an adopted input whose parent transaction the server does not give
+	 * (issue #2248): every zero-conf splice is watched, and a parent replaced
+	 * or evicted (#763) would otherwise raise the same error on every block
+	 * and every recheck. That one is raised once per input and parent, then
+	 * only reported through 'splice:input-parent-missing' until the parent
+	 * is read or the watch ends.
+	 */
+	private reportSpliceInputCheckError(
+		watched: IWatchedSpliceInput,
+		err: unknown
+	): void {
+		if (watched.adopted && watched.parentUnavailable) {
+			if (watched.parentErrorReported) {
+				this.emit(
+					'splice:input-parent-missing',
+					watched.channelId,
+					watched.spliceTxid,
+					watched.inputIndex,
+					watched.txid,
+					err instanceof Error ? err.message : String(err)
+				);
+				return;
+			}
+			watched.parentErrorReported = true;
+		}
+		this.emitError(err as Error);
 	}
 
 	private async checkSpliceInputConflict(
 		key: string,
 		watched: IWatchedSpliceInput,
 		generation: number
-	): Promise<void> {
+	): Promise<SpliceInputCheck> {
+		// The tip this check's reads begin at, taken before the first await:
+		// a header during them makes its emit stale (#2151 Step 6c2, v1.3
+		// item 1).
+		const tip = this.tipObservation;
 		// No height, no depth: the first header has not arrived.
-		if (this.currentBlockHeight <= 0) return;
+		if (this.currentBlockHeight <= 0) return { outcome: 'not-ready' };
 		if (watched.scriptHash === undefined) {
 			// The record could not name the script: the parent transaction can,
 			// and it answers for itself by hash.
-			const parentRaw = await this.backend.getTransaction(watched.txid);
-			if (!this.isCurrentGeneration(generation)) return;
-			if (this.watchedSpliceInputs.get(key) !== watched) return;
+			let parentRaw: Buffer;
+			try {
+				parentRaw = await this.backend.getTransaction(watched.txid);
+			} catch (err) {
+				watched.parentUnavailable = true;
+				throw err;
+			}
+			watched.parentUnavailable = false;
+			if (!this.isCurrentGeneration(generation)) return { outcome: 'stale' };
+			if (this.watchedSpliceInputs.get(key) !== watched) {
+				return { outcome: 'stale' };
+			}
 			const parent = bitcoin.Transaction.fromBuffer(parentRaw);
 			const prevout = parent.outs[watched.vout];
-			if (parent.getId() !== watched.txid || !prevout) return;
+			if (parent.getId() !== watched.txid || !prevout) {
+				return { outcome: 'unresolved' };
+			}
 			watched.scriptHash = computeScriptHash(Buffer.from(prevout.script));
 		}
 		const history = await this.backend.getScriptHashHistory(watched.scriptHash);
-		if (!this.isCurrentGeneration(generation)) return;
-		if (this.watchedSpliceInputs.get(key) !== watched) return;
+		if (!this.isCurrentGeneration(generation)) return { outcome: 'stale' };
+		if (this.watchedSpliceInputs.get(key) !== watched) {
+			return { outcome: 'stale' };
+		}
 		// The splice on chain settles the question the other way: nothing
 		// competing can have confirmed, whatever else the history holds.
 		const spliceEntry = history.find((h) => h.txid === watched.spliceTxid);
-		if (spliceEntry && spliceEntry.height > 0) return;
+		if (spliceEntry && spliceEntry.height > 0) return { outcome: 'none' };
+		// An adopted splice's input (issue #2248): a competing spend below
+		// the verdict's depth is reported too, once the scan has looked for
+		// a deeper one.
+		let shallow: { txid: string; height: number; depth: number } | undefined;
 		for (const entry of history) {
 			// The outpoint's own parent shares this script, as does the splice
 			// (unconfirmed, or it would have returned above). A mempool spender
@@ -1415,8 +2066,10 @@ export class ChainWatcher extends EventEmitter {
 			let spends = watched.spendsOutpoint.get(entry.txid);
 			if (spends === undefined) {
 				const raw = await this.backend.getTransaction(entry.txid);
-				if (!this.isCurrentGeneration(generation)) return;
-				if (this.watchedSpliceInputs.get(key) !== watched) return;
+				if (!this.isCurrentGeneration(generation)) return { outcome: 'stale' };
+				if (this.watchedSpliceInputs.get(key) !== watched) {
+					return { outcome: 'stale' };
+				}
 				const tx = bitcoin.Transaction.fromBuffer(raw);
 				// Never trust the name the server gave the bytes.
 				spends =
@@ -1430,19 +2083,65 @@ export class ChainWatcher extends EventEmitter {
 			}
 			if (!spends) continue;
 			const depth = this.currentBlockHeight - entry.height + 1;
-			if (depth < SPLICE_CONFLICT_DEPTH) continue;
-			if (watched.reportedConflictTxid === entry.txid) return;
-			watched.reportedConflictTxid = entry.txid;
+			if (depth < SPLICE_CONFLICT_DEPTH) {
+				if (watched.adopted && !shallow) {
+					shallow = { txid: entry.txid, height: entry.height, depth };
+				}
+				continue;
+			}
+			const found: SpliceInputCheck = {
+				outcome: 'conflict',
+				conflictTxid: entry.txid,
+				height: entry.height,
+				depth
+			};
+			if (watched.reportedConflictTxid === entry.txid) return found;
+			// Latched only on a current emit: a stale one may come from a
+			// chain the new header replaced, so the next block's check reads
+			// again and emits it again while it is still at depth. Both
+			// listeners take a repeat of a conflict they took as a no-op.
+			const current = this.tipObservation === tip;
+			if (current) watched.reportedConflictTxid = entry.txid;
 			this.emit(
 				'splice:input-conflict',
 				watched.channelId,
 				watched.spliceTxid,
 				entry.txid,
 				watched.inputIndex,
-				entry.height
+				entry.height,
+				current
 			);
-			return;
+			// A stale verdict records nothing, so it is no answer for a first
+			// read either: that read goes again rather than release a
+			// reestablish before the hold (issue #2248).
+			return current ? found : { outcome: 'stale' };
 		}
+		if (!shallow) return { outcome: 'none' };
+		// Once per spender and depth, latched only on a current emit, as the
+		// verdict is.
+		const seen = `${shallow.txid}:${shallow.depth}`;
+		let current = true;
+		if (watched.reportedSeen !== seen) {
+			current = this.tipObservation === tip;
+			if (current) watched.reportedSeen = seen;
+			this.emit(
+				'splice:input-conflict-seen',
+				watched.channelId,
+				watched.spliceTxid,
+				shallow.txid,
+				watched.inputIndex,
+				shallow.height,
+				shallow.depth,
+				current
+			);
+		}
+		if (!current) return { outcome: 'stale' };
+		return {
+			outcome: 'conflict',
+			conflictTxid: shallow.txid,
+			height: shallow.height,
+			depth: shallow.depth
+		};
 	}
 
 	/**
@@ -1659,9 +2358,14 @@ export class ChainWatcher extends EventEmitter {
 		// so a stop() mid-broadcast does not announce a success to consumers that
 		// have already torn down.
 		if (this.isCurrentGeneration(generation)) {
-			this.emit('broadcast:success', txid);
+			this.broadcastSucceeded(txid, rawTx);
 		}
 		return txid;
+	}
+
+	private broadcastSucceeded(txid: string, raw: Buffer): void {
+		this.channelManager.observeAssetFundingBroadcast?.(txid, raw);
+		this.emit('broadcast:success', txid);
 	}
 
 	// ─────────────── Private ───────────────
@@ -1714,7 +2418,9 @@ export class ChainWatcher extends EventEmitter {
 		const fundingScript = isTaprootChannel(state.channelType)
 			? createTaprootFundingScript(
 					state.localBasepoints.fundingPubkey,
-					state.remoteBasepoints.fundingPubkey
+					state.remoteBasepoints.fundingPubkey,
+					undefined,
+					state.fundingTaprootMerkleRoot
 			  ).p2trOutput
 			: createFundingScript(
 					state.localBasepoints.fundingPubkey,
@@ -1748,6 +2454,40 @@ export class ChainWatcher extends EventEmitter {
 		});
 	};
 
+	/**
+	 * The channel manager gave these transactions up: they are not retried.
+	 * Neither is a queued transaction that spends one of them, which can
+	 * never confirm either (issue #2248): a commitment on a dead splice's
+	 * output, the anchor child of a dead commitment. Each is given up with
+	 * its parent.
+	 */
+	private onBroadcastVoid = (txids: string[]): void => {
+		for (const txid of txids) this.voidBroadcasts.add(txid);
+		for (let grew = true; grew; ) {
+			grew = false;
+			for (const fb of this.failedBroadcasts) {
+				if (this.voidBroadcasts.has(fb.txidHex)) continue;
+				let spendsVoid = false;
+				try {
+					spendsVoid = bitcoin.Transaction.fromBuffer(fb.rawTx).ins.some((i) =>
+						this.voidBroadcasts.has(
+							Buffer.from(i.hash).reverse().toString('hex')
+						)
+					);
+				} catch {
+					// Queued only once decoded; nothing to decide here.
+				}
+				if (spendsVoid) {
+					this.voidBroadcasts.add(fb.txidHex);
+					grew = true;
+				}
+			}
+		}
+		this.failedBroadcasts = this.failedBroadcasts.filter(
+			(fb) => !this.voidBroadcasts.has(fb.txidHex)
+		);
+	};
+
 	private onBroadcastTx = (tx: Buffer): void => {
 		if (!Buffer.isBuffer(tx)) {
 			// A non-Buffer payload (e.g. a bitcoin.Transaction emitted by mistake)
@@ -1759,6 +2499,14 @@ export class ChainWatcher extends EventEmitter {
 				new Error('broadcast:tx received a non-Buffer payload; dropped')
 			);
 			return;
+		}
+		// A transaction that was given up and is offered again counts again.
+		if (this.voidBroadcasts.size > 0) {
+			try {
+				this.voidBroadcasts.delete(bitcoin.Transaction.fromBuffer(tx).getId());
+			} catch {
+				// Not a decodable transaction: the failure path below says so.
+			}
 		}
 		const generation = this.lifecycleGeneration;
 		this.broadcastTransaction(tx).catch((err) => {
@@ -1778,12 +2526,13 @@ export class ChainWatcher extends EventEmitter {
 			// mempool: that is the success path. Queued, every retry would hear
 			// the same answer until the permanent failure (issue #921).
 			if (txidHex !== undefined && this.isDuplicateRejection(err)) {
-				this.emit('broadcast:success', txidHex);
+				this.broadcastSucceeded(txidHex, tx);
 				return;
 			}
 			// Queue for retry on next block, deduped by txid.
 			if (
 				txidHex !== undefined &&
+				!this.voidBroadcasts.has(txidHex) &&
 				!this.failedBroadcasts.some((fb) => fb.txidHex === txidHex)
 			) {
 				this.failedBroadcasts.push({
@@ -1811,23 +2560,149 @@ export class ChainWatcher extends EventEmitter {
 		this.channelManager.on('watch:funding', this.onWatchFunding);
 		// Broadcast transactions (closing/sweep txs)
 		this.channelManager.on('broadcast:tx', this.onBroadcastTx);
+		this.channelManager.on('broadcast:void', this.onBroadcastVoid);
 		// Watch outputs (from chain monitor)
 		this.channelManager.on('watch:output', this.onWatchOutput);
+		// A raise reads the spends of what it bids for first.
+		this.channelManager.setSpendCheck?.(this.settleSpendScans);
 	}
 
 	private unwireChannelManagerEvents(): void {
 		this.channelManager.off('watch:funding', this.onWatchFunding);
 		this.channelManager.off('broadcast:tx', this.onBroadcastTx);
+		this.channelManager.off('broadcast:void', this.onBroadcastVoid);
 		this.channelManager.off('watch:output', this.onWatchOutput);
+		this.channelManager.setSpendCheck?.(undefined);
 	}
 
-	private handleNewBlock(height: number): void {
+	/**
+	 * The spend check this watcher gives its channel manager: each watched
+	 * output's spend and each confirmed funding watch's spend read again
+	 * from the backend and reported, waiting out a scan already running
+	 * (which takes the call as a request for one more pass). An output
+	 * with no watch yet is read once (readUnwatchedSpend). A scan that
+	 * fails is reported as its other callers report it, and leaves the
+	 * caller to act as it would have: this never rejects.
+	 */
+	private settleSpendScans: SpendCheck = async ({
+		outputs,
+		channels
+	}): Promise<void> => {
+		const generation = this.lifecycleGeneration;
+		const reported = (scan: Promise<void>): Promise<void> =>
+			scan.catch((err: unknown): void => {
+				try {
+					this.emitError(err as Error);
+				} catch {
+					// A listener that throws: the scan's end is what counts here.
+				}
+			});
+		const scans: Array<Promise<void>> = [];
+		for (const { txid, outputIndex } of outputs) {
+			const key = `${txid}:${outputIndex}`;
+			const watched = this.watchedOutputs.get(key);
+			if (!watched) {
+				scans.push(
+					reported(this.readUnwatchedSpend(txid, outputIndex, generation))
+				);
+				continue;
+			}
+			scans.push(
+				reported(
+					(async (): Promise<void> => {
+						await this.checkOutputSpend(key, generation);
+						if (watched.scanInFlight) await watched.scanSettled;
+					})()
+				)
+			);
+		}
+		for (const channelId of channels) {
+			const key = channelId.toString('hex');
+			const watched = this.watchedFundings.get(key);
+			if (!watched?.confirmed) continue;
+			scans.push(reported(this.checkFundingSpent(watched, generation, key)));
+		}
+		await Promise.allSettled(scans);
+	};
+
+	/**
+	 * One read of the confirmed spend of an output this watcher does not
+	 * watch, reported as its watch would report it. A start hears its first
+	 * header before the node arms its output watches again
+	 * (restoreChainWatches), so without this a spend that confirmed while
+	 * the node was away is bid again at that header. An output that cannot
+	 * be read is left to the caller, as before; only a throw of the report
+	 * itself rejects, as a scan's does.
+	 */
+	private async readUnwatchedSpend(
+		txid: string,
+		outputIndex: number,
+		generation: number
+	): Promise<void> {
+		let found: { tx: bitcoin.Transaction; height: number } | undefined;
+		try {
+			const parent = bitcoin.Transaction.fromBuffer(
+				await this.backend.getTransaction(txid)
+			);
+			const out = parent.outs[outputIndex];
+			if (!out || !this.isCurrentGeneration(generation)) return;
+			const history = await this.backend.getScriptHashHistory(
+				computeScriptHash(Buffer.from(out.script))
+			);
+			for (const entry of history) {
+				if (entry.txid === txid || entry.height <= 0) continue;
+				const spend = bitcoin.Transaction.fromBuffer(
+					await this.getHistoryTransaction(entry.txid, entry.height)
+				);
+				if (spend.getId() !== entry.txid) continue;
+				const spendsOurs = spend.ins.some(
+					(input): boolean =>
+						input.index === outputIndex &&
+						Buffer.from(input.hash).reverse().toString('hex') === txid
+				);
+				if (spendsOurs) {
+					found = { tx: spend, height: entry.height };
+					break;
+				}
+			}
+		} catch {
+			// Unread: the raise goes out as it did before the check.
+			return;
+		}
+		if (!found || !this.isCurrentGeneration(generation)) return;
+		this.channelManager.handleOutputSpent(
+			txid,
+			outputIndex,
+			found.tx,
+			found.height
+		);
+	}
+
+	private handleNewBlock(height: number, linked?: boolean): void {
 		// A retained backend header callback can fire after teardown. Advancing
 		// the ChannelManager then would resolve HTLCs and drive closes for a
 		// watcher that is no longer watching.
 		if (!this.started) return;
 		const generation = this.lifecycleGeneration;
+		const replacedTip =
+			this.tipGeneration === generation && height <= this.currentBlockHeight;
+		this.tipGeneration = generation;
 		this.currentBlockHeight = height;
+		++this.tipObservation;
+		if (replacedTip) {
+			const cleared = new Set<string>();
+			for (const watched of this.watchedFundings.values()) {
+				if (watched.finalFundingValueSat === undefined) continue;
+				const id = watched.channelId.toString('hex');
+				if (!cleared.has(id)) {
+					this.channelManager.forgetFinalFundingConfirmation?.(
+						watched.channelId
+					);
+					cleared.add(id);
+				}
+				this.setFinalFundingDepth(watched, 0);
+			}
+		}
 
 		// Retry failed funding watch subscriptions
 		if (this.failedFundingWatches.length > 0) {
@@ -1869,11 +2744,12 @@ export class ChainWatcher extends EventEmitter {
 					if (!this.isCurrentGeneration(generation)) return;
 					// Mined or in the mempool by now: done, as on a success.
 					if (this.isDuplicateRejection(err)) {
-						this.emit('broadcast:success', fb.txidHex);
+						this.broadcastSucceeded(fb.txidHex, fb.rawTx);
 						return;
 					}
 					// Still failing — re-queue with dedup
 					if (
+						!this.voidBroadcasts.has(fb.txidHex) &&
 						!this.failedBroadcasts.some(
 							(existing) => existing.txidHex === fb.txidHex
 						)
@@ -1885,12 +2761,12 @@ export class ChainWatcher extends EventEmitter {
 		}
 
 		// Advance all chain monitors
-		this.channelManager.handleNewBlock(height);
+		this.channelManager.handleNewBlock(height, linked);
 
 		// Check all watched fundings for confirmation, announcement depth and
 		// the spend that closes the channel.
 		for (const [key, watched] of this.watchedFundings) {
-			if (!watched.confirmed) {
+			if (!watched.confirmed || watched.finalFundingValueSat !== undefined) {
 				this.checkFundingConfirmation(key, generation).catch((err) => {
 					this.emitError(err);
 				});
@@ -2010,7 +2886,10 @@ export class ChainWatcher extends EventEmitter {
 	private onFundingScriptHashChange(key: string, generation: number): void {
 		const watched = this.watchedFundings.get(key);
 		if (!watched) return;
-		if (!watched.confirmed) {
+		// A script notification can be a spend or a reorg. Revalidate before replay.
+		if (watched.finalFundingValueSat !== undefined)
+			this.setFinalFundingDepth(watched, 0);
+		if (!watched.confirmed || watched.finalFundingValueSat !== undefined) {
 			this.checkFundingConfirmation(key, generation).catch((err) => {
 				this.emitError(err);
 			});
@@ -2099,6 +2978,989 @@ export class ChainWatcher extends EventEmitter {
 		}
 	}
 
+	private setFinalFundingDepth(watched: IWatchedFunding, height: number): void {
+		const atDepth =
+			this.tipGeneration === this.lifecycleGeneration &&
+			Number.isSafeInteger(height) &&
+			height > 0 &&
+			this.currentBlockHeight - height + 1 >= watched.minimumDepth;
+		watched.confirmationHeight = height;
+		if (atDepth === watched.confirmed) return;
+		watched.confirmed = atDepth;
+		if (atDepth) {
+			try {
+				this.channelManager.handleFundingConfirmed(
+					watched.channelId,
+					watched.txid
+				);
+			} catch (error) {
+				// Retry preparing or delivering ready on the next live chain observation.
+				this.setFinalFundingDepth(watched, 0);
+				throw error;
+			}
+			this.emit('funding:confirmed', watched.channelId, watched.txid);
+		} else {
+			this.emit('funding:depth-lost', watched.channelId, watched.txid);
+		}
+	}
+
+	/**
+	 * Report a final funding whose check failed. The depth goes first: the
+	 * manager weighs the report against the depths it holds, and an old one
+	 * clears a confirmed close.
+	 */
+	private loseFinalFunding(watched: IWatchedFunding): void {
+		this.setFinalFundingDepth(watched, 0);
+		this.channelManager.observeFinalFunding?.(
+			watched.channelId.toString('hex'),
+			watched.txid,
+			undefined,
+			false
+		);
+	}
+
+	/** Rebuild from the observed commitment on every header and after restart.
+	 * A confirmed sweep disappears from the unspent set. An orphaned one may be retried.
+	 */
+	private async claimFinalOutputs(
+		channelId: Buffer,
+		parent: bitcoin.Transaction,
+		height: number,
+		superseded: () => boolean,
+		/** The funding output's value (#2187 Step 6c4, 2.2). */
+		fundingValue?: number
+	): Promise<boolean> {
+		if (!this.backend.listUnspent || !this.finalOutputClaims || superseded())
+			return false;
+		const rate = this.getSweepFeeRatePerVbyte?.() ?? 10;
+		const irrevocable =
+			height > 0 && this.currentBlockHeight - height >= IRREVOCABLE_DEPTH;
+		const trimmed = (hash: Buffer, htlcId: bigint, preimage?: Buffer): void => {
+			const key = parent.getId() + ':trimmed:' + htlcId;
+			if (this.observedFinalTimeouts.has(key)) return;
+			if (preimage) this.finalPreimage?.(hash, preimage);
+			else this.finalTimeout?.(channelId, hash, htlcId);
+			this.observedFinalTimeouts.add(key);
+		};
+		// #2187 Step 6a (section 4.2 with v1.1 MUST-1 and MUST-2): an offered
+		// asset HTLC of the profile with no output on this confirmed
+		// commitment ends claimed at once by a disclosed preimage, else failed
+		// at 6 blocks, at a tip this session has seen.
+		const absent = (
+			hash: Buffer,
+			htlcId: bigint,
+			preimage?: Buffer,
+			received?: true
+		): void => {
+			const key =
+				parent.getId() + (received ? ':absent-received:' : ':absent:') + htlcId;
+			if (
+				height <= 0 ||
+				this.tipGeneration !== this.lifecycleGeneration ||
+				this.observedFinalTimeouts.has(key)
+			)
+				return;
+			// #2187 Step 6b (5.3 with v1.1 MUST-3): a received HTLC ends 6
+			// deep, fulfilled by this side's own fulfil of it, else failed.
+			if (received) {
+				if (this.currentBlockHeight - height < ASSET_FAIL_BACK_DEPTH) return;
+				this.finalAssetReceived?.(
+					channelId,
+					hash,
+					htlcId,
+					preimage ? 'fulfilled' : 'failed'
+				);
+			} else if (preimage) {
+				this.finalAssetClaimed?.(channelId, hash, htlcId, preimage);
+				if (!this.observedFinalPreimages.has(hash.toString('hex'))) {
+					this.finalPreimage?.(hash, preimage);
+					this.observedFinalPreimages.add(hash.toString('hex'));
+				}
+			} else if (this.currentBlockHeight - height >= ASSET_FAIL_BACK_DEPTH)
+				this.finalAssetTimeout?.(channelId, hash, htlcId);
+			else return;
+			this.observedFinalTimeouts.add(key);
+		};
+		const build = this.finalOutputClaims;
+		const { value: claims, conflicts } = collectFinalPeerSecretConflicts(() =>
+			build(
+				channelId,
+				parent,
+				this.destinationScript,
+				rate,
+				irrevocable ? trimmed : undefined,
+				absent
+			)
+		);
+		// Disagreeing peer secrets never stop a claim: they are reported once
+		// per channel and height (#2151 step 2b).
+		for (const c of conflicts) {
+			const key = c.channelId + ':' + c.height;
+			this.reportedPeerSecretConflicts ??= new Set();
+			if (this.reportedPeerSecretConflicts.has(key)) continue;
+			this.reportedPeerSecretConflicts.add(key);
+			this.emitError(
+				new Error(
+					'Inconsistent peer revocation secrets for channel ' +
+						c.channelId +
+						' at height ' +
+						c.height +
+						'; claims use the secret that matches the commitment'
+				)
+			);
+		}
+		const balances = new Set(
+			claims
+				.filter((claim) => claim.assetBalanceOutput)
+				.map((claim) => claim.outputIndex)
+		);
+		const confirmed = new Set<number>();
+		// #2187 Step 6c1 (1.4 with v1.1 MUST-2): built afresh at each pass,
+		// so a lost commitment's outputs go with it; a confirmed commitment
+		// with no claim of the profile needs nothing.
+		const needs =
+			height > 0 || claims.some((claim): boolean => 'need' in claim)
+				? new Map<string, number>()
+				: undefined;
+		const last = this.finalSponsorNeeds.get(channelId.toString('hex'));
+		// #2360: a build the asset builder marked, its commitment 6 deep at a
+		// current tip: each claim's pass says whether its output is settled.
+		const close = assetCloseBuild(claims);
+		const observation = this.tipObservation;
+		const settled =
+			close &&
+			!this.observedFinalTimeouts.has(parent.getId() + ':recovered') &&
+			height > 0 &&
+			this.currentBlockHeight - height >= ASSET_FAIL_BACK_DEPTH &&
+			this.tipGeneration === this.lifecycleGeneration
+				? new Set<number>()
+				: undefined;
+		for (const claim of claims) {
+			try {
+				// #2187 Step 6c4 (2.2): this node's anchor takes its own arm.
+				if (claim.anchor)
+					await this.claimFinalAnchor(
+						parent,
+						height,
+						claim,
+						fundingValue,
+						superseded,
+						needs
+					);
+				else
+					await this.claimFinalOutput(
+						channelId,
+						parent,
+						height,
+						claim,
+						rate,
+						superseded,
+						() => confirmed.add(claim.outputIndex),
+						needs,
+						settled &&
+							((spend, index): void => {
+								// #2360 review: a received claim with no child and no
+								// import (its decision not read in this pass) is not
+								// settled by this node's own success of it.
+								if (
+									claim.received &&
+									!claim.child &&
+									!claim.confirmAssetPayout &&
+									carriesPreimage(spend, index, claim.paymentHash)
+								)
+									return;
+								settled.add(claim.outputIndex);
+							})
+					);
+			} catch (err) {
+				if (!this.isDuplicateRejection(err)) this.emitError(err);
+				// #2187 Step 6c1 (1.5): an output whose pass threw keeps its
+				// last count, or its own with none: too many, never too few.
+				const at = parent.getId() + ':' + claim.outputIndex;
+				const was = needs?.has(at) ? undefined : last?.get(at) ?? claim.need;
+				if (needs && was !== undefined) needs.set(at, was);
+			}
+		}
+		if (needs && !superseded())
+			this.finalSponsorNeeds.set(channelId.toString('hex'), needs);
+		if (
+			balances.size &&
+			!superseded() &&
+			this.tipGeneration === this.lifecycleGeneration
+		)
+			this.channelManager.observeAssetOpeningPayout?.(
+				channelId,
+				parent.getId(),
+				confirmed.size === balances.size
+			);
+		if (close && settled)
+			await this.reportAssetCloseRecovered(
+				channelId,
+				parent,
+				height,
+				claims,
+				close.unclaimed,
+				close.ownHashes,
+				settled,
+				rate,
+				(): boolean => superseded() || this.tipObservation !== observation
+			);
+		// #2187 Step 6d (3.1): this node's anchor claim ends the outpoint's
+		// groups itself, 6 deep.
+		return claims.some((claim): boolean => !!claim.anchor);
+	}
+
+	/**
+	 * #2360: after the claims pass of a marked build whose commitment is 6
+	 * deep, once every listed claim but the anchor is settled: each output
+	 * the build gave no claim for is read as a claim with nothing to build,
+	 * and once each is settled too, the manager hears the close recovered.
+	 * Contained, so the pass's anchor arms are as before: a throw is
+	 * reported and the next pass reads again.
+	 */
+	private async reportAssetCloseRecovered(
+		channelId: Buffer,
+		parent: bitcoin.Transaction,
+		height: number,
+		claims: readonly IFinalOutputClaim[],
+		unclaimed: readonly number[],
+		ownHashes: ReadonlyMap<number, Buffer> | undefined,
+		settled: Set<number>,
+		rate: number,
+		superseded: () => boolean
+	): Promise<void> {
+		if (
+			claims.some(
+				(claim): boolean => !claim.anchor && !settled.has(claim.outputIndex)
+			)
+		)
+			return;
+		try {
+			for (const outputIndex of unclaimed) {
+				await this.claimFinalOutput(
+					channelId,
+					parent,
+					height,
+					{ outputIndex, relativeDelay: 0, absoluteHeight: 0, tx: null },
+					rate,
+					superseded,
+					undefined,
+					undefined,
+					(spend, index): void => {
+						// #2360 review: this node's second-level success of it
+						// leaves an output of its own.
+						if (!carriesPreimage(spend, index, ownHashes?.get(outputIndex)))
+							settled.add(outputIndex);
+					}
+				);
+				if (!settled.has(outputIndex)) return;
+			}
+			if (superseded() || this.tipGeneration !== this.lifecycleGeneration)
+				return;
+			// Review NOTE-1: once held, that close is read no more this process.
+			if (this.channelManager.observeAssetCloseRecovered?.(channelId, parent))
+				this.observedFinalTimeouts.add(parent.getId() + ':recovered');
+		} catch (err) {
+			if (!superseded())
+				this.emitError(err instanceof Error ? err : new Error(String(err)));
+		}
+	}
+
+	/**
+	 * #2187 Step 6c4 (2.2 with v1.1 MUST-1 and NIT-1): this node's anchor on
+	 * a commitment of the profile. Above height 0 it counts nothing and, 6
+	 * deep at a current tip, ends once a process. At height 0, at a current
+	 * tip with the funding value, its hook gives a new child, or the top
+	 * again, to broadcast; the count is read after it, so child 0's coins
+	 * are not counted once it is recorded. A superseded pass broadcasts
+	 * nothing; the child stays recorded and the next pass sends it.
+	 */
+	private async claimFinalAnchor(
+		parent: bitcoin.Transaction,
+		height: number,
+		claim: IFinalOutputClaim,
+		fundingValue: number | undefined,
+		superseded: () => boolean,
+		needs?: Map<string, number>
+	): Promise<void> {
+		if (superseded()) return;
+		const at = parent.getId() + ':' + claim.outputIndex;
+		if (height > 0) {
+			if (needs && 'need' in claim) needs.set(at, 0);
+			const ended = at + ':ended';
+			if (
+				claim.ended &&
+				this.currentBlockHeight - height >= ASSET_FAIL_BACK_DEPTH &&
+				this.tipGeneration === this.lifecycleGeneration &&
+				!this.observedFinalTimeouts.has(ended)
+			)
+				try {
+					claim.ended(parent);
+					this.observedFinalTimeouts.add(ended);
+				} catch {
+					// Reported by the claim (T2); the next pass writes it.
+				}
+			return;
+		}
+		if (
+			this.tipGeneration !== this.lifecycleGeneration ||
+			fundingValue === undefined
+		) {
+			if (needs && claim.need !== undefined) needs.set(at, claim.need);
+			return;
+		}
+		const tx = await claim.anchor!({
+			tip: this.currentBlockHeight,
+			fundingValue
+		});
+		if (needs && claim.need !== undefined) needs.set(at, claim.need);
+		if (superseded()) return;
+		if (tx) await this.broadcastTransaction(tx.toBuffer());
+	}
+
+	private async claimFinalOutput(
+		id: Buffer,
+		parent: bitcoin.Transaction,
+		height: number,
+		claim: IFinalOutputClaim,
+		rate: number,
+		superseded: () => boolean,
+		confirmedPayout?: () => void,
+		needs?: Map<string, number>,
+		/** #2360: called with the spend when the output is settled (see reportAssetCloseRecovered). */
+		settled?: (spend: bitcoin.Transaction, index: number) => void
+	): Promise<void> {
+		if (superseded()) return;
+		const out = parent.outs[claim.outputIndex];
+		const at = parent.getId() + ':' + claim.outputIndex;
+		const scriptHash = computeScriptHash(out.script);
+		const coins = await this.backend.listUnspent!(scriptHash);
+		if (superseded()) return;
+		const coin = coins.find(
+			(c) =>
+				c.txid === parent.getId() &&
+				c.outputIndex === claim.outputIndex &&
+				c.valueSat === out.value
+		);
+		if (coin) {
+			if (needs && claim.need !== undefined) needs.set(at, claim.need);
+			if (!claim.tx && !claim.recover) return;
+			if (claim.recover && this.tipGeneration !== this.lifecycleGeneration)
+				return;
+			if (
+				Math.max(0, coin.height) !== height ||
+				(claim.confirmedOnly && height <= 0) ||
+				(claim.relativeDelay > 0 &&
+					(height <= 0 ||
+						this.currentBlockHeight - height + 1 < claim.relativeDelay)) ||
+				this.currentBlockHeight < claim.absoluteHeight
+			)
+				return;
+			if (claim.sponsor && !this.sponsorFinalClaim)
+				throw new Error('Final HTLC claim needs a wallet fee input');
+			const sponsored = claim.sponsor
+				? await this.sponsorFinalClaim!(id, claim.tx!, rate)
+				: undefined;
+			if (superseded()) return;
+			const tx = claim.recover
+				? await claim.recover(sponsored)
+				: sponsored ?? claim.tx;
+			if (tx && claim.recover && !superseded()) {
+				// Proof construction can span a tip change or an intervening spend.
+				const unspent = await this.backend.listUnspent!(scriptHash);
+				if (
+					this.tipGeneration !== this.lifecycleGeneration ||
+					this.currentBlockHeight - height + 1 < claim.relativeDelay ||
+					!unspent.some(
+						(c) =>
+							c.txid === parent.getId() &&
+							c.outputIndex === claim.outputIndex &&
+							c.valueSat === out.value &&
+							c.height === height
+					)
+				)
+					return;
+			}
+			if (tx && !superseded()) await this.broadcastTransaction(tx.toBuffer());
+			return;
+		}
+		if (
+			!settled &&
+			!claim.child &&
+			!claim.paymentHash &&
+			!claim.assetBalanceOutput &&
+			!claim.confirmAssetPayout &&
+			!claim.ended
+		)
+			return;
+		for (const entry of await this.backend.getScriptHashHistory(scriptHash)) {
+			if (superseded()) return;
+			if (entry.txid === parent.getId()) continue;
+			if (
+				claim.assetBalanceOutput &&
+				(height <= 0 ||
+					entry.height < height ||
+					entry.height > this.currentBlockHeight)
+			)
+				continue;
+			const raw = await this.getHistoryTransaction(entry.txid, entry.height);
+			if (superseded()) return;
+			const spend = bitcoin.Transaction.fromBuffer(raw);
+			if (spend.getId() !== entry.txid) continue;
+			const index = spend.ins.findIndex(
+				(i) => i.index === claim.outputIndex && i.hash.equals(parent.getHash())
+			);
+			if (index < 0) continue;
+			// #2187 Step 6c1 (v1.1 MUST-2): while a spend waits in the mempool
+			// its raise may take the child coin; a confirmed spend needs
+			// nothing, whatever a later entry of the history reads.
+			if (needs && claim.need !== undefined) {
+				if (entry.height > 0) needs.set(at, 0);
+				else if (claim.raise && needs.get(at) !== 0) needs.set(at, claim.need);
+			}
+			let imported = !claim.confirmAssetPayout;
+			if (
+				claim.confirmAssetPayout &&
+				this.tipGeneration === this.lifecycleGeneration &&
+				height > 0 &&
+				entry.height >= height &&
+				entry.height <= this.currentBlockHeight
+			) {
+				const tip = this.tipObservation;
+				imported = await claim.confirmAssetPayout(spend);
+				if (superseded() || this.tipObservation !== tip) return;
+			}
+			// #2360: a spend 6 deep at a current tip settles the output once
+			// its import (if any) answered just above, and the child of it, if
+			// any, is settled: true is this node's payout, imported; false
+			// counts only when no payout of this node's has the spend's txid,
+			// the peer's spend (review SHOULD-1), as false can also mean that
+			// the import could not tell.
+			const deep =
+				!!settled &&
+				height > 0 &&
+				entry.height >= height &&
+				entry.height <= this.currentBlockHeight &&
+				this.currentBlockHeight - entry.height >= ASSET_FAIL_BACK_DEPTH &&
+				this.tipGeneration === this.lifecycleGeneration &&
+				(!claim.confirmAssetPayout ||
+					imported ||
+					claim.ownAssetPayout?.(spend) === false);
+			if (claim.assetBalanceOutput) {
+				if (
+					imported &&
+					(!claim.matchesAssetPayout || claim.matchesAssetPayout(spend))
+				) {
+					confirmedPayout?.();
+					if (deep) settled!(spend, index);
+					break;
+				}
+				if (deep) settled!(spend, index);
+				continue;
+			}
+			if (claim.paymentHash && claim.received) {
+				// #2187 Step 6b (5.2): a received HTLC of the profile ends at its
+				// depth by the spend itself, at a tip this session has seen.
+				const hash = claim.paymentHash;
+				const key = parent.getId() + ':' + claim.outputIndex + ':received';
+				if (
+					claim.htlcId !== undefined &&
+					claim.failBackDepth !== undefined &&
+					entry.height > 0 &&
+					this.currentBlockHeight - entry.height >= claim.failBackDepth &&
+					this.tipGeneration === this.lifecycleGeneration &&
+					!this.observedFinalTimeouts.has(key)
+				) {
+					const preimage = spend.ins[index].witness.some(
+						(w): boolean => w.length === 32 && sha256(w).equals(hash)
+					);
+					this.finalAssetReceived?.(
+						id,
+						hash,
+						claim.htlcId,
+						preimage ? 'fulfilled' : 'failed'
+					);
+					this.observedFinalTimeouts.add(key);
+				}
+			} else if (claim.paymentHash) {
+				const hash = claim.paymentHash;
+				const preimage = spend.ins[index].witness.find(
+					(w) => w.length === 32 && sha256(w).equals(hash)
+				);
+				const key = parent.getId() + ':' + claim.outputIndex;
+				// #2187 Step 6a (section 4.2 with v1.1 MUST-2): the out's end
+				// before the settle that reads it.
+				if (
+					preimage &&
+					claim.failBackDepth !== undefined &&
+					claim.htlcId !== undefined &&
+					!this.observedFinalAssetClaims.has(key)
+				) {
+					this.finalAssetClaimed?.(id, hash, claim.htlcId, preimage);
+					this.observedFinalAssetClaims.add(key);
+				}
+				if (
+					preimage &&
+					!this.observedFinalPreimages.has(hash.toString('hex'))
+				) {
+					this.finalPreimage?.(hash, preimage);
+					this.observedFinalPreimages.add(hash.toString('hex'));
+				} else if (
+					!preimage &&
+					claim.failBackDepth !== undefined &&
+					claim.htlcId !== undefined &&
+					entry.height > 0 &&
+					this.currentBlockHeight - entry.height >= claim.failBackDepth &&
+					this.tipGeneration === this.lifecycleGeneration
+				) {
+					// #2187 Step 6a (section 4.2): the profile's offered HTLC ends
+					// at its own depth, and the 100-deep arm below skips it.
+					if (!this.observedFinalTimeouts.has(key)) {
+						this.finalAssetTimeout?.(id, hash, claim.htlcId);
+						this.observedFinalTimeouts.add(key);
+					}
+				} else if (
+					!preimage &&
+					claim.failBackDepth === undefined &&
+					claim.htlcId !== undefined &&
+					entry.height > 0 &&
+					this.currentBlockHeight - entry.height >= IRREVOCABLE_DEPTH
+				) {
+					if (!this.observedFinalTimeouts.has(key)) {
+						this.finalTimeout?.(id, hash, claim.htlcId);
+						this.observedFinalTimeouts.add(key);
+					}
+				}
+			}
+			const child = claim.child?.(spend, index);
+			let childSettled = !child;
+			if (child)
+				await this.claimFinalOutput(
+					id,
+					spend,
+					Math.max(0, entry.height),
+					child,
+					rate,
+					superseded,
+					undefined,
+					needs,
+					settled && ((): void => void (childSettled = true))
+				);
+			// #2187 Step 6b2 (section 1 with v1.1 NIT-2): a claim in the mempool
+			// is raised by a wallet child of its change; a fault is reported as
+			// the claims pass reports one, and the loop goes on.
+			if (
+				claim.raise &&
+				entry.height <= 0 &&
+				!superseded() &&
+				this.tipGeneration === this.lifecycleGeneration
+			)
+				try {
+					const raised = await claim.raise(spend, {
+						sourceHeight: height,
+						tip: this.currentBlockHeight
+					});
+					if (superseded()) return;
+					if (raised) await this.broadcastTransaction(raised.toBuffer());
+				} catch (err) {
+					if (!this.isDuplicateRejection(err)) this.emitError(err);
+				}
+			// #2187 Step 6c1 (2.1 with v1.1 NIT-3): a spend 6 deep at a current
+			// tip ends the claim's hold, once a process, marked only once
+			// written; a write that throws is the claim's to report.
+			const ended = at + ':ended';
+			if (
+				claim.ended &&
+				entry.height > 0 &&
+				this.currentBlockHeight - entry.height >= ASSET_FAIL_BACK_DEPTH &&
+				this.tipGeneration === this.lifecycleGeneration &&
+				!this.observedFinalTimeouts.has(ended)
+			)
+				try {
+					claim.ended(spend);
+					this.observedFinalTimeouts.add(ended);
+				} catch {
+					// Reported by the claim (T2); the next pass writes it.
+				}
+			if (deep && childSettled) settled!(spend, index);
+		}
+	}
+
+	/**
+	 * #2187 Step 6c1 (1.4 with v1.1 NIT-9): the coins a channel's claims
+	 * may still take, from its last full claims pass; undefined for a
+	 * channel the watcher has not passed.
+	 */
+	private finalSponsorNeed(channelId: string): number | undefined {
+		const needs = this.finalSponsorNeeds.get(channelId);
+		if (!needs) return undefined;
+		let sum = 0;
+		for (const need of needs.values()) sum += need;
+		return sum;
+	}
+
+	private async checkFinalFundingDepth(
+		key: string,
+		watched: IWatchedFunding,
+		generation: number
+	): Promise<void> {
+		const tipObservation = this.tipObservation;
+		const ticket = (watched.nextScanTicket ?? 0) + 1;
+		watched.nextScanTicket = ticket;
+		const current = (): boolean =>
+			this.isCurrentGeneration(generation) &&
+			this.watchedFundings.get(key) === watched &&
+			watched.nextScanTicket === ticket;
+		const finish = this.channelManager.beginFinalFundingObservation?.(
+			watched.channelId.toString('hex'),
+			watched.txid,
+			watched.outputIndex,
+			watched.minimumDepth,
+			() => current() && this.tipObservation === tipObservation
+		);
+		let spendScan: Promise<void> | undefined;
+		const startSpendScan = (): void => {
+			spendScan = this.checkFundingSpent(watched, generation, key).catch(
+				(err) => {
+					if (
+						this.isCurrentGeneration(generation) &&
+						this.watchedFundings.get(key) === watched
+					)
+						this.emitError(err);
+				}
+			);
+		};
+		try {
+			await this.readFinalFundingDepth(
+				key,
+				watched,
+				generation,
+				tipObservation,
+				current,
+				startSpendScan,
+				finish
+			);
+		} finally {
+			finish?.();
+			await spendScan;
+		}
+	}
+	private async readFinalFundingDepth(
+		key: string,
+		watched: IWatchedFunding,
+		generation: number,
+		tipObservation: number,
+		current: () => boolean,
+		startSpendScan: () => void,
+		finish?: () => void
+	): Promise<void> {
+		let coins;
+		try {
+			if (!this.backend.listUnspent)
+				throw new Error('Final funding requires an unspent output lookup');
+			coins = await this.backend.listUnspent(watched.scriptHash);
+		} catch (error) {
+			finish?.();
+			if (!current()) return;
+			this.channelManager.suspendAssetSpliceFunding?.(
+				watched.channelId.toString('hex'),
+				watched.txid
+			);
+			this.loseFinalFunding(watched);
+			throw error;
+		}
+		if (!current()) return;
+		const funding = coins.find(
+			(coin) =>
+				coin.txid === watched.txid &&
+				coin.outputIndex === watched.outputIndex &&
+				coin.valueSat === watched.finalFundingValueSat
+		);
+		if (
+			!funding?.height ||
+			funding.height < 1 ||
+			this.currentBlockHeight - funding.height + 1 < watched.minimumDepth
+		) {
+			finish?.();
+			// Before the reads below: another watch can report a confirmed close
+			// meanwhile, and the manager clears one while this depth stands.
+			this.setFinalFundingDepth(watched, 0);
+		}
+		const id = watched.channelId.toString('hex');
+		if (funding) {
+			// This UTXO also supersedes any spend lookup still reading an older history.
+			const outpoint = watched.txid + ':' + watched.outputIndex;
+			this.recordScanCompleted(id, outpoint, this.beginSpendScan(id));
+		}
+		const splice = this.channelManager.hasAssetSpliceWatch?.(id, watched.txid);
+		if (splice && !funding) {
+			this.channelManager.observeFinalFunding?.(
+				id,
+				watched.txid,
+				undefined,
+				false
+			);
+			// A close can have a mature claim while the historical funding proof
+			// is still running. Each check retains its own observation ticket.
+			startSpendScan();
+		}
+		const asset =
+			!splice && this.channelManager.assetOpeningAnchor?.(id, watched.txid);
+		// A released conversion candidate (#2151 Step 5a, 2.3): the splice's
+		// height lookup, then the lock's observation; it keeps no splice watch.
+		const conversion =
+			!splice &&
+			!asset &&
+			!!this.channelManager.hasConversionLock?.(id, watched.txid);
+		// A close can spend the candidate while our host still verifies it:
+		// the spend scan starts before any await, as a splice's does (#2151
+		// Step 5a, v2.4 item 1).
+		if (conversion && !funding) startSpendScan();
+		if ((asset || splice || conversion) && this.tipGeneration === generation) {
+			let height = funding?.height;
+			let mempoolCandidate = height === 0 || height === -1;
+			if (height === undefined) {
+				// A valid funding transaction can be spent and still be deep enough for its proofs.
+				const history = await this.backend.getScriptHashHistory(
+					watched.scriptHash
+				);
+				if (!current()) return;
+				height = history.find((e) => e.txid === watched.txid)?.height;
+				if (splice && (height === 0 || height === -1)) {
+					// A mempool child can consume the candidate before listunspent sees either member.
+					const spends = [];
+					for (const row of history) {
+						if (row.txid === watched.txid) continue;
+						const raw = await this.getHistoryTransaction(row.txid, row.height);
+						if (!current()) return;
+						const spend = bitcoin.Transaction.fromBuffer(raw);
+						if (spend.getId() !== row.txid)
+							throw new Error(
+								'Wrong transaction in asset splice funding history'
+							);
+						if (
+							spend.ins.some(
+								(input) =>
+									input.index === watched.outputIndex &&
+									Buffer.from(input.hash).reverse().toString('hex') ===
+										watched.txid
+							)
+						)
+							spends.push(row.height);
+					}
+					mempoolCandidate =
+						spends.length === 1 && (spends[0] === 0 || spends[0] === -1);
+				}
+			}
+			const atDepth =
+				height !== undefined &&
+				height > 0 &&
+				this.currentBlockHeight - height + 1 >= watched.minimumDepth;
+			let observed: bitcoin.Transaction | undefined;
+			if (atDepth && asset && asset.missingWitnesses) {
+				const raw = await this.getHistoryTransaction(watched.txid, height!);
+				if (!current()) return;
+				observed = bitcoin.Transaction.fromBuffer(raw);
+			}
+			if (conversion) {
+				const prove = this.backend.getAssetSpliceInclusion;
+				const fresh = (): boolean =>
+					current() && tipObservation === this.tipObservation;
+				// The lock's observation, and the host's verify in it, run on the
+				// lock's per-entry chain: the watcher never waits on them, so a
+				// host that does not answer holds no check of any watch (#2151
+				// Step 5a, v2.4 item 1). Freshness is the observation's own.
+				void this.channelManager
+					.observeConversionFunding?.(
+						id,
+						watched.txid,
+						height,
+						prove
+							? (h): Promise<IAssetSpliceAnchor> =>
+									prove.call(this.backend, watched.txid, h)
+							: undefined,
+						fresh,
+						// The tip of this check, which the lock's guard compares
+						// (#2151 Step 5b, v1.1 item 1).
+						this.currentBlockHeight,
+						// Whether the candidate is still the live funding (#2383).
+						!!funding
+					)
+					?.catch((error: unknown): void => {
+						if (current()) this.emitError(error as Error);
+					});
+			} else if (splice) {
+				const prove = this.backend.getAssetSpliceInclusion;
+				if (prove) {
+					const fresh = (): boolean =>
+						current() && tipObservation === this.tipObservation;
+					try {
+						await this.channelManager.observeAssetSpliceFunding?.(
+							id,
+							watched.txid,
+							height,
+							(h, recovery): Promise<IAssetSpliceAnchor> =>
+								prove
+									.call(this.backend, watched.txid, h, recovery)
+									.then((anchor): IAssetSpliceAnchor => {
+										// An answer ends a run of unanswered reads (#2383).
+										watched.unansweredReads = undefined;
+										return anchor;
+									}),
+							fresh,
+							mempoolCandidate
+								? (parent, recovery): Promise<boolean> =>
+										this.proveMempoolSpliceParent(
+											watched.txid,
+											parent,
+											recovery,
+											fresh,
+											(): void => {
+												// An answer ends a run of unanswered reads (#2383).
+												watched.unansweredReads = undefined;
+											}
+										)
+								: undefined,
+							!!funding
+						);
+					} catch (error) {
+						finish?.();
+						// A read the server answered with an error is asked again
+						// at the next block, and reported only once it fails that
+						// many current checks in a row (#2383).
+						if (
+							current() &&
+							this.reportedSpliceFailure(watched, error, fresh())
+						)
+							this.emitError(error as Error);
+					}
+					if (!fresh()) return;
+				}
+			} else
+				this.channelManager.observeAssetOpeningAnchor?.(
+					id,
+					atDepth,
+					observed,
+					height !== undefined && height <= this.currentBlockHeight
+						? height
+						: undefined
+				);
+		}
+		const parent =
+			funding && this.channelManager.finalSpliceParent?.(id, watched.txid);
+		let parentAtDepth = false;
+		if (parent) {
+			const tx = bitcoin.Transaction.fromHex(parent.fundingTxHex);
+			try {
+				const history = await this.backend.getScriptHashHistory(
+					computeScriptHash(tx.outs[parent.fundingOutputIndex].script)
+				);
+				if (!current()) return;
+				const inclusion = history.find((v) => v.txid === tx.getId());
+				parentAtDepth =
+					this.tipGeneration === generation &&
+					!!inclusion &&
+					inclusion.height > 0 &&
+					this.currentBlockHeight - inclusion.height + 1 >=
+						watched.minimumDepth;
+			} catch (err) {
+				finish?.();
+				if (!current()) return;
+				this.loseFinalFunding(watched);
+				throw err;
+			}
+		}
+		this.channelManager.observeFinalFunding?.(
+			id,
+			watched.txid,
+			funding?.height,
+			parentAtDepth
+		);
+		this.setFinalFundingDepth(watched, funding?.height ?? 0);
+		if (!funding && !splice && !conversion)
+			await this.checkFundingSpent(watched, generation, key);
+	}
+
+	/**
+	 * Whether an asset splice check's failure is reported (#2383): a refusal
+	 * always, a read the server answered with an error only at the current
+	 * check that makes it fail that many in a row, once a row. A refusal and
+	 * an answered lookup end the row; a check that looks nothing up does not.
+	 */
+	private reportedSpliceFailure(
+		watched: IWatchedFunding,
+		error: unknown,
+		fresh: boolean
+	): boolean {
+		if (!isUnansweredRead(error)) {
+			watched.unansweredReads = undefined;
+			return true;
+		}
+		// Stale here only on a fault path: a throw in handleNewBlock before its
+		// funding loop leaves the tip moved with no new check of the watch.
+		if (!fresh) return false;
+		watched.unansweredReads = (watched.unansweredReads ?? 0) + 1;
+		return watched.unansweredReads === UNANSWERED_READS_REPORTED;
+	}
+
+	/**
+	 * A known mempool splice can hide its confirmed parent from listunspent.
+	 * `answered` is told when the parent's inclusion lookup answers (#2383).
+	 */
+	private async proveMempoolSpliceParent(
+		candidate: string,
+		parent: IFinalFundingReference,
+		recovery: IAssetSpliceInclusionRecovery,
+		current: () => boolean,
+		answered?: () => void
+	): Promise<boolean> {
+		const tx = bitcoin.Transaction.fromHex(parent.fundingTxHex);
+		const txid = tx.getId(),
+			index = parent.fundingOutputIndex;
+		const history = await this.backend.getScriptHashHistory(
+			computeScriptHash(tx.outs[index].script)
+		);
+		if (!current()) return false;
+		const parents = history.filter((row) => row.txid === txid);
+		const children = history.filter((row) => row.txid === candidate);
+		if (
+			parents.length !== 1 ||
+			children.length !== 1 ||
+			(children[0].height !== 0 && children[0].height !== -1)
+		)
+			return false;
+		const height = parents[0].height;
+		if (
+			!Number.isSafeInteger(height) ||
+			height <= 0 ||
+			height > this.currentBlockHeight
+		)
+			return false;
+		for (const row of history) {
+			if (row.txid === candidate || row.txid === txid) continue;
+			const raw = await this.getHistoryTransaction(row.txid, row.height);
+			if (!current()) return false;
+			const other = bitcoin.Transaction.fromBuffer(raw);
+			if (
+				other.getId() !== row.txid ||
+				other.ins.some((i) => i.index === index && i.hash.equals(tx.getHash()))
+			)
+				return false;
+		}
+		const proof = await this.backend.getAssetSpliceInclusion!(
+			txid,
+			height,
+			recovery
+		);
+		answered?.();
+		return (
+			current() &&
+			proof.txid === txid &&
+			/^[0-9a-f]{64}$/.test(proof.blockHash) &&
+			proof.confirmations === this.currentBlockHeight - height + 1
+		);
+	}
+
 	private async checkFundingConfirmation(
 		key: string,
 		// Defaults to the current generation for callers that ARE the start of
@@ -2107,7 +3969,10 @@ export class ChainWatcher extends EventEmitter {
 	): Promise<void> {
 		if (!this.isCurrentGeneration(generation)) return;
 		const watched = this.watchedFundings.get(key);
-		if (!watched || watched.confirmed) return;
+		if (!watched) return;
+		if (watched.finalFundingValueSat !== undefined)
+			return this.checkFinalFundingDepth(key, watched, generation);
+		if (watched.confirmed) return;
 		// Checks for one watch can overlap (a subscription callback, a block
 		// and the recheck timer all start them), and each one holds a history
 		// it fetched before its awaits. Whatever this scan concludes is only
@@ -2617,6 +4482,10 @@ export class ChainWatcher extends EventEmitter {
 		};
 		const outKey = `${outpoint.txid}:${outpoint.outputIndex}`;
 		const ticket = this.beginSpendScan(idHex);
+		// The tip this scan's reads begin at, with its ticket: a final
+		// watch's report carries whether it is still the tip (#2151 Step 6c2,
+		// v1.2 item 1).
+		const scanObservation = this.tipObservation;
 		const superseded = (): boolean =>
 			!this.isCurrentGeneration(generation) ||
 			this.watchedFundings.get(key) !== watched ||
@@ -2648,7 +4517,48 @@ export class ChainWatcher extends EventEmitter {
 		// for "this is a splice", so the channel gets marked closed on chain
 		// while it is very much alive. The leg vouches for the splice on behalf
 		// of every watch of the same outpoint.
-		const expectedSpender = this.expectedSpenderFor(watched);
+		let expectedSpender = this.expectedSpenderFor(watched);
+		// #2187 Step 6d (3.1 with v1.1 NIT-4): a spend of a final funding
+		// outpoint 6 deep, read at the tip this scan began at, ends the
+		// anchor groups of its commitments, once an outpoint a process: the
+		// expected spender, a successor, and a close whose claims hold no
+		// anchor claim of this node's (one that does ends them itself). A
+		// throw is reported once and tried again at the next block. True
+		// when the scan is superseded.
+		const endAnchorGroups = async (entry: {
+			txid: string;
+			height: number;
+		}): Promise<boolean> => {
+			const anchors = outKey + ':anchors';
+			if (superseded()) return true;
+			if (
+				watched.finalFundingValueSat === undefined ||
+				!this.channelManager.endAssetAnchorGroups ||
+				entry.height <= 0 ||
+				this.currentBlockHeight - entry.height < ASSET_FAIL_BACK_DEPTH ||
+				scanObservation !== this.tipObservation ||
+				this.observedFinalTimeouts.has(anchors)
+			)
+				return false;
+			try {
+				await this.channelManager.endAssetAnchorGroups(
+					idHex,
+					outKey,
+					(): Promise<Buffer> =>
+						this.getHistoryTransaction(entry.txid, entry.height)
+				);
+			} catch (err) {
+				if (superseded()) return true;
+				if (!this.anchorEndFaults.has(anchors)) {
+					this.anchorEndFaults.add(anchors);
+					this.emitError(err instanceof Error ? err : new Error(String(err)));
+				}
+				return false;
+			}
+			if (superseded()) return true;
+			this.observedFinalTimeouts.add(anchors);
+			return false;
+		};
 
 		for (const entry of history) {
 			if (entry.txid === outpoint.txid) continue;
@@ -2660,6 +4570,13 @@ export class ChainWatcher extends EventEmitter {
 				if (entry.height > 0 && entry.txid === watched.ignoreSpendTxid) {
 					ignoredSpend = { txid: entry.txid, height: entry.height };
 				}
+				// #2187 Step 6d (diff review NOTE-5): a final watch only, so a
+				// plain or overlay scan takes no new await here.
+				if (
+					watched.finalFundingValueSat !== undefined &&
+					(await endAnchorGroups(entry))
+				)
+					return;
 				continue;
 			}
 
@@ -2667,6 +4584,14 @@ export class ChainWatcher extends EventEmitter {
 			if (superseded()) return;
 			const spendingTx = bitcoin.Transaction.fromBuffer(rawTx);
 
+			// Bind the reported depth to the transaction before final wallet decisions.
+			if (
+				watched.finalFundingValueSat !== undefined &&
+				spendingTx.getId() !== entry.txid
+			)
+				throw new Error(
+					'Final funding history transaction does not match its txid'
+				);
 			// Verify this tx actually spends our funding output
 			const spendsOurs = spendingTx.ins.some((txIn) => {
 				const inputTxid = Buffer.from(txIn.hash).reverse().toString('hex');
@@ -2675,28 +4600,89 @@ export class ChainWatcher extends EventEmitter {
 				);
 			});
 			if (!spendsOurs) continue;
+			if (
+				watched.finalFundingValueSat !== undefined &&
+				(this.channelManager.isAssetSpliceSuccessor?.(
+					idHex,
+					entry.txid,
+					outKey
+				) ||
+					this.conversionSuccessor(
+						idHex,
+						spendingTx,
+						entry.height > 0 ? entry.height : 0
+					) ||
+					// Asked only when neither is the successor, so a giver's
+					// conversion-funded is still written (#2151 Step 5b, v1.1
+					// item 4).
+					this.lineageSuccessor(idHex, outpoint, entry.txid))
+			) {
+				// A known splice spends this outpoint without settling the channel.
+				// A sibling funding watch can still be recovering its closing payout.
+				expectedSpender = entry.txid;
+				// #2187 Step 6d (3.1): a successor ends the outpoint's groups.
+				if (await endAnchorGroups(entry)) return;
+				continue;
+			}
 
 			// Use 0 for mempool txs (Electrum returns height <= 0 for unconfirmed)
 			const height = entry.height > 0 ? entry.height : 0;
 			this.recordSpendVerdict(idHex, ticket);
 			this.recordScanCompleted(idHex, outKey, ticket);
-			this.channelManager.handleFundingSpent(
-				watched.channelId,
-				spendingTx,
-				height,
-				this.destinationScript,
-				this.getSweepFeeRatePerVbyte?.() ?? 10,
-				undefined,
-				undefined,
-				undefined,
-				// WHICH outpoint this spends is what the monitor records as its
-				// own durable ownership of the channel's spend verdict, and the
-				// only thing that lets a retraction be scoped correctly after a
-				// restart (issue #479). Last in the list because the arguments
-				// before it are a published API this must not renumber.
-				{ txid: outpoint.txid, outputIndex: outpoint.outputIndex }
-			);
+			// A final watch's scan always reads its own history, so whether
+			// its reads began at this tip is known here: the manager ends a
+			// released conversion at its parent's close only on a current
+			// report (#2151 Step 6c2, v1.2 item 1). The mark lives for this
+			// synchronous call only.
+			const finalWatch = watched.finalFundingValueSat !== undefined;
+			if (finalWatch)
+				markReportCurrent(
+					this.channelManager,
+					scanObservation === this.tipObservation
+				);
+			try {
+				this.channelManager.handleFundingSpent(
+					watched.channelId,
+					spendingTx,
+					height,
+					this.destinationScript,
+					this.getSweepFeeRatePerVbyte?.() ?? 10,
+					undefined,
+					undefined,
+					undefined,
+					// WHICH outpoint this spends is what the monitor records as its
+					// own durable ownership of the channel's spend verdict, and the
+					// only thing that lets a retraction be scoped correctly after a
+					// restart (issue #479). Last in the list because the arguments
+					// before it are a published API this must not renumber.
+					{ txid: outpoint.txid, outputIndex: outpoint.outputIndex }
+				);
+			} finally {
+				if (finalWatch) clearReportMark(this.channelManager);
+			}
 			this.emit('funding:spent', watched.channelId, spendingTx);
+			let anchored = false;
+			try {
+				if (
+					watched.finalFundingValueSat !== undefined &&
+					this.finalOutputClaims
+				) {
+					anchored = await this.claimFinalOutputs(
+						watched.channelId,
+						spendingTx,
+						height,
+						superseded,
+						watched.finalFundingValueSat
+					);
+				}
+			} finally {
+				// #2187 Step 6d (3.1): a close with no anchor claim of this
+				// node's (no output of its own, or a builder that throws) ends
+				// the outpoint's groups here, after the claims. A final watch
+				// only (diff review NOTE-5).
+				if (!anchored && watched.finalFundingValueSat !== undefined)
+					await endAnchorGroups(entry);
+			}
 			return;
 		}
 
@@ -2887,6 +4873,47 @@ export class ChainWatcher extends EventEmitter {
 	}
 
 	/**
+	 * The manager's conversion successor test (#2151 Step 4c1, 7.3), wrapped:
+	 * a throw counts as false, and the manager's handleFundingSpent guards
+	 * the same candidate again.
+	 */
+	private conversionSuccessor(
+		idHex: string,
+		spendingTx: bitcoin.Transaction,
+		height: number
+	): boolean {
+		try {
+			return !!this.channelManager.observeConversionSpend?.(
+				idHex,
+				spendingTx,
+				height
+			);
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * The manager's lineage test (#2151 Step 5b, section 1), wrapped: a throw
+	 * counts as false, and the manager's handleFundingSpent asks it again.
+	 */
+	private lineageSuccessor(
+		idHex: string,
+		spent: { txid: string; outputIndex: number },
+		spendingTxid: string
+	): boolean {
+		try {
+			return !!this.channelManager.fundingLineageSpend?.(
+				idHex,
+				{ txid: spent.txid, outputIndex: spent.outputIndex },
+				spendingTxid
+			);
+		} catch {
+			return false;
+		}
+	}
+
+	/**
 	 * Record that this scan reached the monitor, so scans that started before
 	 * it retire instead of overwriting what it saw.
 	 *
@@ -3027,6 +5054,10 @@ export class ChainWatcher extends EventEmitter {
 		}
 
 		watched.scanInFlight = true;
+		let scanEnded: () => void = (): void => undefined;
+		watched.scanSettled = new Promise<void>((resolve): void => {
+			scanEnded = resolve;
+		});
 		let retryAfterFailure = false;
 		try {
 			do {
@@ -3047,6 +5078,7 @@ export class ChainWatcher extends EventEmitter {
 		} finally {
 			watched.scanInFlight = false;
 			delete watched.activeScanSequence;
+			scanEnded();
 			if (retryAfterFailure) {
 				this.checkOutputSpend(key, generation).catch((err) => {
 					this.emitError(err);

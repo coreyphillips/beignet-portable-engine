@@ -12,8 +12,10 @@ import * as http from 'http';
 import * as fs from 'fs';
 import * as nodePath from 'path';
 import { randomBytes } from 'crypto';
+import { finalWalletBinding, provisionFinalConfig } from './final-wallet-init';
 import { generateMnemonic } from '../utils/helpers';
 import {
+	configPath,
 	loadConfig,
 	saveConfig,
 	resolveConfig,
@@ -24,23 +26,31 @@ import {
 } from './config';
 import { AUTH_OFF_WARNING, startDaemon } from './daemon';
 import { daemonOptions } from './daemon-options';
+import { extensionPathsFromEnv, loadExtensions } from './extension-loader';
 import { unpatchedNodeWarning } from '../utils/node-version';
 import { BeignetNode, defaultDataDirForMnemonic } from './beignet-node';
 import { BeignetError } from './errors';
 import {
 	OFFLINE_FORCE_CLOSE_DEFAULTS,
 	offlineForceCloseOptions,
-	runOfflineForceClose
+	runOfflineExportEarlierSignature,
+	runOfflineForceClose,
+	runOfflineImportEarlierSignature
 } from './offline-force-close';
 import { createConsoleLogger, noopLogger } from '../logger';
 import { Console } from 'console';
-import { performDbRestore } from './restore';
+import { performAssetChannelRestore, performDbRestore } from './restore';
 import { deriveBackupMacKey } from './backup-mac';
 import * as bip39 from 'bip39';
-import { InstanceLockError } from './instance-lock';
+import {
+	acquireInstanceLock,
+	releaseInstanceLock,
+	InstanceLockError
+} from './instance-lock';
 import { installProcessFaultHandlers } from './process-faults';
 import { ensurePrivateDir, writeFileAtomic } from './fs-utils';
 import type { ApiResponse, BeignetConfig } from './types';
+import type { IEarlierSignatureOperatorValues } from '../lightning/channel/earlier-signature';
 
 const args = process.argv.slice(2);
 const pretty = args.includes('--pretty');
@@ -315,6 +325,8 @@ async function main(): Promise<void> {
 			);
 		case 'watchtower':
 			return handleWatchtower();
+		case 'extensions':
+			return outputResult(await httpRequest('GET', '/extensions'));
 		case 'route':
 			return handleRoute();
 		case 'rebalance':
@@ -429,9 +441,124 @@ function mintApiTokenIfAbsent(config: BeignetConfig): string | undefined {
 }
 
 function handleInit(): void {
-	const config = loadConfig();
-	const network = parseFlag('--network') || config.network || 'mainnet';
+	const file = configPath();
+	ensurePrivateDir(nodePath.dirname(file));
+	const lock = file + '.init-lock';
+	acquireInstanceLock(lock);
+	try {
+		initializeConfig(file);
+	} finally {
+		releaseInstanceLock(lock);
+	}
+}
+
+function initializeConfig(file: string): void {
+	const requestedUpdates = hasFlag('--final-commitment-updates');
+	const requestedAssets = hasFlag('--dual-funded-assets');
+	const requestedSplice = hasFlag('--asset-splice');
+	const requestedRecovery = hasFlag('--asset-splice-recovery');
+	const requestedConversion = hasFlag('--asset-conversion');
+	const finalTaprootWallet =
+		requestedUpdates ||
+		requestedAssets ||
+		requestedSplice ||
+		requestedRecovery ||
+		requestedConversion ||
+		hasFlag('--final-taproot-wallet');
+	const pending = fs.lstatSync(
+		nodePath.join(nodePath.dirname(file), 'final-wallet-init.pending'),
+		{ throwIfNoEntry: false }
+	);
+	if (pending && !finalTaprootWallet)
+		throw new Error('A final wallet initialization is pending');
+	const config = loadConfig(finalTaprootWallet);
+	const updates = requestedUpdates || config.finalCommitmentUpdates === true;
+	const assets = requestedAssets || config.dualFundedAssets === true;
+	const assetSplice = requestedSplice || config.assetSplice === true;
+	const assetSpliceRecovery =
+		requestedRecovery || config.assetSpliceRecovery === true;
+	const assetConversion =
+		requestedConversion || config.assetConversion === true;
+	if (
+		finalTaprootWallet &&
+		[updates, assets, assetSplice, assetSpliceRecovery, assetConversion].filter(
+			Boolean
+		).length > 1
+	)
+		throw new BeignetError(
+			'INVALID_PARAMS',
+			'Select one final wallet enrollment mode'
+		);
+	const network =
+		parseFlag('--network') ||
+		(finalTaprootWallet ? process.env.BEIGNET_NETWORK : undefined) ||
+		config.network ||
+		'mainnet';
+	if (
+		finalTaprootWallet &&
+		(network !== 'regtest' ||
+			process.env.BEIGNET_MNEMONIC ||
+			(config.mnemonic !== undefined &&
+				(config.finalTaprootWallet !== true ||
+					(updates && config.finalCommitmentUpdates !== true) ||
+					(assets && config.dualFundedAssets !== true) ||
+					(assetSplice && config.assetSplice !== true) ||
+					(assetSpliceRecovery && config.assetSpliceRecovery !== true) ||
+					(assetConversion && config.assetConversion !== true) ||
+					typeof config.mnemonic !== 'string' ||
+					!bip39.validateMnemonic(config.mnemonic))) ||
+			(config.finalTaprootWallet === true && !config.mnemonic))
+	)
+		throw new BeignetError(
+			'INVALID_PARAMS',
+			'Final wallet initialization requires a new regtest mnemonic'
+		);
 	const alias = parseFlag('--alias') || config.alias;
+
+	if (finalTaprootWallet) {
+		let apiToken: string | undefined;
+		const enrolled = provisionFinalConfig(
+			file,
+			config,
+			defaultDataDirForMnemonic,
+			(mnemonic, dataDir): BeignetConfig => {
+				const complete: BeignetConfig = {
+					...config,
+					mnemonic,
+					dataDir,
+					network: 'regtest',
+					finalTaprootWallet: true,
+					...(updates && { finalCommitmentUpdates: true }),
+					...(assets && { dualFundedAssets: true }),
+					...(assetSplice && { assetSplice: true }),
+					...(assetSpliceRecovery && { assetSpliceRecovery: true }),
+					...(assetConversion && { assetConversion: true }),
+					...(alias ? { alias } : {})
+				};
+				apiToken = mintApiTokenIfAbsent(complete);
+				return complete;
+			},
+			updates,
+			assets,
+			assetSplice,
+			assetSpliceRecovery,
+			assetConversion
+		);
+		if (config.mnemonic) {
+			apiToken = mintApiTokenIfAbsent(enrolled);
+			if (apiToken) saveConfig(enrolled);
+		}
+		output({
+			ok: true,
+			result: {
+				message: config.mnemonic ? 'Config already exists' : 'Initialized',
+				network,
+				...(!config.mnemonic ? { mnemonic: enrolled.mnemonic } : {}),
+				...(apiToken ? { apiToken, note: API_TOKEN_NOTE } : {})
+			}
+		});
+		return;
+	}
 
 	if (config.mnemonic) {
 		// A config an older release wrote has a mnemonic and no token: it gets
@@ -571,9 +698,33 @@ async function handleStart(): Promise<void> {
 	const isDaemon = hasFlag('--daemon');
 
 	try {
-		const { stop, logger } = await startDaemon(
-			daemonOptions(config, daemonPort)
-		);
+		// Host extensions (docs/EXTENSIONS.md) are named only here, by the
+		// flag or the environment of the process that starts the daemon:
+		// never by config.json, which an API caller can reach.
+		// A flag with nothing after it names no file. Starting without the
+		// extension the operator meant would hide that, so it is refused.
+		if (filteredArgs[filteredArgs.length - 1] === '--extension') {
+			throw new BeignetError(
+				'INVALID_PARAMS',
+				'--extension needs the absolute path of a module'
+			);
+		}
+		const extensionFiles = [
+			...parseRepeatedFlag('--extension'),
+			...extensionPathsFromEnv(process.env.BEIGNET_EXTENSIONS)
+		];
+		// Without a network the start is refused below, for that reason.
+		const extensions =
+			extensionFiles.length > 0 && config.network
+				? await loadExtensions(extensionFiles, {
+						network: config.network,
+						env: process.env
+				  })
+				: undefined;
+		const { stop, logger } = await startDaemon({
+			...daemonOptions(config, daemonPort),
+			...(extensions ? { extensions } : {})
+		});
 
 		// No credential at all (issue #1005): the daemon logs this at warn
 		// level, which the default silent log level swallows, so the CLI says
@@ -996,6 +1147,38 @@ async function handleChannel(): Promise<void> {
 					channelId: filteredArgs[2]
 				})
 			);
+		case 'export-earlier-signature':
+			return handleExportEarlierSignature();
+		case 'import-earlier-signature':
+			return handleImportEarlierSignature();
+		case 'conversion-start':
+			// #2151 E1: it answers once the terms are sent.
+			return outputResult(
+				await httpRequest('POST', '/channel/conversion-start', {
+					channelId: filteredArgs[2],
+					reference: filteredArgs[3]
+				})
+			);
+		case 'conversion-cancel': {
+			// #2151 Step 6c1: without the flag the node's estimate is used.
+			const rate = parseFlag('--sats-per-vbyte');
+			return outputResult(
+				await httpRequest('POST', '/channel/conversion-cancel', {
+					channelId: filteredArgs[2],
+					...(rate !== undefined && { satsPerVbyte: Number(rate) })
+				})
+			);
+		}
+		case 'conversion-bump': {
+			// #2151 Step 6d: without the flag the node's estimate is used.
+			const rate = parseFlag('--sats-per-vbyte');
+			return outputResult(
+				await httpRequest('POST', '/channel/conversion-bump', {
+					channelId: filteredArgs[2],
+					...(rate !== undefined && { satsPerVbyte: Number(rate) })
+				})
+			);
+		}
 		case 'list':
 			return outputResult(await httpRequest('GET', '/channels'));
 		case 'get':
@@ -1019,7 +1202,8 @@ async function handleChannel(): Promise<void> {
 			// the global ones or `open-v2 <pubkey> <sats> --request-funds n`
 			// reads the flag token as the feerate (the issue #534 bug class).
 			const pos = positionalArgs(
-				new Set(['--request-funds', '--blockheight', '--max-lease-rates'])
+				new Set(['--request-funds', '--blockheight', '--max-lease-rates']),
+				new Set(['--final-taproot', '--dual-funded-assets'])
 			);
 			const requestFundsArg = parseFlag('--request-funds');
 			const maxLeaseRatesArg = parseFlag('--max-lease-rates');
@@ -1089,6 +1273,10 @@ async function handleChannel(): Promise<void> {
 			return outputResult(
 				await httpRequest('POST', '/channel/open-v2', {
 					pubkey: pos[2],
+					...(hasFlag('--dual-funded-assets')
+						? { dualFundedAssets: true }
+						: {}),
+					...(hasFlag('--final-taproot') ? { finalTaproot: true } : {}),
 					amountSats: parseInt(pos[3], 10),
 					fundingFeeratePerkw: pos[4] ? parseInt(pos[4], 10) : undefined,
 					requestFunds,
@@ -1113,6 +1301,16 @@ async function handleChannel(): Promise<void> {
 					feeratePerkw: parseInt(filteredArgs[4], 10)
 				})
 			);
+		case 'asset-splice': {
+			const pos = positionalArgs();
+			return outputResult(
+				await httpRequest('POST', '/channel/asset-splice', {
+					channelId: pos[2],
+					fundingFeeratePerkw: Number(pos[3]),
+					minimumDepth: Number(pos[4])
+				})
+			);
+		}
 		case 'splice-in':
 			return outputResult(
 				await httpRequest('POST', '/channel/splice-in', {
@@ -1309,7 +1507,7 @@ async function handleChannel(): Promise<void> {
 				error: {
 					code: 'UNKNOWN_COMMAND',
 					message:
-						'Usage: beignet channel [open|open-zeroconf|open-v2|open-and-wait|connect-and-open|close|forceclose|rebroadcast-close|funding-quote|splice-quote|splice-in|splice-out|send-quote|send|send-status|send-list|send-abort|ensure-minimum|update-policy|update-commitment-feerate|policy|diagnostics|health|suggestions|wait-ready|ready|list|get]'
+						'Usage: beignet channel [open|open-zeroconf|open-v2|open-and-wait|connect-and-open|close|forceclose|rebroadcast-close|export-earlier-signature|import-earlier-signature|funding-quote|splice-quote|asset-splice|splice-in|splice-out|send-quote|send|send-status|send-list|send-abort|ensure-minimum|update-policy|update-commitment-feerate|policy|diagnostics|health|suggestions|wait-ready|ready|list|get]'
 				}
 			});
 			process.exitCode = 1;
@@ -1407,6 +1605,195 @@ async function handleOfflineForceClose(): Promise<void> {
 	}
 	// A wallet socket left half open must not keep a one-shot command alive.
 	setTimeout(() => process.exit(), 5_000).unref();
+}
+
+/**
+ * Run `run` on a node booted offline as `channel forceclose --offline` boots
+ * it (offlineForceCloseOptions: no peers, no reconnect, no gossip, the
+ * daemon's instance lock), then shut it down. Prints its own failures and
+ * answers undefined for them.
+ */
+async function withOfflineNode<T>(
+	run: (
+		node: BeignetNode,
+		lastBroadcastError: () => string | undefined
+	) => Promise<ApiResponse<T>>
+): Promise<ApiResponse<T> | undefined> {
+	restrictUmask();
+	const networkFlag = parseFlag('--network');
+	const config = resolveConfig(
+		networkFlag ? { network: networkFlag as BeignetConfig['network'] } : {}
+	);
+	if (!config.mnemonic) {
+		output({
+			ok: false,
+			error: {
+				code: 'NO_MNEMONIC',
+				message:
+					'No mnemonic found. Run "beignet init" first or set BEIGNET_MNEMONIC.'
+			}
+		});
+		process.exitCode = 1;
+		return undefined;
+	}
+	// One JSON line on stdout, as the offline force close keeps it.
+	const stderrConsole = new Console({
+		stdout: process.stderr,
+		stderr: process.stderr
+	});
+	console.log = stderrConsole.log.bind(stderrConsole);
+	console.info = stderrConsole.info.bind(stderrConsole);
+	console.debug = stderrConsole.debug.bind(stderrConsole);
+	const logger =
+		config.logLevel && config.logLevel !== 'silent'
+			? createConsoleLogger(config.logLevel, stderrConsole)
+			: noopLogger;
+	let node: BeignetNode | undefined;
+	try {
+		node = await BeignetNode.create(offlineForceCloseOptions(config, logger));
+		let lastBroadcastError: string | undefined;
+		node.on('node:error', (e) => {
+			if (e.code === 'BROADCAST_FAILED') lastBroadcastError = e.message;
+		});
+		return await run(node, () => lastBroadcastError);
+	} catch (err: unknown) {
+		const code = err instanceof BeignetError ? err.code : 'INTERNAL_ERROR';
+		const message = err instanceof Error ? err.message : String(err);
+		output({
+			ok: false,
+			error: {
+				code,
+				message:
+					code === 'INSTANCE_ALREADY_RUNNING'
+						? `A running daemon holds this wallet: drop --offline to run it through the daemon. ${message}`
+						: message
+			}
+		});
+		process.exitCode = 1;
+		return undefined;
+	} finally {
+		if (node) {
+			await node.gracefulShutdown(10_000).catch(() => node?.destroy());
+		}
+		// A wallet socket left half open must not keep a one-shot command alive.
+		setTimeout(() => process.exit(), 5_000).unref();
+	}
+}
+
+/**
+ * `channel export-earlier-signature <id> [--offline] [--out <file>]` (issue
+ * #2248, d): this node's cached signature over the peer's commitment, for a
+ * held peer's import. `--out` writes the export alone, the file the import
+ * reads; otherwise it is printed as the result.
+ */
+async function handleExportEarlierSignature(): Promise<void> {
+	const channelId = positionalArgs(
+		new Set(['--out', '--network']),
+		new Set(['--offline'])
+	)[2];
+	if (!channelId) {
+		output({
+			ok: false,
+			error: {
+				code: 'INVALID_PARAMS',
+				message:
+					'Usage: beignet channel export-earlier-signature <id> [--offline [--network N]] [--out <file>]'
+			}
+		});
+		process.exitCode = 1;
+		return;
+	}
+	const result = hasFlag('--offline')
+		? await withOfflineNode(async (node) =>
+				runOfflineExportEarlierSignature(node, channelId)
+		  )
+		: await httpRequest('POST', '/channel/export-earlier-signature', {
+				channelId
+		  });
+	if (!result) return;
+	const out = parseFlag('--out');
+	if (out && result.ok) {
+		try {
+			writeFileAtomic(out, `${JSON.stringify(result.result, null, 2)}\n`);
+		} catch (err: unknown) {
+			output({
+				ok: false,
+				error: {
+					code: 'INVALID_PARAMS',
+					message: `Cannot write the export file: ${(err as Error).message}`
+				}
+			});
+			process.exitCode = 1;
+			return;
+		}
+		return outputResult({ ok: true, result: { written: out } });
+	}
+	return outputResult(result);
+}
+
+/**
+ * `channel import-earlier-signature <id> <file> [--earlier-funding-sats <n>]
+ * [--local-offset-msat <n>] [--offline]` (issue #2248, d): read the peer's
+ * export from `<file>` and import it. The operator's values ride beside the
+ * file as flags, never in it.
+ */
+async function handleImportEarlierSignature(): Promise<void> {
+	const positional = positionalArgs(
+		new Set(['--earlier-funding-sats', '--local-offset-msat', '--network']),
+		new Set(['--offline'])
+	);
+	const [channelId, filePath] = [positional[2], positional[3]];
+	if (!channelId || !filePath) {
+		output({
+			ok: false,
+			error: {
+				code: 'INVALID_PARAMS',
+				message:
+					'Usage: beignet channel import-earlier-signature <id> <file> [--earlier-funding-sats <n>] [--local-offset-msat <n>] [--offline [--network N]]'
+			}
+		});
+		process.exitCode = 1;
+		return;
+	}
+	let file: unknown;
+	try {
+		file = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+	} catch (err: unknown) {
+		output({
+			ok: false,
+			error: {
+				code: 'INVALID_PARAMS',
+				message: `Cannot read the export file: ${(err as Error).message}`
+			}
+		});
+		process.exitCode = 1;
+		return;
+	}
+	// A whole decimal goes as a number; anything else as given, for the
+	// engine to refuse by name.
+	const sats = parseFlag('--earlier-funding-sats');
+	const offset = parseFlag('--local-offset-msat');
+	const values: Record<string, unknown> = {};
+	if (sats !== undefined)
+		values.earlierFundingSatoshis = /^\d+$/.test(sats) ? Number(sats) : sats;
+	if (offset !== undefined) values.localOffsetMsat = offset;
+	const operator = values as IEarlierSignatureOperatorValues;
+	if (!hasFlag('--offline')) {
+		return outputResult(
+			await httpRequest('POST', '/channel/import-earlier-signature', {
+				channelId,
+				file,
+				...operator
+			})
+		);
+	}
+	const result = await withOfflineNode((node, lastBroadcastError) =>
+		runOfflineImportEarlierSignature(node, channelId, file, operator, {
+			...OFFLINE_FORCE_CLOSE_DEFAULTS,
+			lastBroadcastError
+		})
+	);
+	if (result) outputResult(result);
 }
 
 /**
@@ -2932,7 +3319,8 @@ async function handleMessage(): Promise<void> {
 }
 
 async function handleBackup(): Promise<void> {
-	const sub = positionalArgs(undefined, new Set(['--overwrite']))[1];
+	const backupArgs = positionalArgs(undefined, new Set(['--overwrite']));
+	const sub = backupArgs[1];
 	if (sub === 'trigger') {
 		// On-demand encrypted database backup to the configured backupPath.
 		return outputResult(await httpRequest('POST', '/backup/trigger'));
@@ -2959,14 +3347,23 @@ async function handleBackup(): Promise<void> {
 			result: { written: true, path: destPath, channelCount }
 		});
 	}
-	// `beignet backup <destPath>`: legacy full-database copy.
-	if (!sub) {
+	const channelFrame = sub === 'asset-channel';
+	const destPath = channelFrame ? backupArgs[3] : sub;
+	const overwrite = hasFlag('--overwrite');
+	if (
+		!destPath ||
+		(channelFrame &&
+			(backupArgs.length !== 4 ||
+				!/^[0-9a-f]{64}$/.test(backupArgs[2]) ||
+				overwrite))
+	) {
 		output({
 			ok: false,
 			error: {
 				code: 'INVALID_PARAMS',
-				message:
-					'Usage: beignet backup <destPath> [--overwrite] | beignet backup scb [destPath] | beignet backup trigger'
+				message: channelFrame
+					? 'Usage: beignet backup asset-channel <channelId> <newFile>'
+					: 'Usage: beignet backup <destPath> [--overwrite] | beignet backup asset-channel <channelId> <newFile> | beignet backup scb [destPath] | beignet backup trigger'
 			}
 		});
 		process.exitCode = 1;
@@ -2975,8 +3372,9 @@ async function handleBackup(): Promise<void> {
 	return outputResult(
 		await httpRequest('POST', '/backup', {
 			// The daemon would resolve a relative path against its own cwd.
-			destPath: nodePath.resolve(sub),
-			...(hasFlag('--overwrite') ? { overwrite: true } : {})
+			destPath: nodePath.resolve(destPath),
+			...(channelFrame ? { channelId: backupArgs[2] } : {}),
+			...(overwrite ? { overwrite: true } : {})
 		})
 	);
 }
@@ -3021,10 +3419,13 @@ async function handleRecovery(): Promise<void> {
 		// Tier 2 result asks for a daemon restart. --unfenced is the labelled
 		// escape hatch for a capsule that names a guardian set whose
 		// guardians are gone: it cannot fence the previous writer.
+		// --omit-asset-channels restores without the asset channels the
+		// capsule holds, where the restore would otherwise be refused.
 		return outputResult(
 			await httpRequest('POST', '/recovery/restore-capsule', {
 				confirm: true,
-				...(hasFlag('--unfenced') ? { unfenced: true } : {})
+				...(hasFlag('--unfenced') ? { unfenced: true } : {}),
+				...(hasFlag('--omit-asset-channels') ? { omitAssetChannels: true } : {})
 			})
 		);
 	}
@@ -3129,20 +3530,30 @@ async function handleRestore(): Promise<void> {
 		return outputResult(await httpRequest('POST', '/restore/scb', { encoded }));
 	}
 
-	if (sub === 'db') {
-		// OFFLINE full-state restore: copies a database backup into place. The
-		// daemon must be stopped - the restore holds the same single-instance
-		// lock the daemon takes, so a live node is never overwritten.
-		const backupFile = positionalArgs(
+	if (sub === 'db' || sub === 'asset-channel') {
+		// Both offline operations hold the daemon's wallet lock through the restore.
+		const restoreArgs = positionalArgs(
 			undefined,
 			new Set(['--unauthenticated'])
-		)[2];
-		if (!backupFile) {
+		);
+		const channelId = sub === 'asset-channel' ? restoreArgs[2] : undefined;
+		const backupFile = restoreArgs[sub === 'asset-channel' ? 3 : 2];
+		if (
+			!backupFile ||
+			(sub === 'asset-channel' &&
+				(!channelId ||
+					!/^[0-9a-f]{64}$/.test(channelId) ||
+					restoreArgs.length !== 4 ||
+					hasFlag('--unauthenticated')))
+		) {
 			output({
 				ok: false,
 				error: {
 					code: 'INVALID_PARAMS',
-					message: 'Usage: beignet restore db <backupFile> [--unauthenticated]'
+					message:
+						sub === 'asset-channel'
+							? 'Usage: beignet restore asset-channel <channelId> <backupFile>'
+							: 'Usage: beignet restore db <backupFile> [--unauthenticated]'
 				}
 			});
 			process.exitCode = 1;
@@ -3187,8 +3598,36 @@ async function handleRestore(): Promise<void> {
 		const lockPath = nodePath.join(dataDir, `${network}.lock`);
 		try {
 			ensurePrivateDir(dataDir);
+			const macKey = deriveBackupMacKey(
+				bip39.mnemonicToSeedSync(config.mnemonic)
+			);
+			if (sub === 'asset-channel' && channelId) {
+				if (
+					network !== 'regtest' ||
+					!config.finalTaprootWallet ||
+					(!config.assetSplice &&
+						!config.assetSpliceRecovery &&
+						!config.assetConversion)
+				)
+					throw new Error(
+						'Asset channel repair requires the enrolled regtest splice wallet'
+					);
+				const result = await performAssetChannelRestore(
+					backupFile,
+					dbPath,
+					lockPath,
+					finalWalletBinding(
+						config.mnemonic,
+						config.assetConversion ? 6 : config.assetSpliceRecovery ? 5 : 4
+					),
+					channelId,
+					macKey
+				);
+				output({ ok: true, result });
+				return;
+			}
 			const result = await performDbRestore(backupFile, dbPath, lockPath, {
-				macKey: deriveBackupMacKey(bip39.mnemonicToSeedSync(config.mnemonic)),
+				macKey,
 				allowUnauthenticated: hasFlag('--unauthenticated')
 			});
 			output({
@@ -3222,7 +3661,7 @@ async function handleRestore(): Promise<void> {
 		error: {
 			code: 'UNKNOWN_COMMAND',
 			message:
-				'Usage: beignet restore scb <file> | beignet restore db <backupFile>'
+				'Usage: beignet restore scb <file> | beignet restore db <backupFile> | beignet restore asset-channel <channelId> <backupFile>'
 		}
 	});
 	process.exitCode = 1;
@@ -3268,6 +3707,12 @@ Usage: beignet <command> [options]
 
 Setup:
   init [--network N] [--alias A]         Generate mnemonic, API token + config
+    [--final-taproot-wallet]             Enroll a fresh regtest type-80 wallet
+    [--final-commitment-updates]         Enroll a fresh regtest wallet for revocable commitments
+    [--dual-funded-assets]               Enroll a fresh regtest wallet for dual-funded asset opening
+    [--asset-splice]                     Enroll a fresh regtest wallet for asset channel splices
+    [--asset-splice-recovery]            Enroll a fresh regtest wallet for revocable asset payouts
+    [--asset-conversion]                 Enroll a fresh regtest wallet for plain and asset channels side by side
   start [flags]                          Start node daemon
   stop                                   Stop daemon
 
@@ -3337,6 +3782,9 @@ On-chain:
   backup <destPath> [--overwrite]        Create database backup, MAC in
                                          <destPath>.hmac (--overwrite to
                                          replace existing files)
+  backup asset-channel <channelId> <newFile>
+                                         Export an encrypted regtest channel frame
+                                         (any channel of a generation 6 wallet)
   backup trigger                         Run the configured scheduled backup now
   backup scb [destPath]                  Export encrypted static channel backup
   backup peer-retrieved                  Show newest SCB returned by a peer
@@ -3344,6 +3792,10 @@ On-chain:
   restore scb <file>                     Restore channels from an SCB (on-chain
                                          recovery only: peers force-close and
                                          funds are swept to the wallet)
+  restore asset-channel <channelId> <backupFile>
+                                         Repair a funded regtest channel on its
+                                         original device (an asset channel, or
+                                         any channel of a generation 6 wallet)
   restore db <backupFile> [--unauthenticated]
                                          Restore a database backup (full state;
                                          OFFLINE - stop the daemon first; needs
@@ -3367,6 +3819,8 @@ On-chain:
                                          --unfenced restores a capsule that names
                                          guardians WITHOUT fencing the old writer
                                          (guardian set gone; never for quorum)
+                                         --omit-asset-channels leaves the asset
+                                         channels the capsule holds out
   recovery capsule-guardians             The guardian set the best retrieved
                                          capsule names, credentials included, as
                                          config entries for recoveryGuardians
@@ -3406,7 +3860,7 @@ Channels:
   channel open <pubkey> <sats> [push] [--sats-per-vbyte N] [--max]
                                          Open channel (auto-funded)
   channel open-zeroconf <pk> <sats> [push]  Open zero-conf channel
-  channel open-v2 <pubkey> <sats> [feerate] [--request-funds <sats>] [--blockheight <n>] [--max-lease-rates '<json>']
+  channel open-v2 <pubkey> <sats> [feerate] [--final-taproot | --dual-funded-assets] [--request-funds <sats>] [--blockheight <n>] [--max-lease-rates '<json>']
                                          Open dual-funded v2 channel; the
                                          lease flags buy inbound liquidity
                                          (option_will_fund) at or under the
@@ -3435,11 +3889,40 @@ Channels:
                                          BEIGNET_MNEMONIC, waits for the
                                          broadcast, prints the commitment txid
   channel rebroadcast-close <id>         Rebroadcast recorded close tx
+  channel export-earlier-signature <id> [--offline] [--out <file>]
+                                         This node's signature over a held
+                                         peer's commitment, for its import.
+                                         Any commitment_signed this node
+                                         sends on the channel replaces it:
+                                         export with --offline, before the
+                                         node reconnects to that peer
+  channel import-earlier-signature <id> <file> [--earlier-funding-sats N]
+    [--local-offset-msat N] [--offline]  Import a peer's export onto a channel
+                                         held on a splice adopted before
+                                         0.47.1, opening its exit on the
+                                         earlier funding
+  channel conversion-start <id> <reference>
+                                         Start converting a generation 6 channel
+                                         to its other type under the host's
+                                         agreement <reference> (1 to 64 bytes in
+                                         hex); returns once the terms are sent
+  channel conversion-cancel <id> [--sats-per-vbyte N]
+                                         Cancel a released asset conversion by
+                                         double-spending this side's own input;
+                                         both sides go back to the channel's
+                                         old type once that is 6 blocks deep
+                                         (N at most 1000)
+  channel conversion-bump <id> [--sats-per-vbyte N]
+                                         Raise a released asset conversion's
+                                         fee with a child of this side's own
+                                         candidate output; fee payer only
+                                         (N at most 1000)
   channel funding-quote <pubkey> [satsPerVbyte]
                                          Peer-aware max open preview: v1 or
                                          v2 decided like openChannel would
   channel splice-quote <id> <in|out> <feerate>
                                          Quote a splice: fee + max amount
+  channel asset-splice <id> <feerate> <depth>   Start an agreed regtest asset splice
   channel splice-in <id> <sats> <feerate>   Add funds to channel
   channel splice-out <id> <sats> <feerate> [address]
                                          Withdraw funds from channel, to the
@@ -3581,6 +4064,10 @@ Watchtowers:
   watchtower list                        Per-tower session + backlog health
   watchtower add <pubkey@host:port>      Add an LND altruist watchtower
   watchtower remove <pubkey@host:port>   Remove a watchtower
+
+Extensions:
+  extensions                             Host extensions running in the daemon,
+                                         their state and the routes they serve
 
 BOLT 12 Offers:
   offer create <description> [amountSats]  Create reusable offer
@@ -3744,6 +4231,13 @@ Start flags:
                                          (default: off; env BEIGNET_RECOVERY_AUTO_APPLY;
                                          BEIGNET_RECOVERY_AUTO_APPLY_SETTLE_MS and
                                          _MAX_WAIT_MS bound the wait for replicas)
+  --extension <path>                     Run a host extension inside the daemon: the
+                                         absolute path of a module that exports
+                                         beignetExtension, owned by this user or
+                                         root and writable by no one else. It runs
+                                         with the wallet's keys (repeatable; env
+                                         BEIGNET_EXTENSIONS, comma list; never read
+                                         from config.json; docs/EXTENSIONS.md)
 
 Pay-retry flags:
   --max-retries <N>                      Max retry attempts (default: 3)

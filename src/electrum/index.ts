@@ -1,4 +1,9 @@
-import { Block } from 'bitcoinjs-lib';
+import {
+	Block,
+	Transaction,
+	crypto as bitcoinCrypto,
+	script as bitcoinScript
+} from 'bitcoinjs-lib';
 import * as electrum from 'rn-electrum-client/helpers';
 
 import type {
@@ -14,6 +19,7 @@ import type {
 	IGetTransactions,
 	IGetTransactionsFromInputs,
 	IGetUtxosResponse,
+	ICoinbaseVin,
 	IHeader,
 	INewBlock,
 	IPeerData,
@@ -22,6 +28,8 @@ import type {
 	ITransaction,
 	ITxHash,
 	IUtxo,
+	IVin,
+	IVout,
 	Net,
 	TAddressTypeContent,
 	TConnectToElectrumRes,
@@ -29,6 +37,7 @@ import type {
 	TOnMessage,
 	TServer,
 	TSubscribedReceive,
+	TTxDetails,
 	TTxResponse,
 	TTxResult,
 	TUnspentAddressScriptHashData,
@@ -39,6 +48,7 @@ import { EElectrumNetworks, EScanningStrategy } from '../types';
 import type { Network } from '../network';
 import { toElectrumNetwork } from '../network';
 import type { Result } from '../utils';
+import { EWalletErrorCode } from '../utils/errors';
 import {
 	btcPerKbToSatPerVbyte,
 	err,
@@ -62,11 +72,36 @@ import {
 	POLLING_INTERVAL
 } from '../shapes';
 
+function requireTransactionBatch(response: IGetTransactions): void {
+	if (!response.error) return;
+	// The client puts a string, native Error or JSON-RPC error object in a failed batch.
+	const cause: unknown = response.data;
+	if (typeof cause === 'string' || cause instanceof Error)
+		throw err(cause).error;
+	const message = (cause as { message?: unknown } | null)?.message;
+	throw err(
+		EWalletErrorCode.UNSPECIFIED,
+		typeof message === 'string'
+			? message
+			: 'Electrum transaction request failed',
+		cause
+	).error;
+}
+
 /** Answer of every subscribe refused because the instance has disconnected. */
 const DISCONNECTED_ERROR = 'Electrum instance is disconnected.';
 
 /** Answer of every call that needs a server, for a wallet created offline. */
 const OFFLINE_ERROR = 'The wallet was created with remainOffline.';
+
+/** A script in the ASM form bitcoind prints, or '' for one it cannot read. */
+const bitcoinScriptAsm = (script: Buffer): string => {
+	try {
+		return bitcoinScript.toASM(script);
+	} catch {
+		return '';
+	}
+};
 
 /**
  * The constructor and connectToElectrum both accept one server or a list of
@@ -212,6 +247,9 @@ type THeaderRouter = {
 	/** The notification payload this dispatcher last accepted, compared by
 	 *  identity to swallow a duplicate registration: see the dispatch. */
 	lastDispatched: unknown;
+	/** The last notification whose header parsed. A malformed one reaches no
+	 *  wallet, so it replaces nothing. */
+	lastNotified: IHeader | null;
 };
 
 /**
@@ -343,6 +381,7 @@ function getHeaderRouter(network: EElectrumNetworks): THeaderRouter {
 			last: null,
 			seq: 0,
 			lastDispatched: null,
+			lastNotified: null,
 			dispatch: async (data: INewBlock[]): Promise<void> => {
 				// One notification, dispatched once, however many times the
 				// client holds this dispatcher.
@@ -575,6 +614,15 @@ export class Electrum {
 	// helpers silently dial a peer when disconnect() has cleared the client.
 	// Check again between batches, which yield while a wallet can stop.
 	private _disconnected = false;
+	/**
+	 * The servers found to answer a transaction only in raw form, by peer key.
+	 * electrs-esplora refuses `blockchain.transaction.get` with `verbose: true`
+	 * ("verbose transactions are currently unsupported"). A server lands here
+	 * once it refused a verbose lookup and then answered the same transaction
+	 * raw; from then on it is asked for raw transactions at once, and each one
+	 * is decoded here into the verbose shape the callers read.
+	 */
+	private _rawOnlyServers = new Set<string>();
 	/** The last status of each script hash disconnect(), or the rollback of a
 	 *  failed subscribe, withdrew this instance from. Withdrawing the last
 	 *  subscriber deletes the router's own record, so without this an explicit
@@ -594,6 +642,10 @@ export class Electrum {
 	 *  header that arrives too far away to be compared is read as a rollback
 	 *  rather than as growth: see applyHeader. */
 	private _tipUnverified = false;
+	/** A rollback header not handed to onReceive yet: see noteRollback. */
+	private _rollbackUnheard: INewBlock[] | null = null;
+	/** Hash of the header last handed to onReceive. */
+	private _handedOn = '';
 	/** Whether the next block runs a full wallet refresh rather than the
 	 *  unconfirmed check alone. Owed from construction and after every connect,
 	 *  because a subscribe that first hears a status has nothing to compare it
@@ -610,7 +662,9 @@ export class Electrum {
 	public network: Network;
 	public electrumNetwork: EElectrumNetworks;
 	public connectedToElectrum: boolean;
-	public onReceive?: (data: unknown) => void;
+	/** `rollback` marks a header that replaced the wallet's tip. A listener
+	 *  still below that tip cannot tell from the height. */
+	public onReceive?: (data: unknown, rollback?: boolean) => void;
 	public batchLimit: number;
 	public batchDelay: number;
 
@@ -632,7 +686,7 @@ export class Electrum {
 		servers?: TServer | TServer[];
 		batchLimit?: number;
 		batchDelay?: number;
-		onReceive?: (data: unknown) => void;
+		onReceive?: (data: unknown, rollback?: boolean) => void;
 		/** False leaves the poll to an explicit startConnectionPolling(). */
 		pollConnection?: boolean;
 	}) {
@@ -1845,9 +1899,12 @@ export class Electrum {
 	 * @return {Promise<Result<IGetTransactions>>}
 	 */
 	async getTransactions({
-		txHashes = []
+		txHashes = [],
+		rejectFailedBatches = false
 	}: {
 		txHashes: ITxHash[];
+		/** Return a batch RPC failure to callers requiring the requested transaction. */
+		rejectFailedBatches?: boolean;
 	}): Promise<Result<IGetTransactions>> {
 		try {
 			if (txHashes.length < 1) {
@@ -1862,30 +1919,29 @@ export class Electrum {
 
 			const result: ITransaction<IUtxo>[] = [];
 			const promises: Promise<IGetTransactions>[] = [];
+			// A server known to answer only raw is asked raw at once.
+			const server = this.peerKey();
+			const raw = !!server && this._rawOnlyServers.has(server);
 
 			// split payload in chunks of 10 transactions per-request
 			for (let i = 0; i < txHashes.length; i += this.batchLimit) {
 				if (i > 0) await sleep(this.batchDelay);
 				if (this._disconnected) return err(DISCONNECTED_ERROR);
 				const chunk = txHashes.slice(i, i + this.batchLimit);
-
-				const data = {
-					key: 'tx_hash',
-					data: chunk
-				};
-
-				promises.push(
-					electrum.getTransactions({
-						txHashes: data,
-						network: this.electrumNetwork
-					})
-				);
+				promises.push(this.requestTransactionBatch(chunk, raw));
 			}
 			const responses = await Promise.all(promises);
-			responses.forEach((response) => {
+			for (const response of responses) {
 				this.noteAnswer(response);
+				if (rejectFailedBatches) requireTransactionBatch(response);
 				if (!response.error) result.push(...response.data);
-			});
+			}
+			await this.settleTransactionAnswers(
+				result,
+				server,
+				raw,
+				rejectFailedBatches
+			);
 			return ok({
 				error: false,
 				id: 0,
@@ -1903,6 +1959,292 @@ export class Electrum {
 	 * @param {ITransaction<IUtxo>} txData
 	 * @returns {boolean}
 	 */
+	/** The server this process's client for our network is connected to, as a key; '' when there is none. */
+	private peerKey(): string {
+		const peer = electrum.getConnectedPeer(this.electrumNetwork);
+		return peer?.host ? `${peer.host}|${peer.protocol}|${peer.port}` : '';
+	}
+
+	/**
+	 * Asks for one batch of transactions: in verbose form, or in raw form from
+	 * a server known to answer only that. A raw answer carries the hex as its
+	 * `result` until settleTransactionAnswers decodes it.
+	 */
+	private async requestTransactionBatch(
+		items: ITxHash[],
+		raw: boolean
+	): Promise<IGetTransactions> {
+		if (!raw) {
+			return electrum.getTransactions({
+				txHashes: { key: 'tx_hash', data: items },
+				network: this.electrumNetwork
+			});
+		}
+		const answer = (error: boolean, data: unknown): IGetTransactions =>
+			({
+				error,
+				id: 0,
+				method: 'getTransactions',
+				network: this.electrumNetwork,
+				data
+			}) as IGetTransactions;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			const client = await electrum.getClient({
+				network: this.electrumNetwork
+			});
+			const peer = client?.data;
+			if (
+				client?.error ||
+				!peer ||
+				typeof peer.blockchainTransaction_getBatch !== 'function'
+			) {
+				return answer(true, 'No Electrum client to ask for raw transactions.');
+			}
+			const timedOut = new Promise<'timeout'>((resolve) => {
+				timer = setTimeout(
+					() => resolve('timeout'),
+					Math.max(5000, items.length * 1000)
+				);
+			});
+			const data = await Promise.race([
+				peer.blockchainTransaction_getBatch(
+					{ key: 'tx_hash', data: items },
+					false
+				),
+				timedOut
+			]);
+			if (data === 'timeout') return answer(true, 'Timed Out.');
+			if (!Array.isArray(data)) return answer(true, data);
+			return answer(false, data);
+		} catch (e) {
+			return answer(true, e);
+		} finally {
+			if (timer) clearTimeout(timer);
+		}
+	}
+
+	/**
+	 * Settles what a server answered for a batch of transactions. A raw batch
+	 * is decoded entry by entry. In a verbose batch, an entry the server
+	 * refused that is not a miss (transactionExists, and not the answer of a
+	 * node without a txindex) is asked for again in raw form. When the server
+	 * answers raw what it refused verbose, it is a server that answers only
+	 * raw: it is remembered, and those entries are decoded. A server that
+	 * answers verbose lookups is never asked twice.
+	 */
+	private async settleTransactionAnswers(
+		entries: ITransaction<IUtxo>[],
+		server: string,
+		raw: boolean,
+		rejectFailedBatches = false
+	): Promise<void> {
+		if (raw) {
+			for (const entry of entries) {
+				const hex: unknown = entry.result;
+				if (typeof hex === 'string') await this.decodeRawEntry(entry, hex);
+			}
+			return;
+		}
+		const refused = entries.filter(
+			(entry) =>
+				!entry.result &&
+				!!entry.error &&
+				this.transactionExists(entry) &&
+				!this.transactionMissingWithoutTxindex(entry)
+		);
+		if (!refused.length || this._disconnected) return;
+		const retried = await this.requestTransactionBatch(
+			refused.map((entry) => entry.data),
+			true
+		);
+		if (rejectFailedBatches) requireTransactionBatch(retried);
+		if (retried.error || !Array.isArray(retried.data)) return;
+		const answers = new Map<string, ITransaction<IUtxo>>();
+		for (const entry of retried.data) {
+			const txid = entry?.data?.tx_hash;
+			if (typeof txid === 'string') answers.set(txid, entry);
+		}
+		const hexOf = (entry?: ITransaction<IUtxo>): string => {
+			const hex: unknown = entry?.result;
+			return typeof hex === 'string' ? hex : '';
+		};
+		// Only a server that answers raw what it refused verbose is known to
+		// answer only raw; raw errors alone say nothing about verbose lookups.
+		if (server && [...answers.values()].some((entry) => hexOf(entry))) {
+			this._rawOnlyServers.add(server);
+		}
+		for (const entry of refused) {
+			const answer = answers.get(entry.data.tx_hash);
+			const hex = hexOf(answer);
+			if (hex) {
+				await this.decodeRawEntry(entry, hex);
+			} else if (answer?.error) {
+				// The raw answer is the one that speaks of the transaction: a
+				// server that does not have it says so there.
+				entry.error = answer.error;
+			}
+		}
+	}
+
+	/**
+	 * Puts the verbose shape of a raw answer in its entry. One whose place in
+	 * the chain cannot be read is left as an answer that says nothing (an
+	 * error that is not a miss), so that no caller reads it as unconfirmed.
+	 */
+	private async decodeRawEntry(
+		entry: ITransaction<IUtxo>,
+		hex: string
+	): Promise<void> {
+		const details = await this.verboseFromRaw(hex, entry.data);
+		if (details) {
+			entry.result = details;
+			delete entry.error;
+			return;
+		}
+		delete (entry as { result?: unknown }).result;
+		entry.error = {
+			code: -32603,
+			message:
+				'The server answered this transaction only in raw form, and its place in the chain could not be read.'
+		};
+	}
+
+	/**
+	 * The verbose shape (as bitcoind's getrawtransaction gives it) of a raw
+	 * transaction: inputs, outputs with values in BTC, sizes, and, once its
+	 * height is read, its block hash, block time and confirmations. Undefined
+	 * when the hex does not parse or the height cannot be read.
+	 */
+	private async verboseFromRaw(
+		hex: string,
+		data: { tx_hash?: string; scriptHash?: string } | undefined
+	): Promise<TTxDetails | undefined> {
+		let tx: Transaction;
+		try {
+			tx = Transaction.fromHex(hex);
+		} catch {
+			return undefined;
+		}
+		const txid = tx.getId();
+		if (data?.tx_hash && data.tx_hash !== txid) return undefined;
+		const witness = (stack: Buffer[]): string[] =>
+			stack.map((item) => item.toString('hex'));
+		const vin: Array<IVin | ICoinbaseVin> = tx.isCoinbase()
+			? [
+					{
+						coinbase: tx.ins[0].script.toString('hex'),
+						sequence: tx.ins[0].sequence,
+						...(tx.ins[0].witness.length
+							? { txinwitness: witness(tx.ins[0].witness) }
+							: {})
+					}
+			  ]
+			: tx.ins.map((input) => ({
+					txid: Buffer.from(input.hash).reverse().toString('hex'),
+					vout: input.index,
+					scriptSig: {
+						asm: bitcoinScriptAsm(input.script),
+						hex: input.script.toString('hex')
+					},
+					txinwitness: witness(input.witness),
+					sequence: input.sequence
+			  }));
+		const vout: IVout[] = tx.outs.map((output, n) => {
+			let address: string | undefined;
+			try {
+				address = getAddressFromScriptPubKey(
+					output.script.toString('hex'),
+					this.network
+				);
+			} catch {
+				address = undefined;
+			}
+			return {
+				value: Number((Number(output.value) / 1e8).toFixed(8)),
+				n,
+				scriptPubKey: {
+					asm: bitcoinScriptAsm(output.script),
+					hex: output.script.toString('hex'),
+					...(address ? { address } : {})
+				}
+			};
+		});
+		const details: TTxDetails = {
+			txid,
+			hash: Buffer.from(tx.getHash(true)).reverse().toString('hex'),
+			hex,
+			size: tx.byteLength(),
+			vsize: tx.virtualSize(),
+			weight: tx.weight(),
+			version: tx.version,
+			locktime: tx.locktime,
+			vin,
+			vout
+		};
+		const height = await this.placeTransaction(
+			txid,
+			data?.scriptHash,
+			tx.outs.map((output) => output.script)
+		);
+		if (height === undefined) return undefined;
+		if (height > 0) {
+			const header = await electrum.getHeader({
+				height,
+				network: this.electrumNetwork
+			});
+			if (header?.error || typeof header?.data !== 'string') return undefined;
+			let block: Block;
+			try {
+				block = Block.fromHex(header.data);
+			} catch {
+				return undefined;
+			}
+			const tip = this.getBlockHeader()?.height ?? 0;
+			details.blockhash = block.getId();
+			details.blocktime = block.timestamp;
+			details.time = block.timestamp;
+			details.confirmations = Math.max(1, tip - height + 1);
+		}
+		return details;
+	}
+
+	/**
+	 * The height a transaction is at, read from the history of a script it
+	 * pays or that the caller named: 0 in the mempool, undefined when no
+	 * history this asks for lists it.
+	 */
+	private async placeTransaction(
+		txid: string,
+		scriptHash: string | undefined,
+		scripts: Buffer[]
+	): Promise<number | undefined> {
+		const candidates: string[] = [];
+		if (typeof scriptHash === 'string' && scriptHash)
+			candidates.push(scriptHash);
+		for (const script of scripts) {
+			const hash = Buffer.from(bitcoinCrypto.sha256(script))
+				.reverse()
+				.toString('hex');
+			if (!candidates.includes(hash)) candidates.push(hash);
+		}
+		for (const candidate of candidates.slice(0, 8)) {
+			if (this._disconnected) return undefined;
+			const response = await electrum.getAddressScriptHashesHistory({
+				scriptHashes: [candidate],
+				network: this.electrumNetwork
+			});
+			if (response?.error || !Array.isArray(response?.data)) continue;
+			for (const entry of response.data) {
+				const found = Array.isArray(entry?.result)
+					? (entry.result as TTxResult[]).find((item) => item?.tx_hash === txid)
+					: undefined;
+				if (found) return Math.max(0, Number(found.height) || 0);
+			}
+		}
+		return undefined;
+	}
+
 	public transactionExists(txData: ITransaction<IUtxo>): boolean {
 		if (
 			// @ts-ignore
@@ -2041,19 +2383,25 @@ export class Electrum {
 	}): Promise<Result<IGetTransactionsFromInputs>> {
 		try {
 			if (this._disconnected) return err(DISCONNECTED_ERROR);
-			const data = {
-				key: 'tx_hash',
-				data: txHashes
-			};
-			const response = await electrum.getTransactions({
-				txHashes: data,
-				network: this.electrumNetwork
-			});
+			const server = this.peerKey();
+			const raw = !!server && this._rawOnlyServers.has(server);
+			const response = await this.requestTransactionBatch(txHashes, raw);
 			if (response && !response.error) {
-				return ok(response);
+				await this.settleTransactionAnswers(
+					response.data as unknown as ITransaction<IUtxo>[],
+					server,
+					raw
+				);
+				return ok(response as unknown as IGetTransactionsFromInputs);
 			} else {
-				if (response?.error?.message) return err(response.error);
-				return err(response ?? 'Unable to get transactions from inputs.');
+				// The answer as the client gives it, as before: its error, or itself.
+				const failed = response as unknown as { error?: { message?: string } };
+				if (failed?.error?.message)
+					return err(failed.error as unknown as Error);
+				return err(
+					(response as unknown as Error) ??
+						'Unable to get transactions from inputs.'
+				);
 			}
 		} catch (e) {
 			return err(e);
@@ -2141,11 +2489,7 @@ export class Electrum {
 				reorgDetected = this.getPrevBlockHash(header.hex) !== storedHash;
 				// A block built on it is the same confirmation.
 				if (!reorgDetected) this._tipUnverified = false;
-			} else if (
-				reported &&
-				header.height === stored.height - 1 &&
-				this.getPrevBlockHash(stored.hex) === header.hash
-			) {
+			} else if (reported && this.isStoredTipParent(header)) {
 				// Exactly the stored tip's parent, on this very chain, and
 				// REPORTED rather than notified: the server is answering with
 				// the tip it currently holds, and after a failover that is
@@ -2204,6 +2548,10 @@ export class Electrum {
 		await this._wallet.updateHeader(header);
 		// The tip this doubt was about has been replaced.
 		this._tipUnverified = false;
+		// Ahead of the reconciliation and the refresh, which take as long as the
+		// server does: until a listener hears of the rollback it counts depths
+		// from a block the wallet no longer holds.
+		if (this._rollbackUnheard) this.handOn(header);
 		if (!reorgDetected) return ok('Header stored.');
 		const reconciled = await this._wallet.checkUnconfirmedTransactions(true);
 		if (reconciled.isErr()) return err(reconciled.error);
@@ -2233,26 +2581,67 @@ export class Electrum {
 		electrumNetwork: EElectrumNetworks
 	): Promise<Result<string>> {
 		const router = getHeaderRouter(electrumNetwork);
+		const lastHeard = router.last;
+		const lastNotified = router.lastNotified;
+		const data: INewBlock[] = [{ height: header.height, hex: header.hex }];
 		router.last = header;
 		router.seq++;
 		let failure = '';
-		for (const instance of [...router.handlers.keys()]) {
-			// Re-read rather than taken from the snapshot, as the dispatch does:
-			// an instance that withdrew while a wallet ahead of it was writing
-			// must not have a header applied to it after all.
-			if (!router.handlers.has(instance)) continue;
-			// Reported, so the caller keeps the restore owed and retries, which
-			// is what re-drives the reconciliation for every wallet here. One
-			// failing wallet must not stop the rest from being reconciled, and
-			// a wallet whose storage THROWS rather than answering an error must
-			// not either, which is what the catch is for.
-			try {
-				const applied = await instance.applyHeader(header, true);
-				if (applied.isErr()) failure = applied.error.message;
-			} catch (e) {
-				failure = e instanceof Error ? e.message : String(e);
-			}
-		}
+		// Concurrently, as the dispatch is: a wallet whose storage stalls must
+		// not keep the header, or the rollback in it, from the others.
+		await Promise.all(
+			[...router.handlers.keys()].map(async (instance) => {
+				// One ahead of it may have withdrawn it from its storage callback.
+				if (!router.handlers.has(instance)) return;
+				// Not for the first header of the process, which no listener has an
+				// older tip to compare with, nor for one applyHeader ignores.
+				if (
+					lastHeard &&
+					(instance._reorgOwed || !instance.isStoredTipParent(header))
+				) {
+					instance.noteRollback(header, data);
+				}
+				const rolledBack = instance._rollbackUnheard !== null;
+				// A wallet already on this block takes nothing from it.
+				const held = instance.getBlockHeader();
+				// Reported, so the caller keeps the restore owed and retries, which
+				// is what re-drives the reconciliation for every wallet here. One
+				// failing wallet must not stop the rest from being reconciled, and
+				// a wallet whose storage THROWS rather than answering an error must
+				// not either, which is what the catch is for.
+				try {
+					const applied = await instance.applyHeader(header, true);
+					if (applied.isErr()) failure = applied.error.message;
+				} catch (e) {
+					failure = e instanceof Error ? e.message : String(e);
+				}
+				// A tip other than the last one heard, taller or a rollback, was
+				// reached while the socket was down, and no notification will ever
+				// come for it: without one, this wallet does not refresh and nothing
+				// listening for blocks learns of it (a rollback already went out,
+				// from applyHeader). Not replayed once a notification was applied:
+				// that one did all of this.
+				//
+				// Only to a wallet that took it as its tip. One whose stored tip is
+				// built on it ignored it, as the answer of a server one block
+				// behind, and would read the replay as a notification that its tip
+				// was undone. An answer that is not taller is news only to a wallet
+				// it rolled back. None to a wallet that already held it, which the
+				// last header heard can be below: an answer one block behind is
+				// heard, and ignored.
+				if (
+					lastHeard &&
+					header.hash !== lastHeard.hash &&
+					router.lastNotified === lastNotified &&
+					router.handlers.has(instance) &&
+					!instance.isStoredTip(header.hash, held) &&
+					instance.isStoredTip(header.hash) &&
+					(header.height > lastHeard.height || rolledBack)
+				) {
+					instance.replayHeader(data);
+				}
+			})
+		);
 		return failure ? err(failure) : ok('Header applied.');
 	}
 
@@ -2261,48 +2650,168 @@ export class Electrum {
 	 * shared per-network header router rather than to the client directly, so
 	 * every subscribed instance is reached by the one handler the client keeps.
 	 */
-	private readonly _onNewBlock = async (data: INewBlock[]): Promise<void> => {
+	private readonly _onNewBlock = async (
+		data: INewBlock[],
+		/** Not a notification: see replayHeader. */
+		replayed = false
+	): Promise<void> => {
 		const hex = data[0].hex;
 		const hash = this.getBlockHashFromHex({ blockHex: hex });
 		const header: IHeader = { ...data[0], hash };
 		// Recorded for the instances this notification does not reach: one that
 		// subscribes later is answered "Already Subscribed." and carries no
 		// header of its own to reconcile against.
-		const router = getHeaderRouter(this.electrumNetwork);
-		router.last = header;
-		router.seq++;
+		if (!replayed) {
+			const router = getHeaderRouter(this.electrumNetwork);
+			router.last = header;
+			router.lastNotified = header;
+			router.seq++;
+		}
+		this.noteRollback(header, data);
 		// A failed reconciliation is owed inside applyHeader and retried by the
 		// next header, so there is nothing for a notification to report.
-		await this.applyHeader(header);
-		// The dispatch no longer runs the instances one at a time, so the
-		// withdrawal it used to honour by re-reading the map before each call
-		// is honoured here instead: disconnect() may have landed while the
-		// header write above was in flight, and a wallet that has stopped must
-		// not be refreshed or called back into. Checked after applyHeader, so a
-		// reconciliation this instance owes is still recorded in _reorgOwed.
-		if (this._disconnected) return;
-		// A coinbase coming of age changes no script's status, so no
-		// notification would bring it into the set.
-		if (
-			this._fullRefreshOwed ||
-			this._wallet.refreshFailed ||
-			this._wallet.coinbaseMatured
-		) {
-			this._fullRefreshOwed = false;
-			await refreshLiveWallet(this._wallet);
-		} else {
-			// Every script a refresh scans is subscribed, and a status change
-			// refreshes on its own, so a block that changed none of them only
-			// moves what is counted from the tip: the confirmations and reorgs of
-			// the transactions still observed. Fee estimates rode on the refresh.
-			void this._wallet.updateFeeEstimates();
-			if (Object.keys(this._wallet.getUnconfirmedTransactions()).length) {
-				await this._wallet.checkUnconfirmedTransactions();
+		try {
+			await this.applyHeader(header);
+			// The dispatch no longer runs the instances one at a time, so the
+			// withdrawal it used to honour by re-reading the map before each call
+			// is honoured here instead: disconnect() may have landed while the
+			// header write above was in flight, and a wallet that has stopped must
+			// not be refreshed or called back into. Checked after applyHeader, so a
+			// reconciliation this instance owes is still recorded in _reorgOwed.
+			if (this._disconnected) return;
+			// A coinbase coming of age changes no script's status, so no
+			// notification would bring it into the set.
+			if (
+				this._fullRefreshOwed ||
+				this._wallet.refreshFailed ||
+				this._wallet.coinbaseMatured
+			) {
+				this._fullRefreshOwed = false;
+				await refreshLiveWallet(this._wallet);
+			} else {
+				// Every script a refresh scans is subscribed, and a status change
+				// refreshes on its own, so a block that changed none of them only
+				// moves what is counted from the tip: the confirmations and reorgs of
+				// the transactions still observed. Fee estimates rode on the refresh.
+				void this._wallet.updateFeeEstimates();
+				if (Object.keys(this._wallet.getUnconfirmedTransactions()).length) {
+					await this._wallet.checkUnconfirmedTransactions();
+				}
 			}
+		} finally {
+			// Handed on only while this header is still the wallet's tip (issue
+			// #2228). The router does not wait for one header's handler before
+			// the next, so an earlier header whose wallet work ran longer
+			// finished last and stepped every listener's tip back below the
+			// block the wallet holds. An overtaken header is dropped, since the
+			// handler of the header that replaced it hands that one on. A
+			// rollback, to a lower or the same height, is the stored tip and
+			// goes through. By hash: a block replaced at its own height has the
+			// tip's height.
+			//
+			// In a finally, so a throw from the wallet's work (a storage write,
+			// a refresh, a transaction check) cannot silence the block feed a
+			// listener reads its deadlines from. A header write that threw has
+			// still replaced the in-memory tip (Wallet.updateHeader does that
+			// first), so that header is the tip by this rule. A stopped
+			// instance is not called back into either way.
+			this.handOn(header);
 		}
-		this.onReceive?.(data);
 		this.sendMessage(onMessageKeys.newBlock, data[0]);
 	};
+
+	/**
+	 * Gives a header to onReceive while it is still the wallet's tip, after a
+	 * rollback not heard yet. Once: a rollback goes out from applyHeader, and
+	 * its handler gets here again when the wallet work is done.
+	 */
+	private handOn({ height, hex, hash }: IHeader): void {
+		const rollback = this._rollbackUnheard;
+		if (this._disconnected || !this.isStoredTip(hash)) return;
+		if (hash === this._handedOn && !rollback) return;
+		this._rollbackUnheard = null;
+		this._handedOn = hash;
+		try {
+			// By content: the noted payload is not the one built here.
+			const isRollback = rollback?.[0].hex === hex;
+			if (rollback && !isRollback) this.onReceive?.(rollback, true);
+			this.onReceive?.([{ height, hex }], isRollback);
+		} catch {
+			// A listener's throw must not cost the wallet work still to come.
+		}
+	}
+
+	/**
+	 * Keeps a rollback, to a lower or the same height, until a header is handed
+	 * on. Called before the header is applied, while the tip it replaces is
+	 * still stored. One that a later header overtakes goes just before that
+	 * header: a listener reads a height at or below its tip as a replaced tip,
+	 * and would read the later header alone as growth. The lowest is kept,
+	 * since it replaced the most.
+	 */
+	private noteRollback(
+		header: IHeader,
+		data: INewBlock[],
+		stored = this.getBlockHeader()
+	): void {
+		if (
+			header.height <= stored.height &&
+			!this.isStoredTip(header.hash, stored) &&
+			(!this._rollbackUnheard ||
+				header.height <= this._rollbackUnheard[0].height)
+		) {
+			this._rollbackUnheard = data;
+		}
+	}
+
+	/**
+	 * Notes the rollback in a subscribe answer that a notification overtook.
+	 * `before` is the tip this wallet held when the subscribe went out. A
+	 * listener may still be below it, so a notification above the answer can
+	 * read as growth. That one has to follow the rollback, and is handed on
+	 * again when it already went out alone.
+	 */
+	private noteOvertakenRollback(header: IHeader, before: IHeader): void {
+		const tip = this.getBlockHeader();
+		if (tip.height <= header.height || this.isStoredTipParent(header, before)) {
+			return;
+		}
+		this.noteRollback(
+			header,
+			[{ height: header.height, hex: header.hex }],
+			before
+		);
+		if (this._rollbackUnheard) this.handOn(tip);
+	}
+
+	/**
+	 * Runs a header no notification will come for as if one had. The router
+	 * has recorded it already, and may have heard a newer one since: a replay
+	 * waits for this wallet's header write.
+	 */
+	private replayHeader(data: INewBlock[]): void {
+		// Nothing awaits it, and a failure is owed as a notification's is.
+		this._onNewBlock(data, true).catch(() => undefined);
+	}
+
+	/** Whether `header` is the block the stored tip was built on. */
+	private isStoredTipParent(
+		header: IHeader,
+		stored = this.getBlockHeader()
+	): boolean {
+		return (
+			header.height === stored.height - 1 &&
+			this.getPrevBlockHash(stored.hex) === header.hash
+		);
+	}
+
+	/**
+	 * Whether `hash` names the header this instance's wallet holds now. A
+	 * stored hex with no hash (older storage) is hashed, as applyHeader does.
+	 */
+	private isStoredTip(hash: string, stored = this.getBlockHeader()): boolean {
+		return (stored.hash || this.getBlockHashOf(stored.hex)) === hash;
+	}
 
 	/**
 	 * Subscribes to the current networks headers.
@@ -2377,6 +2886,8 @@ export class Electrum {
 		// behind another one, so the response below can be told apart from a
 		// header that overtook it: see THeaderRouter.seq.
 		let seenAt = router.seq;
+		/** Each wallet's tip at that moment, once a header has been heard. */
+		let tipsBefore = new Map<Electrum, IHeader>();
 		const run = async (): Promise<ISubscribeToHeader> => {
 			// Re-checked here, not only on the way in: this caller can sit
 			// queued behind another subscribe for as long as that one takes,
@@ -2392,6 +2903,14 @@ export class Electrum {
 				} as unknown as ISubscribeToHeader;
 			}
 			seenAt = router.seq;
+			if (router.last) {
+				tipsBefore = new Map(
+					[...router.handlers.keys()].map((instance) => [
+						instance,
+						instance.getBlockHeader()
+					])
+				);
+			}
 			return electrum.subscribeHeader({
 				network: electrumNetwork,
 				onReceive: router.dispatch
@@ -2491,22 +3010,17 @@ export class Electrum {
 		// happened.
 		if (router.seq !== seenAt) {
 			// The notification that overtook this response applied and owes its
-			// own reconciliation through _reorgOwed.
+			// own reconciliation through _reorgOwed. The client emits one that
+			// shares a socket read with the response before this await resumes, so
+			// a rollback in the response is noted here.
+			for (const [instance, before] of tipsBefore) {
+				if (router.handlers.has(instance)) {
+					instance.noteOvertakenRollback(header, before);
+				}
+			}
 			return { result: ok(this.getBlockHeader()), reconcileOwed: false };
 		}
-		const lastHeard = router.last;
 		const applied = await this.applyReportedHeader(header, electrumNetwork);
-		// A tip above the last one heard was found while the socket was down, and
-		// no notification will ever come for it: without one, no wallet here
-		// refreshes and nothing listening for blocks learns the height. Not
-		// replayed once a notification has replaced it, which did all of that.
-		if (
-			lastHeard &&
-			header.height > lastHeard.height &&
-			router.last === header
-		) {
-			void router.dispatch([{ height: header.height, hex }]);
-		}
 		// The restore reads this: a wallet left holding an unreconciled
 		// rollback has not been restored, whatever the subscription itself did.
 		// The header is stored either way, because applyHeader writes before it
@@ -3022,6 +3536,9 @@ export class Electrum {
 		// hashes it names belong to the shared router, so whichever instance is
 		// still polling this network is the one that discharges them.
 		this._restoreOwed = null;
+		// A rollback this instance stopped before handing on is old news to
+		// whatever it is handed to after a reconnect.
+		this._rollbackUnheard = null;
 		// Merged rather than replaced, so a second disconnect before the
 		// reconnect re-subscribed everything keeps what the first one saved.
 		const router = scriptHashRouters.get(this.electrumNetwork);

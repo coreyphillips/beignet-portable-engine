@@ -7,6 +7,14 @@ import type { IChainBackend } from './chain-watcher';
 import { ChainBackendUnavailableError } from './chain-watcher';
 import type { IFeeEstimator } from '../node/types';
 import type { Electrum } from '../../electrum';
+import {
+	AssetSpliceTipChangedError,
+	verifyAssetSpliceInclusion,
+	type IAssetSpliceInclusionRecovery
+} from './asset-splice-inclusion';
+import { unansweredRead } from './unanswered-read';
+import type { IAssetSpliceAnchor } from '../channel/asset-splice-lock';
+import * as bitcoin from 'bitcoinjs-lib';
 
 /** A get_merkle answer, in either the wrapped or the bare shape. */
 interface IMerkleAnswer {
@@ -21,6 +29,29 @@ function describeError(data: unknown): string {
 	return typeof message === 'string' ? message : String(data);
 }
 
+/** The block id an 80 byte header hex names, or undefined without one. */
+function headerHash(hex: unknown): string | undefined {
+	if (typeof hex !== 'string' || !hex) return undefined;
+	try {
+		return bitcoin.Block.fromHex(hex).getId();
+	} catch {
+		return undefined;
+	}
+}
+
+/** Whether the header `hex` names `hash` as its parent. */
+function buildsOn(hex: unknown, hash: string): boolean {
+	if (typeof hex !== 'string' || !hex) return false;
+	try {
+		const { prevHash } = bitcoin.Block.fromHex(hex);
+		return (
+			!!prevHash && Buffer.from(prevHash).reverse().toString('hex') === hash
+		);
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Wraps beignet's Electrum class to implement IChainBackend.
  *
@@ -29,7 +60,22 @@ function describeError(data: unknown): string {
  */
 export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	private electrum: Electrum;
-	private headerCallback: ((height: number) => void) | null = null;
+	private serverGeneration = 0;
+	private headerCallback: ((height: number, linked?: boolean) => void) | null =
+		null;
+	/**
+	 * The header last handed on, by hash, with the callback it went to. The
+	 * callback carries a height alone, and a watcher reads a height at or
+	 * below its tip as a replaced tip (it forgets every final funding's
+	 * confirmation), so the same block must not reach the same callback
+	 * twice: every resubscribe answers with the current tip (issue #2228).
+	 */
+	private lastForwarded: {
+		onNewBlock: (height: number) => void;
+		height: number;
+		hash: string;
+	} | null = null;
+	private readonly scopedCallbacks = new Set<() => void>();
 	/**
 	 * Tracked subscriptions, keyed by script hash. Multiple watchers can share
 	 * one script (a funding output gets a confirmation watch and a spend
@@ -55,8 +101,8 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	private _headerDelegates = new WeakMap<
 		Electrum,
 		{
-			delegate: (data: unknown) => void;
-			previous: ((data: unknown) => void) | undefined;
+			delegate: (data: unknown, rollback?: boolean) => void;
+			previous: ((data: unknown, rollback?: boolean) => void) | undefined;
 		}
 	>();
 	private _reconnectTimer: ReturnType<typeof setInterval> | null = null;
@@ -86,7 +132,15 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	/** Replace the underlying Electrum instance (used during failover) */
 	setElectrum(electrum: Electrum): void {
 		if (electrum !== this.electrum) {
+			this.serverGeneration++;
 			this._detachHeaderDelegate(this.electrum);
+			for (const [scriptHash, entry] of this.subscribedScriptHashes) {
+				this.electrum.removeScriptHashCallback({
+					scriptHash,
+					onReceive: entry.dispatcher
+				});
+				entry.dispatcher = this.scriptDispatcher(entry.callbacks);
+			}
 		}
 		this.electrum = electrum;
 		this._consecutiveFailures = 0;
@@ -157,6 +211,16 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 			}
 		}
 
+		// A swap claim can arrive during a disconnect, with no further
+		// script change before the next block. Wake scoped watches now.
+		for (const callback of [...this.scopedCallbacks]) {
+			try {
+				callback();
+			} catch {
+				// A failed listener cannot block other watches.
+			}
+		}
+
 		// Subscriptions only fire on FUTURE changes, so a confirmation/spend that
 		// landed while we were disconnected would be missed. Let the chain watcher
 		// re-scan now that the connection is back.
@@ -170,7 +234,7 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	}
 
 	async subscribeToHeaders(
-		onNewBlock: (height: number) => void
+		onNewBlock: (height: number, linked?: boolean) => void
 	): Promise<void> {
 		this.headerCallback = onNewBlock;
 
@@ -208,15 +272,25 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 		const installed = this._headerDelegates.get(electrum);
 		if (!installed || electrum.onReceive !== installed.delegate) {
 			const previousOnReceive = electrum.onReceive;
-			const delegate = (data: unknown): void => {
-				previousOnReceive?.(data);
+			const delegate = (data: unknown, rollback?: boolean): void => {
+				previousOnReceive?.(data, rollback);
 				// Electrum header subscription data arrives as an array with { height, hex }
 				if (
 					Array.isArray(data) &&
 					data.length > 0 &&
 					typeof data[0]?.height === 'number'
 				) {
-					this.notifyNewBlock(data[0].height);
+					if (this.headerCallback) {
+						const { height, hex } = data[0];
+						if (rollback)
+							this.forwardRollback(this.headerCallback, height, hex);
+						this.forwardHeader(
+							this.headerCallback,
+							height,
+							headerHash(hex),
+							hex
+						);
+					}
 				}
 			};
 			this._headerDelegates.set(electrum, {
@@ -226,10 +300,22 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 			electrum.onReceive = delegate;
 		}
 
-		// Initial height from subscription result:
-		const header = result.value;
+		// Initial height from subscription result, or rather the wallet's
+		// stored tip: a server one block behind (where a failover often lands)
+		// answers with the tip's parent, which the wallet ignores, and a
+		// notification that lands while the answer is applied replaces it.
+		// Handed on, either answer steps the watcher's tip back below the
+		// block the wallet holds (issue #2228). A stand-in with no stored
+		// header, or none with a hash, hands on the answer.
+		const stored = electrum.getBlockHeader?.();
+		const header = stored?.hash && stored.height ? stored : result.value;
 		if (header && header.height) {
-			onNewBlock(header.height);
+			this.forwardHeader(
+				onNewBlock,
+				header.height,
+				header.hash || undefined,
+				header.hex
+			);
 		}
 
 		// Auto-start reconnect monitor after successful header subscription
@@ -324,9 +410,52 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 	 * Call this from the Electrum onReceive callback when a new block arrives.
 	 */
 	notifyNewBlock(height: number): void {
+		// A height with no hash names no block, so whatever comes next is not
+		// a repeat of the header before it.
+		this.lastForwarded = null;
 		if (this.headerCallback) {
 			this.headerCallback(height);
 		}
+	}
+
+	/**
+	 * Hands a header to `onNewBlock` unless it is the block that callback was
+	 * handed last. A different block at the same height (a tip replaced at
+	 * its own height) has a different hash and goes through, so the watcher
+	 * still reads it as a replaced tip. A callback handed nothing yet (a
+	 * watcher started again, or another one) gets the tip, repeat or not.
+	 */
+	private forwardHeader(
+		onNewBlock: (height: number, linked?: boolean) => void,
+		height: number,
+		hash: string | undefined,
+		hex: unknown
+	): void {
+		const last = this.lastForwarded;
+		if (last?.onNewBlock === onNewBlock && last.hash === hash) return;
+		this.lastForwarded =
+			hash === undefined ? null : { onNewBlock, height, hash };
+		onNewBlock(
+			height,
+			last?.onNewBlock === onNewBlock && buildsOn(hex, last.hash)
+		);
+	}
+
+	/**
+	 * A callback that trails the wallet would read a rollback above its own
+	 * tip as growth. It is handed its own height again first, which it reads
+	 * as a replaced tip. Skipped when the rollback is built on that tip, which
+	 * is then still in the chain. Across a wider gap that cannot be told, and
+	 * a tip wrongly read as replaced only has its confirmations read again.
+	 */
+	private forwardRollback(
+		onNewBlock: (height: number) => void,
+		height: number,
+		hex: unknown
+	): void {
+		const last = this.lastForwarded;
+		if (last?.onNewBlock !== onNewBlock || last.height >= height) return;
+		if (!buildsOn(hex, last.hash)) onNewBlock(last.height);
 	}
 
 	/**
@@ -341,6 +470,9 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 			return false;
 		}
 		this.subscribedScriptHashes.delete(scriptHash);
+		for (const callback of entry.callbacks)
+			this.scopedCallbacks.delete(callback);
+		entry.callbacks.clear();
 		this.electrum.removeScriptHashCallback({
 			scriptHash,
 			onReceive: entry.dispatcher
@@ -373,6 +505,41 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 		});
 	}
 
+	/** A disposable subscription safe to share with a channel or another swap. */
+	async watchScriptHash(
+		scriptHash: string,
+		onChange: () => void
+	): Promise<() => void> {
+		const callback = (): void => onChange();
+		await this.subscribeToScriptHash(scriptHash, callback);
+		const entry = this.subscribedScriptHashes.get(scriptHash);
+		if (!entry?.callbacks.has(callback))
+			throw new Error('Script watch retired');
+		this.scopedCallbacks.add(callback);
+		return () => {
+			this.scopedCallbacks.delete(callback);
+			if (this.subscribedScriptHashes.get(scriptHash) !== entry) return;
+			entry.callbacks.delete(callback);
+			if (!entry.callbacks.size) this.unsubscribeScriptHash(scriptHash);
+		};
+	}
+
+	private scriptDispatcher(callbacks: Set<() => void>): () => void {
+		const generation = this.serverGeneration;
+		return (): void => {
+			// A delivery already in flight can outlive a server replacement.
+			if (generation !== this.serverGeneration) return;
+			// Snapshot: a callback may retire watches mid-dispatch.
+			for (const callback of [...callbacks]) {
+				try {
+					callback();
+				} catch {
+					// One watcher must not starve the rest.
+				}
+			}
+		};
+	}
+
 	async subscribeToScriptHash(
 		scriptHash: string,
 		onChange: () => void
@@ -381,19 +548,7 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 		let entry = this.subscribedScriptHashes.get(scriptHash);
 		if (!entry) {
 			const callbacks = new Set<() => void>();
-			entry = {
-				callbacks,
-				dispatcher: (): void => {
-					// Snapshot: a callback may retire watches mid-dispatch.
-					for (const callback of [...callbacks]) {
-						try {
-							callback();
-						} catch {
-							// One watcher must not starve the rest.
-						}
-					}
-				}
-			};
+			entry = { callbacks, dispatcher: this.scriptDispatcher(callbacks) };
 			this.subscribedScriptHashes.set(scriptHash, entry);
 		}
 		const hadCallback = entry.callbacks.has(onChange);
@@ -480,22 +635,31 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 		if (!this.electrum.connectedToElectrum) {
 			throw new Error('Electrum not connected');
 		}
-		const result = await this.withTimeout(
-			this.electrum.listUnspentAddressScriptHashes({
-				addresses: {
-					[scriptHash]: {
-						index: 0,
-						path: '',
-						address: '',
-						scriptHash,
-						publicKey: ''
-					}
-				},
-				// Callers read an empty list as "no such output".
-				rejectFailedEntries: true
-			}),
-			`listUnspent(${scriptHash.slice(0, 8)}...)`
-		);
+		const read = () =>
+			this.withTimeout(
+				this.electrum.listUnspentAddressScriptHashes({
+					addresses: {
+						[scriptHash]: {
+							index: 0,
+							path: '',
+							address: '',
+							scriptHash,
+							publicKey: ''
+						}
+					},
+					// Callers read an empty list as "no such output".
+					rejectFailedEntries: true
+				}),
+				`listUnspent(${scriptHash.slice(0, 8)}...)`
+			);
+		let result = await read();
+		for (
+			let attempt = 1;
+			attempt < 3 && result.isErr() && result.error.message === '"Timed Out."';
+			attempt++
+		) {
+			result = await read();
+		}
 		if (result.isErr()) {
 			throw new Error(`Failed to list unspent: ${result.error}`);
 		}
@@ -548,6 +712,59 @@ export class ElectrumBackend implements IChainBackend, IFeeEstimator {
 		throw new ChainBackendUnavailableError(
 			`No hex data for transaction ${txid}`
 		);
+	}
+
+	async getAssetSpliceInclusion(
+		txid: string,
+		height: number,
+		recovery?: IAssetSpliceInclusionRecovery
+	): Promise<IAssetSpliceAnchor> {
+		const source = this.electrum;
+		if (source.electrumNetwork !== 'bitcoinRegtest')
+			throw new Error('Asset splice inclusion requires a regtest backend');
+		const generation = this.serverGeneration;
+		const tip = { ...source.getBlockHeader() };
+		let active = true;
+		const assertCurrent = () => {
+			const current = source.getBlockHeader();
+			if (
+				!active ||
+				generation !== this.serverGeneration ||
+				source.electrumNetwork !== 'bitcoinRegtest' ||
+				current.height !== tip.height ||
+				current.hash !== tip.hash ||
+				current.hex !== tip.hex
+			)
+				throw new AssetSpliceTipChangedError();
+		};
+		try {
+			const result = await this.withTimeout(
+				verifyAssetSpliceInclusion(
+					txid,
+					height,
+					tip,
+					async (requested): Promise<string> => {
+						const answer = await source.getBlockHex({ height: requested });
+						// No answer: the chain is unavailable for this lookup (#2383).
+						if (answer.isErr())
+							throw unansweredRead(
+								new ChainBackendUnavailableError(
+									'Asset splice header unavailable'
+								)
+							);
+						return answer.value;
+					},
+					() => source.getTransactionMerkle({ tx_hash: txid, height }),
+					assertCurrent,
+					recovery
+				),
+				'getAssetSpliceInclusion'
+			);
+			assertCurrent();
+			return result;
+		} finally {
+			active = false;
+		}
 	}
 
 	async getTransactionMerkleProof(

@@ -9,6 +9,11 @@
 import type { IRoutingHintHop, Network } from '../invoice/types';
 import type { IBolt12Invoice } from '../offer/types';
 import type { IChannelConfig, ChannelState } from '../channel/types';
+import type { IConversionStatus } from '../channel/asset-opening-provider';
+import type {
+	IAuxiliaryChannelConfig,
+	IAuxiliaryPayment
+} from '../channel/auxiliary-funding';
 import type { ChannelErrorCode } from '../channel/channel-actions';
 import { CodedError } from '../../utils/errors';
 import type { IChannelBasepoints } from '../keys/derivation';
@@ -111,7 +116,131 @@ export interface IUtxoSelectionOpts {
 	allowTopUp?: boolean;
 }
 
+/** Limits new fee coins and identifies original pledged inputs for a replacement. */
+export interface IFeeBumpSelectionOpts {
+	/** Keep every HTLC output fixed and burn only bounded prepared wallet inputs. */
+	fixedOutputs?: boolean;
+	/** Stable channel and original HTLC outpoint identity across replacements. */
+	feeActionId?: string;
+	/** Optional stricter fixed-output action cap, also retained across retries. */
+	maxFeeSatoshis?: bigint;
+	excludeTxids?: readonly string[];
+	confirmedOnly?: boolean;
+	/** The height of the chain as the caller knows it: the clock a split that does not confirm is replaced by. */
+	blockHeight?: number;
+	/** The height by which the spend has to be confirmed, when it has one. */
+	deadlineHeight?: number;
+	replacementInputs?: readonly {
+		txid: string;
+		vout: number;
+		sequence: number;
+	}[];
+	/**
+	 * The id of the transaction whose fee inputs `replacementInputs` names.
+	 * A named input that the wallet no longer lists is kept only while the
+	 * wallet's server knows that transaction: one that was refused, or never
+	 * sent, spends nothing, so the input went elsewhere and leaves the
+	 * action.
+	 */
+	replacedTxid?: string;
+	/**
+	 * #2187 Step 6c3: the kept sponsor coins of the private splice profile
+	 * (Step 6c1). 'first' takes the smallest kept coin that pays alone, else
+	 * the fewest kept coins that pay together, the first such run in
+	 * ascending order of value (Step 6c4), else
+	 * selects as without it; 'never' takes no kept coin. Without it a fee bump
+	 * takes the kept coins after the free ones.
+	 */
+	sponsorCoins?: 'first' | 'never';
+}
+
+/**
+ * What the funding provider keeps for the chain spends of the private
+ * splice profile's channels (#2187 Step 6c1, section 3.1).
+ */
+export interface ISponsorCoinRule {
+	/** The outpoints the claims hold (`txid:vout`), frozen until their HTLC output is spent 6 deep. */
+	held: ReadonlySet<string>;
+	/** How many coins to keep for the spends with a deadline. */
+	spends: number;
+	/** The smallest coin kept or counted. */
+	coinSatoshis: bigint;
+}
+
+/**
+ * The fee wallet's readiness for the chain spends of the private splice
+ * profile's channels (#2187 Step 6c1, section 1.1).
+ */
+export interface IFinalSponsorStatus {
+	/** The coins the spends with a deadline may still take. */
+	needed: number;
+	/** The coins of at least `coinSatoshis` the wallet lists that no other spend holds. */
+	ready: number;
+	/** `max(0, needed - ready)`. */
+	shortfall: number;
+	/** The size of one coin at `ratePerVbyte`. */
+	coinSatoshis: bigint;
+	/** The rate the claims are signed at, sat/vB. */
+	ratePerVbyte: number;
+}
+
 export interface IFundingProvider {
+	resolveFinalSpliceInputs?(
+		request: import('../channel/final-splice-session').ISpliceSignatureRequest
+	): Promise<
+		import('../storage/final-opening-funding').FinalFundingWitnessSigner
+	>;
+
+	/** Recover the wallet signer for this exact final opening, including its original change and prevouts. */
+	resolveFinalOpeningInputs?(
+		candidate: import('../storage/final-opening-candidate').IFinalOpeningCandidate,
+		terms?: import('../channel/final-opening-commitment').IFinalOpeningTerms
+	): Promise<
+		import('../storage/final-opening-funding').FinalFundingWitnessSigner
+	>;
+
+	/**
+	 * Retire one fee action only after irrevocable resolution. With the
+	 * transaction that settled it named, the action is charged the fee coins
+	 * that transaction spent; without one it is charged its whole cap.
+	 */
+	retireFixedOutputFeeAction?(
+		feeActionId: string,
+		resolution?: import('../wallet/fixed-output-fees').IFixedOutputFeeResolution
+	): Promise<void>;
+	/** Exact canonical native HTLC actions retained for this channel, including abandoned sources. */
+	getFixedOutputFeeActionIds?(channelId: Buffer): readonly string[];
+	/**
+	 * Hand the free fee coins of the fee pool back to the wallet. Called only
+	 * once no asset channel is open or opening and none has anything left to
+	 * resolve; the pool keeps them while any of its fee actions is open, and
+	 * makes a split of its own when asked again. Resolves to whether anything
+	 * was handed back.
+	 */
+	releaseFixedOutputFeeCoins?(): Promise<boolean>;
+	/**
+	 * Prepare fee coins ahead of any claim: up to `request.coins` free fee
+	 * coins of at least `request.coinSatoshis` each, by a split of the
+	 * wallet's own when fewer are there. Resolves to what it did, or why it
+	 * made no split; undefined when no fee policy is configured.
+	 */
+	prepareFixedOutputFees?(
+		request: import('../wallet/fixed-output-fees').IFixedOutputFeePreparationRequest
+	): Promise<
+		import('../wallet/fixed-output-fees').IFixedOutputFeePreparation | undefined
+	>;
+	/** The lifetime budget for fixed-output fees; undefined when none is configured. */
+	getFixedOutputFeeBudget?():
+		| import('../wallet/fixed-output-fees').IFixedOutputFeeBudget
+		| undefined;
+	/**
+	 * What the fee coin pool holds and can do, and whether a split for a fee
+	 * coin of `forFeeSatoshis` could be made now. Reads only. Undefined when
+	 * no fee policy is configured.
+	 */
+	getFixedOutputFeeStatus?(
+		forFeeSatoshis?: bigint
+	): import('../wallet/fixed-output-fees').IFixedOutputFeeStatus | undefined;
 	/**
 	 * Build (but do not broadcast) the channel funding transaction.
 	 * @param max When true, sweep the whole balance into the funding output (no
@@ -145,6 +274,33 @@ export interface IFundingProvider {
 	 * no longer holds (the transaction's own confirmed or in-mempool spend).
 	 */
 	pledgeTransactionInputs?(txHex: string): Promise<void>;
+	/** Renew locally owned inputs assigned to durable final opening candidates. */
+	renewFinalOpeningPledges?(): Promise<void>;
+	/**
+	 * Keep coins for the chain spends of the private splice profile's
+	 * channels (#2187 Step 6c1, section 3). The node gives the rule once
+	 * to each provider it holds; the provider reads it at every selection
+	 * and every renewal, under its selection lock. While the rule answers,
+	 * the provider keeps the `held` outpoints frozen whether or not the
+	 * wallet lists them, and keeps `spends` confirmed P2WPKH coins of at
+	 * least `coinSatoshis`, smallest first, frozen from every selection but
+	 * a fee bump's. A rule that throws counts as its last answer. One that
+	 * answers undefined holds nothing: as with the switch off, the held
+	 * outpoints lose their protection and the kept coins their renewal, as
+	 * at the base (diff review NOTE-1); the node answers undefined only with
+	 * the switch off or no payments host, which do not change while it runs.
+	 * No selection fails for the rule.
+	 */
+	keepSponsorCoins?(rule: () => ISponsorCoinRule | undefined): void;
+	/**
+	 * How many confirmed P2WPKH coins of at least `coinSatoshis` the wallet
+	 * lists that no other spend holds, the kept ones included (#2187 Step
+	 * 6c1, section 3.4). A provider without it reads 0 ready: with the
+	 * switch on, every forward with a leg on a channel of the private
+	 * splice profile is then refused, and with requireFeeCoinsToSettle
+	 * every settle on one (#2187 Step 6c2).
+	 */
+	sponsorCoinsReady?(coinSatoshis: bigint): number;
 
 	/**
 	 * Release the pledges holding these exact outpoints (optional). Called when
@@ -175,7 +331,8 @@ export interface IFundingProvider {
 	selectSpliceInputs?(
 		amountSats: bigint,
 		feeratePerKw: number,
-		opts?: IUtxoSelectionOpts
+		opts?: IUtxoSelectionOpts,
+		taprootSharedInput?: boolean
 	): Promise<{
 		inputs: import('../channel/channel').ISpliceWalletInput[];
 		changeScript: Buffer;
@@ -186,13 +343,22 @@ export interface IFundingProvider {
 	 * largest fundable amount at this feerate, computed with the same UTXO
 	 * filter and weight formula selectSpliceInputs will use.
 	 */
-	quoteSpliceIn?(feeratePerKw: number): {
+	quoteSpliceIn?(
+		feeratePerKw: number,
+		taprootSharedInput?: boolean
+	): {
 		spendableSats: bigint;
 		feeSats: bigint;
 		maxAmountSats: bigint;
 		inputCount: number;
 	};
 
+	/**
+	 * Whether this provider can prepare, durably and within a bound, the fee
+	 * inputs a fixed asset HTLC output set needs. An asset channel is opened
+	 * with fixed HTLC outputs only when this answers true.
+	 */
+	supportsFixedOutputFees?(): boolean;
 	/**
 	 * Price a max (sweep-everything) dual-funded v2 open (optional; required,
 	 * with selectMaxDualFundingInputs, for openChannel with fundMax toward a
@@ -272,11 +438,37 @@ export interface IFundingProvider {
 	 */
 	selectFeeBumpInputs?(
 		targetFeeSats: bigint,
-		feeratePerKw: number
+		feeratePerKw: number,
+		opts?: IFeeBumpSelectionOpts
 	): Promise<{
 		inputs: import('../channel/channel').ISpliceWalletInput[];
 		changeScript: Buffer;
+		/** Required independent no-change fee cap for fixed-output HTLCs. */
+		maxFeeSatoshis?: bigint;
 	}>;
+	/**
+	 * Restore owned, still-pledged P2WPKH signers without releasing their
+	 * reservations.
+	 *
+	 * With `opts.spentBy` (#2187 Step 6b2), the mode restores instead the
+	 * coins that a named unconfirmed wallet transaction already spends, so
+	 * the caller can sign a replacement of it: only a coin the wallet does
+	 * not list, spent by a named transaction whose every output pays a
+	 * P2WPKH script the wallet derives and of which the wallet lists an
+	 * output, and a listed coin only when it is the provider's owned pledge
+	 * held for an asset HTLC claim on the chain (`keepSponsorCoins`, #2187
+	 * Step 6c3). Such a coin is not pledged. It
+	 * trusts the wallet's server, as the wallet's listing does. An empty
+	 * `spentBy` is as none.
+	 */
+	restoreFeeBumpInputs?(
+		inputs: readonly {
+			prevTx: Buffer;
+			prevOutputIndex: number;
+			sequence: number;
+		}[],
+		opts?: { spentBy?: readonly string[] }
+	): Promise<import('../channel/channel').ISpliceWalletInput[]>;
 }
 
 /**
@@ -722,6 +914,31 @@ export interface INodeConfig {
 	 * mainnet balances yet.
 	 */
 	preferTaproot?: boolean;
+	/**
+	 * Asset channels (Taproot Assets, as LND and tapd deploy them): a provider
+	 * that commits a second asset to taproot channels, and the callbacks that
+	 * tie funding, payment and forwarding to the host's asset protocol. Setting
+	 * it advertises the taproot overlay feature (optional bit 2025) with the
+	 * simple taproot bit it depends on (181), which takes option_simple_close
+	 * off the advertisement like any taproot advertisement does, and makes
+	 * the node read the custom records (TLV types at or above 65536) of a
+	 * peer's init. Unset, the default, the node sets none of those bits and
+	 * rejects an unknown even init record as before.
+	 *
+	 * The provider is never stored: it is attached again to every asset
+	 * channel on restore. A node started without it over storage that holds
+	 * asset channels throws `AuxiliaryProviderRequiredError` before it
+	 * rewrites any row, rather than run those channels as ordinary ones.
+	 */
+	auxiliaryChannels?: IAuxiliaryChannelConfig;
+	/**
+	 * Called once with the node when it is built, before it restores from
+	 * storage: so before any stored channel can call a hook of
+	 * `auxiliaryChannels`. A host whose hooks need the node binds it here
+	 * (issue #2093). Synchronous. A throw ends the construction before a
+	 * stored row is read or rewritten. Unset, the default, nothing is called.
+	 */
+	beforeRestore?: (node: import('./lightning-node').LightningNode) => void;
 	/**
 	 * Liquidity ads (bLIP-0051) SELLER policy: when set, an inbound
 	 * open_channel2 carrying request_funds is answered with a signed will_fund
@@ -1172,6 +1389,39 @@ export interface ICreateInvoiceOptions {
 	 * createFforVoucherInvoice.
 	 */
 	fforVoucher?: boolean;
+	/**
+	 * Issue #2098, step 10: an asset invoice, to be paid with asset units
+	 * over this node's asset channels through the routing hints its host
+	 * gives in `extraRoutingHints`. A build whose
+	 * `AUXILIARY_CHANNELS_API.surfaces` names `createInvoice:assetInvoice`
+	 * makes such an invoice carry only those hints, never one built from
+	 * the node's own channels (a last hop over a channel of the private
+	 * splice profile at the fee and CLTV delta of the peer's channel_update,
+	 * once it sent one), and offer basic_mpp only where its parts can
+	 * be collected: the node collects the parts of an asset payment
+	 * (`IAuxiliaryChannelConfig.receiveInParts`), it is no hold invoice, its
+	 * hints all end at one peer whose asset channels can hold two HTLCs at
+	 * once toward the node, and `inParts` is not false. An object turns it
+	 * on; left out, null or false, the invoice is made as any other.
+	 * Anything else, a node without asset channels or whose host gives no
+	 * `valueIncomingHtlc`, and an asset invoice with blinded paths,
+	 * `asyncHold`, `fforVoucher`, a JIT fee allowance, more than 20 hints or
+	 * hints that do not lead in over an asset channel are refused with an
+	 * `AuxiliaryInvoiceError` before anything is kept. See "What an asset
+	 * invoice advertises" in docs/EXTENSIONS.md.
+	 */
+	assetInvoice?: IAssetInvoiceOptions | null | false;
+}
+
+/** The terms of an asset invoice (`ICreateInvoiceOptions.assetInvoice`). */
+export interface IAssetInvoiceOptions {
+	/**
+	 * False for an invoice through a peer that does not forward the parts of
+	 * one payment under its quote: the invoice then never offers basic_mpp.
+	 * Left out or true, it offers basic_mpp wherever the node can collect
+	 * the parts.
+	 */
+	inParts?: boolean;
 }
 
 export interface IChannelInfo {
@@ -1321,6 +1571,13 @@ export interface IChannelInfo {
 		conflictTxid: string;
 		revertedAt: number;
 	}>;
+	/**
+	 * Present while the channel is held because a zero-conf splice it adopted
+	 * at zero confirmations can never confirm: a competing spend of one of
+	 * its inputs is six deep (issue #2248). `htlcUsable` is then false and
+	 * nothing is sendable; `state` is unchanged. See IFundingConflictInfo.
+	 */
+	fundingConflict?: IFundingConflictInfo;
 	/** Reserve we must maintain (set by remote peer), in msat */
 	localReserveMsat?: bigint;
 	localReserveWaived?: boolean;
@@ -1342,6 +1599,20 @@ export interface IChannelInfo {
 	 * with an on-chain funding output).
 	 */
 	closeStatus?: ICloseStatus;
+	/**
+	 * True on an asset channel, and absent on every other channel. The
+	 * bitcoin on an asset channel only carries its asset outputs: it is not
+	 * spendable or receivable as bitcoin over Lightning, and no total that a
+	 * spending or receiving decision is made from counts it. The asset side
+	 * is read with `getAuxiliaryChannelInfo`.
+	 */
+	auxiliary?: true;
+	/**
+	 * A final channel's asset conversion status (#2151 E1b), absent while it
+	 * has no conversion attempt. It names the newest attempt only, and the
+	 * current type is `channelType`.
+	 */
+	conversion?: IConversionStatus;
 }
 
 /**
@@ -1507,10 +1778,66 @@ export interface IOutboundMppPart {
 	sharedSecrets: Buffer[];
 }
 
+/**
+ * Why a channel is held on an adopted zero-conf splice that can never confirm
+ * (issue #2248, IChannelInfo.fundingConflict). Txids in display order.
+ */
+export interface IFundingConflictInfo {
+	/** The held splice: the earliest dead one, its output the channel's funding or an ancestor of it. */
+	spliceTxid: string;
+	/** The confirmed transaction that spent one of its inputs. */
+	conflictTxid: string;
+	/** The splice input it spent. */
+	inputIndex: number;
+	/** The height of the block holding it. */
+	height: number;
+	/** The funding the held splice spent, absent only for a row that names none. */
+	previousFundingTxid?: string;
+	previousFundingOutputIndex?: number;
+	/** The channel is already force closed by a commitment on a dead splice's output, which can never confirm. */
+	closeOnSplice?: true;
+	/**
+	 * The exit this node can take on its own. `'earlier-funding-close'`:
+	 * our commitment on the funding the held splice spent is provably safe
+	 * to publish (our commitment number is still the adoption's and the
+	 * peer's signatures kept then cover it), and every force close of the
+	 * channel publishes it there. `'none'` otherwise, with what blocks it in
+	 * `exitBlockedBy`.
+	 */
+	exit: 'none' | 'earlier-funding-close';
+	exitBlockedBy?: string;
+}
+
 export interface ILightningBalance {
 	localBalanceMsat: bigint;
 	remoteBalanceMsat: bigint;
 	unsettledBalanceMsat: bigint;
+	/**
+	 * The bitcoin on this node's side of its open asset channels, present
+	 * only when it has one. It carries asset outputs and is not sent over
+	 * Lightning as a payment of its own, so it is in none of the figures
+	 * above. It grows by the bitcoin of an HTLC without units that the
+	 * host values on an asset channel (an ordinary payment the peer sent
+	 * over that channel, see "A plain HTLC on an asset channel" in
+	 * docs/EXTENSIONS.md), and leaves as the carriers of the node's asset
+	 * HTLCs or at a close of the channel.
+	 */
+	auxiliaryBalanceMsat?: bigint;
+	/**
+	 * Our side of the channels held on an adopted zero-conf splice that can
+	 * never confirm (issue #2248), present only when one is held. Each is out
+	 * of the three figures above: its balance is on a funding the chain
+	 * cannot take. Counted on the funding the dead splice spent, the live
+	 * balance plus the offsets the adoption kept, the lower side for a
+	 * splice-in, whose other coins come back on chain as their pledges lapse.
+	 */
+	conflictedBalanceMsat?: bigint;
+	/**
+	 * Set when a held channel kept no offsets (its splice was adopted before
+	 * they were kept): its figure is then the live balance, which still
+	 * counts what the splice moved.
+	 */
+	conflictedBalanceIncludesSplice?: true;
 }
 
 /**
@@ -1666,6 +1993,41 @@ export interface IOutgoingPaymentResolution {
 	latestOutstandingExpiry: number | null;
 	/** The preimage, from whichever source revealed it, when known. */
 	preimage?: Buffer;
+	/**
+	 * Set while the record is PENDING and marked unresolved: an HTLC of it
+	 * is on a channel a capsule restore left out, so no view of it is here
+	 * and `resolved` never turns true. Counts as an HTLC in flight.
+	 */
+	unresolved?: import('./payment-types').IPaymentUnresolved;
+}
+
+/**
+ * A wait on an outgoing payment that this wallet cannot resolve: an HTLC
+ * of it is on a channel a capsule restore left out. Carries the mark of the
+ * record and the view the wait began with.
+ */
+export class PaymentUnresolvedError extends CodedError<'PAYMENT_UNRESOLVED'> {
+	/** The payment, as payment hash hex. */
+	readonly paymentHash: string;
+	readonly unresolved: import('./payment-types').IPaymentUnresolved;
+	readonly resolution?: IOutgoingPaymentResolution;
+
+	constructor(
+		paymentHash: Buffer,
+		unresolved: import('./payment-types').IPaymentUnresolved,
+		resolution?: IOutgoingPaymentResolution
+	) {
+		super(
+			'PAYMENT_UNRESOLVED',
+			`Payment ${paymentHash.toString('hex')} cannot be resolved by this ` +
+				`wallet: it has an HTLC on a channel a restore left out ` +
+				`(${unresolved.channelIds.join(', ')})`
+		);
+		this.name = 'PaymentUnresolvedError';
+		this.paymentHash = paymentHash.toString('hex');
+		this.unresolved = unresolved;
+		if (resolution !== undefined) this.resolution = resolution;
+	}
 }
 
 /** Payload of 'payment:htlc-resolved'. */
@@ -1760,6 +2122,12 @@ export interface IHoldInvoiceStateEvent {
 	earliestExpiry: number | null;
 	cancelMarginBlocks: number;
 	cancelHeight: number | null;
+	/**
+	 * Asset channels (issue #2093): true when a part of the set the
+	 * transition acted on is an HTLC that holds units, and absent on every
+	 * other. heldAmountMsat is then what the node has for those HTLCs.
+	 */
+	auxiliary?: true;
 }
 
 /** Payload of the 'hold:cancelled' node event. */
@@ -1774,6 +2142,8 @@ export interface IHoldCancelledEvent {
 	earliestExpiry: number | null;
 	cancelMarginBlocks: number;
 	cancelHeight: number | null;
+	/** Asset channels: true when a part failed back held units; absent otherwise. */
+	auxiliary?: true;
 }
 
 // ─── Typed Payment Errors ───
@@ -1848,6 +2218,212 @@ export class InvalidRequestError extends Error {
 		super(message);
 		this.name = 'InvalidRequestError';
 	}
+}
+
+/** Why an asset payment, or a payment over an asset channel, was refused. */
+export type AuxiliaryPaymentErrorCode =
+	/** The asset side of the payment is malformed. */
+	| 'ASSET_PAYMENT_INVALID'
+	/** The named channel is not an asset channel to the route's first hop. */
+	| 'ASSET_PAYMENT_CHANNEL_MISMATCH'
+	/** A further attempt of an asset payment did not name its asset channel. */
+	| 'ASSET_PAYMENT_ROUTE_REQUIRED'
+	/** The payment asks for something an asset payment cannot do. */
+	| 'ASSET_PAYMENT_UNSUPPORTED'
+	/** The channel's next HTLC id is no longer the one the payment was prepared for. Nothing was sent. */
+	| 'ASSET_PAYMENT_CIRCUIT_CHANGED'
+	/** The payment could not be recorded. Nothing was sent. */
+	| 'ASSET_PAYMENT_NOT_RECORDED'
+	/** An ordinary payment was directed over an asset channel. */
+	| 'ASSET_CHANNEL_NEEDS_ASSET_PAYMENT'
+	/** The gate set on the node (setAuxiliaryPaymentGate) refused the payment. Nothing was sent. */
+	| 'ASSET_PAYMENT_REFUSED'
+	/** The channel holds more outcomes its host has not taken (onHtlcResolved) than it keeps. Nothing was sent. */
+	| 'ASSET_OUTCOMES_UNDELIVERED'
+	/** This node already has as many asset HTLCs of its own open on the channel as it offers at once (IAuxiliaryChannelConfig.maxHtlcs, 8 by default). Nothing was sent. */
+	| 'ASSET_HTLC_LIMIT_REACHED'
+	/** Issue #2098, step 9: the channel did not take the asset HTLC of a payment sent by a host that sets sendInParts, by its own checks or its provider's. Nothing of it was sent, and it is not in the payment's record. */
+	| 'ASSET_HTLC_NOT_ADMITTED';
+
+/** A gate's refusal that names its own stable reason beside the sentence. */
+export interface IAuxiliaryPaymentRefusal {
+	/** The gate's own code for the refusal, for a caller to branch on. */
+	reason: string;
+	message: string;
+}
+
+/**
+ * Judges an outgoing asset payment before anything of it is recorded or
+ * sent: undefined lets it through, a string is the reason it is refused,
+ * and an IAuxiliaryPaymentRefusal is that with the gate's own stable code,
+ * which the refusal then carries as `AuxiliaryPaymentError.reason`.
+ */
+export type AuxiliaryPaymentGate = (payment: {
+	paymentHash: Buffer;
+	/** The asset channel the payment leaves over. */
+	channelId: Buffer;
+	/** What the payment is worth at its destination, as the route carries it. */
+	amountMsat: bigint;
+	/** The bitcoin its HTLC carries on the wire. */
+	wireAmountMsat: bigint;
+	/**
+	 * What the route asks its first hop to carry: the payment's worth and
+	 * every routing fee, which is what leaves this node for it.
+	 */
+	routeAmountMsat: bigint;
+	/**
+	 * Issue #2098, step 9: for an HTLC sent by a host that sets
+	 * `sendInParts`, the total the payment declares (equal to `amountMsat`
+	 * for a payment of one HTLC) and the id the HTLC will take on its
+	 * channel. The gate is then asked last, after every check of the node's
+	 * own, so that what it lets through is sent unless the channel refuses
+	 * it at the add. Absent for an HTLC sent otherwise.
+	 */
+	totalMsat?: bigint;
+	htlcId?: bigint;
+}) => string | IAuxiliaryPaymentRefusal | undefined;
+
+/**
+ * Issue #2098, step 7: a forward with an asset leg as the gate set on the
+ * node (setAuxiliaryForwardGate) judges it. Every field is a copy.
+ */
+export interface IAuxiliaryGatedForward {
+	paymentHash: Buffer;
+	/**
+	 * The next hop the onion names: for a forward by a quote, the short
+	 * channel id the host claimed for it.
+	 */
+	shortChannelId: Buffer;
+	/** The HTLC the forward came in on, irrevocably committed on its channel. */
+	incoming: {
+		channelId: Buffer;
+		peerPubkey: string;
+		htlcId: bigint;
+		/** The bitcoin it carries on the wire: for an asset leg, its carrier. */
+		wireAmountMsat: bigint;
+		/** The units it carries: an asset leg only. */
+		auxiliaryAmount?: bigint;
+		/**
+		 * What it is worth: the host's value of an asset leg
+		 * (incomingValueMsat), the amount of a bitcoin leg.
+		 */
+		valueMsat: bigint;
+		/** It came in on an asset channel. */
+		auxiliaryChannel: boolean;
+	};
+	/**
+	 * The HTLC the node is about to offer. Its units are not given: the
+	 * provider reads them from the records the host made, at the add.
+	 */
+	outgoing: {
+		channelId: Buffer;
+		peerPubkey: string;
+		/** The bitcoin it is to carry on the wire: for an asset leg, the carrier the host made. */
+		wireAmountMsat: bigint;
+		/** What it is worth: the amount the onion asks the node to forward. */
+		amountMsat: bigint;
+		/** It leaves over an asset channel. */
+		auxiliaryChannel: boolean;
+	};
+	/**
+	 * The node's fee: what the incoming leg is worth less the amount it
+	 * forwards, at or above the outgoing channel's by the node's own check.
+	 */
+	feeMsat: bigint;
+}
+
+/** A forward gate's refusal that names its own stable reason beside the sentence. */
+export type IAuxiliaryForwardRefusal = IAuxiliaryPaymentRefusal;
+
+/**
+ * Issue #2098, step 7: judges a forward with an asset leg after its host's
+ * terms are read and the node's own checks before the add have passed, and
+ * before anything of it is offered or linked. Undefined lets it through, a
+ * string is the reason it is refused, and an IAuxiliaryForwardRefusal is
+ * that with the gate's own stable code. A gate that throws, or answers with
+ * a promise, refuses. It is synchronous and must not act on the node: it
+ * runs between the node's look at its fee coins and the add. The checks of
+ * the outgoing channel at the add come after it, so a forward it lets
+ * through may still be refused there.
+ */
+export type AuxiliaryForwardGate = (
+	forward: IAuxiliaryGatedForward
+) => string | IAuxiliaryForwardRefusal | undefined;
+
+/**
+ * An asset payment refused before anything left this node, or an ordinary
+ * payment refused because its route leaves over an asset channel. Carries
+ * the reason as a code and the channel it concerns.
+ */
+export class AuxiliaryPaymentError extends CodedError<AuxiliaryPaymentErrorCode> {
+	/** The asset channel the refusal concerns, as channel id hex. */
+	readonly channelId: string;
+	/**
+	 * With ASSET_PAYMENT_REFUSED, the refusing gate's own stable code for
+	 * it, when the gate gave one.
+	 */
+	readonly reason?: string;
+
+	constructor(
+		code: AuxiliaryPaymentErrorCode,
+		channelId: Buffer | string,
+		message: string,
+		reason?: string
+	) {
+		const hex = Buffer.isBuffer(channelId)
+			? channelId.toString('hex')
+			: channelId;
+		super(code, `${message} (channel ${hex})`);
+		this.name = 'AuxiliaryPaymentError';
+		this.channelId = hex;
+		if (reason !== undefined) this.reason = reason;
+	}
+}
+
+/** Why an asset invoice (`ICreateInvoiceOptions.assetInvoice`) was refused. */
+export type AuxiliaryInvoiceErrorCode =
+	/** The node makes no such invoice, or not with the option named. */
+	| 'ASSET_INVOICE_UNSUPPORTED'
+	/** The terms or the routing hints of the asset invoice are malformed, or the hints do not lead in over an asset channel of the node. */
+	| 'ASSET_INVOICE_INVALID';
+
+/**
+ * Issue #2098, step 10: an asset invoice was refused before anything was
+ * kept: no preimage, payment secret, hold mark or record.
+ */
+export class AuxiliaryInvoiceError extends CodedError<AuxiliaryInvoiceErrorCode> {
+	/** The option of createInvoice the refusal concerns. */
+	readonly option: string;
+
+	constructor(
+		code: AuxiliaryInvoiceErrorCode,
+		option: string,
+		message: string
+	) {
+		super(code, `${message} (${option})`);
+		this.name = 'AuxiliaryInvoiceError';
+		this.option = option;
+	}
+}
+
+/** What sendPaymentToRoute takes beyond its positional arguments. */
+export interface ISendToRouteOptions {
+	/**
+	 * The asset side of the payment. The HTLC leaves over this asset channel
+	 * carrying these records and this much bitcoin, while the route and the
+	 * onion keep the amounts the payment is worth. Never retried by the
+	 * node: each attempt names its channel and brings its own records.
+	 *
+	 * Issue #2098, step 9: for a host that sets
+	 * `IAuxiliaryChannelConfig.sendInParts`, a call whose total is above
+	 * what its route's final hop receives is a part of the payment. Each
+	 * part is its own call, over an asset channel of the peer of the
+	 * payment's first HTLC, declaring the same total, with records and a
+	 * carrier of its own; the values of the parts out never come to more
+	 * than the total. A part the channel refuses at its add is thrown as
+	 * ASSET_HTLC_NOT_ADMITTED.
+	 */
+	assetPayment?: IAuxiliaryPayment;
 }
 
 /** A channel open refused for the caller's own arguments. */
@@ -1954,6 +2530,55 @@ export interface ISpliceRefusal {
  */
 export interface ISpliceRequestResult extends Partial<ISpliceRefusal> {
 	ok: boolean;
+}
+
+/**
+ * Startup found stored asset channels and no `auxiliaryChannels` provider to
+ * run them. Thrown before any stored row is rewritten, so nothing has
+ * changed: configure the provider and start again. Running such a channel
+ * without its provider would sign commitments that leave out the asset.
+ */
+export class AuxiliaryProviderRequiredError extends CodedError<'AUXILIARY_PROVIDER_REQUIRED'> {
+	/** The stored channels that carry asset state, as channel id hex. */
+	readonly channelIds: readonly string[];
+
+	constructor(channelIds: readonly string[]) {
+		super(
+			'AUXILIARY_PROVIDER_REQUIRED',
+			`Storage holds ${channelIds.length} asset channel(s) ` +
+				`(${channelIds.join(', ')}) and no auxiliaryChannels provider is ` +
+				`configured; refusing to start without it`
+		);
+		this.name = 'AuxiliaryProviderRequiredError';
+		this.channelIds = [...channelIds];
+	}
+}
+
+/**
+ * Startup found a stored asset channel that cannot be run although a
+ * provider is configured: its row could not be read, or it carries an asset
+ * channel type or funding root without the asset state that goes with them.
+ * Thrown before any stored row is rewritten, so nothing has changed. The
+ * node does not start without the channel, because a channel it does not
+ * load is a channel it does not watch.
+ */
+export class AuxiliaryChannelRowError extends CodedError<'AUXILIARY_CHANNEL_ROW_INVALID'> {
+	/** The stored channels that cannot be run, as channel id hex. */
+	readonly channelIds: readonly string[];
+	/** Why each one cannot be run, by channel id hex. */
+	readonly reasons: ReadonlyMap<string, string>;
+
+	constructor(rows: ReadonlyArray<{ channelId: string; reason: string }>) {
+		super(
+			'AUXILIARY_CHANNEL_ROW_INVALID',
+			`Storage holds ${rows.length} asset channel(s) that cannot be run: ` +
+				rows.map((row) => `${row.channelId} (${row.reason})`).join(', ') +
+				'; refusing to start without them'
+		);
+		this.name = 'AuxiliaryChannelRowError';
+		this.channelIds = rows.map((row) => row.channelId);
+		this.reasons = new Map(rows.map((row) => [row.channelId, row.reason]));
+	}
 }
 
 /**
@@ -2084,3 +2709,8 @@ export interface IPaymentEstimate {
 	estimatedFeeMsat: bigint;
 	hopCount: number;
 }
+
+/** Whether a node advertises asset channels, and why not when it does not. */
+export type IAuxiliaryAdvertisement =
+	| { advertised: true }
+	| { advertised: false; reason: string };

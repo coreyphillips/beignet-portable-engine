@@ -8,6 +8,7 @@
 import type { IPeerTransportOptions } from '../transport/duplex-transport';
 import type { IFforVoucherArchive } from '../ffor/voucher-archive';
 import type { ICompositeSpliceRecord } from '../channel/composite-splice-record';
+import type { IAuxiliaryCommitmentData } from '../channel/auxiliary';
 import type { IChannelState } from '../channel/channel-state';
 import type { IPaymentInfo } from '../node/payment-types';
 import type { IChainMonitorState } from '../chain/chain-monitor';
@@ -351,7 +352,12 @@ export interface IPeerStorageBlobStorage {
 	deletePeerStorageBlob(peerPubkey: string): void;
 }
 
-/** The settled-forward ledger. */
+/**
+ * The settled-forward ledger. Since issue #2098, step 7, a backend keeps the
+ * fields that mark a forward with an asset leg (IForwardingEvent.auxiliary
+ * and the fields beside it) and lists them back as saved, and its summary
+ * counts such forwards apart (IForwardingSummary.auxiliary).
+ */
 export interface IForwardingStorage {
 	/** Persist one settled forward (both legs fulfilled). */
 	saveForwardingEvent(event: Omit<IForwardingEvent, 'id'>): void;
@@ -591,6 +597,31 @@ export interface IStorageBackend
 	 * backend is its own identity.
 	 */
 	revokedHtlcSnapshotStore?(): object;
+	/**
+	 * The view of one revoked commitment of an asset channel, from the store
+	 * of revoked views, or null. A backend that has this method writes the
+	 * views in `state.auxiliaryState.revokedCommitments` to that store in
+	 * the transaction of `saveChannel`, and drops them with the channel: the
+	 * engine then lets them go from memory and from later rows. A backend
+	 * without it keeps every view in the channel row.
+	 */
+	loadAuxiliaryRevokedCommitment?(
+		channelId: string,
+		commitmentNumber: bigint
+	): IAuxiliaryCommitmentData | null;
+	/**
+	 * How large the store of revoked views of one channel is: the rows it
+	 * holds, one for each commitment of the peer whose asset side is kept,
+	 * and the bytes their values take in the database. The store grows by
+	 * a row with every commitment the peer revokes and is never trimmed
+	 * while the channel lives, since any of those commitments may still be
+	 * published and has to stay punishable. Only on a backend that has
+	 * `loadAuxiliaryRevokedCommitment`.
+	 */
+	auxiliaryRevokedCommitmentsSize?(channelId: string): {
+		rows: number;
+		bytes: number;
+	};
 	/** True while any transaction is open on this backend, however opened. */
 	inTransaction?(): boolean;
 	/** Checkpoint the WAL file, flushing pending writes to the main database. */
@@ -611,6 +642,13 @@ export interface IStorageBackend
 	 * state they act on.
 	 */
 	corruptRowCount?(): number;
+	/**
+	 * Channel ids of the asset channel rows the last loadAllChannels skipped
+	 * because they did not decode. Only a backend that skips undecodable
+	 * rows has anything to report; one that throws on them needs no answer
+	 * here.
+	 */
+	unreadableAssetChannelIds?(): string[];
 }
 
 /**
@@ -716,11 +754,55 @@ export interface IForwardingEvent {
 	outChannelId: string;
 	inScid?: string;
 	outScid?: string;
+	/**
+	 * What the incoming leg was worth. For a forward with an asset leg
+	 * (`auxiliary`) that is the host's value of an incoming asset leg, or
+	 * the amount of an incoming bitcoin leg, and never a carrier.
+	 */
 	amountInMsat: bigint;
+	/**
+	 * What the outgoing leg was worth. For a forward with an asset leg, the
+	 * amount the onion asked the node to forward, and never a carrier.
+	 */
 	amountOutMsat: bigint;
 	/** amountInMsat - amountOutMsat: the fee we earned. */
 	feeMsat: bigint;
+	/**
+	 * Issue #2098, step 7: present, and true, only on a forward with an
+	 * asset leg. Its amounts are then what its legs were worth, the reverse
+	 * of a payment record's (where the amount is the carrier and
+	 * auxiliaryValueMsat the worth), so that the fee stays in less out and a
+	 * build that does not know the mark reads sensible amounts. No bitcoin
+	 * total counts it (IForwardingSummary.auxiliary does).
+	 */
+	auxiliary?: true;
+	/** The units the incoming HTLC carried: an incoming asset leg only. */
+	inAuxiliaryAmount?: bigint;
+	/** The bitcoin the incoming HTLC carried on the wire, its carrier: an incoming asset leg only. */
+	inWireAmountMsat?: bigint;
+	/** The units the outgoing HTLC carried: an outgoing asset leg only. */
+	outAuxiliaryAmount?: bigint;
+	/** The bitcoin the outgoing HTLC carried on the wire, its carrier: an outgoing asset leg only. */
+	outWireAmountMsat?: bigint;
+	/**
+	 * The next hop the onion named, hex: for a forward by a quote, the short
+	 * channel id its host claimed for it. A forward with an asset leg only.
+	 */
+	nextHopScid?: string;
+	/**
+	 * #2187 Step 5a: the units the incoming HTLC carried by issuance, present
+	 * only for an incoming leg of the private splice profile.
+	 */
+	inAllocations?: readonly { assetId: string; units: bigint }[];
+	/**
+	 * #2187 Step 5a: the units the outgoing HTLC carried by issuance, present
+	 * only for an outgoing leg of the private splice profile.
+	 */
+	outAllocations?: readonly { assetId: string; units: bigint }[];
 }
+
+/** A forward's history row before its write gives it an id and a time. */
+export type ForwardingRow = Omit<IForwardingEvent, 'id' | 'settledAt'>;
 
 export interface IForwardingEventFilter {
 	/** Only events with settledAt >= since (ms). */
@@ -734,12 +816,27 @@ export interface IForwardingEventFilter {
 }
 
 export interface IForwardingSummary {
+	/** Ordinary forwards: a forward with an asset leg counts in `auxiliary`. */
 	count: number;
 	volumeOutMsat: bigint;
 	feesEarnedMsat: bigint;
+	/**
+	 * Issue #2098, step 7: the same totals over the forwards with an asset
+	 * leg, at what their legs were worth. Present only when there is one.
+	 */
+	auxiliary?: {
+		count: number;
+		volumeOutMsat: bigint;
+		feesEarnedMsat: bigint;
+	};
 }
 
 export interface IInvoiceInfo {
+	/**
+	 * Asset channels: the invoice was paid by HTLCs that hold asset units,
+	 * so what it received is not bitcoin. Present, and true, only then.
+	 */
+	auxiliary?: true;
 	paymentHash: string;
 	bolt11: string;
 	amountMsat?: bigint;

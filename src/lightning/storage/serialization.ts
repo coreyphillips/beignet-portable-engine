@@ -6,8 +6,10 @@
  */
 
 import type {
+	IAdoptedSpliceConflict,
 	IChannelState,
 	ISpliceInFlight,
+	ISplicePreviousFunding,
 	IV2InFlight,
 	ChannelCloseReason
 } from '../channel/channel-state';
@@ -31,10 +33,9 @@ import type {
 	IChannelConfig,
 	IHtlcEntry,
 	IHtlcSnapshotEntry,
-	HtlcDirection,
-	HtlcState
+	HtlcDirection
 } from '../channel/types';
-import { DEFAULT_CHANNEL_CONFIG } from '../channel/types';
+import { DEFAULT_CHANNEL_CONFIG, isOverlayChannel } from '../channel/types';
 import type {
 	IPaymentInfo,
 	PaymentStatus,
@@ -51,24 +52,138 @@ import {
 } from './htlc-history';
 import { unsavedRevokedHtlcSnapshots } from '../channel/htlc-snapshots';
 import { addWithoutOnion, restoreAddOnion } from './add-onion';
+import {
+	bufToHex,
+	hexToBuf,
+	bigintToStr,
+	strToBigint
+} from './serialization-primitives';
+import { serializeHtlcEntry, deserializeHtlcEntry } from './htlc-serialization';
+import type { ISerializedHtlcEntry } from './htlc-serialization';
+import {
+	serializeAuxiliaryState,
+	deserializeAuxiliaryState,
+	serializeCustomRecords,
+	deserializeCustomRecords
+} from './auxiliary-serialization';
+import type {
+	ISerializedAuxiliaryState,
+	SerializedCustomRecords
+} from './auxiliary-serialization';
+import {
+	assertLegacyCommitmentProfile,
+	hasCommitmentProfile,
+	isFinalTaprootTypeHex,
+	UnsupportedCommitmentProfileError
+} from '../channel/commitment-profile';
+import { Feature, FeatureFlags } from '../features/flags';
+import type { IAuxiliaryForwardLegResolution } from '../channel/auxiliary-forward';
+
+/** Issue #2098, step 5: the end of a forward's leg, as a channel row keeps it. */
+export interface ISerializedForwardLegEnd {
+	key: string;
+	paymentHash: string;
+	incomingChannelId: string;
+	incomingHtlcId: string;
+	leg: 'incoming' | 'outgoing';
+	channelId?: string;
+	htlcId?: string;
+	outcome: 'fulfilled' | 'failed' | 'never-offered';
+	onChain: boolean;
+	auxiliaryAmount?: string;
+	customRecords?: SerializedCustomRecords;
+	preimageRevealed?: true;
+	/** Issue #2098, step 7: the next hop the onion named, hex. */
+	shortChannelId?: string;
+	/** Issue #2098, step 7: what the leg was worth, msat. */
+	valueMsat?: string;
+}
+
+function serializeForwardLegEnd(
+	key: string,
+	end: IAuxiliaryForwardLegResolution
+): ISerializedForwardLegEnd {
+	return {
+		key,
+		paymentHash: end.paymentHash.toString('hex'),
+		incomingChannelId: end.incomingChannelId.toString('hex'),
+		incomingHtlcId: end.incomingHtlcId.toString(),
+		leg: end.leg,
+		...(end.channelId !== undefined
+			? { channelId: end.channelId.toString('hex') }
+			: {}),
+		...(end.htlcId !== undefined ? { htlcId: end.htlcId.toString() } : {}),
+		outcome: end.outcome,
+		onChain: end.onChain,
+		...(end.auxiliaryAmount !== undefined
+			? { auxiliaryAmount: end.auxiliaryAmount.toString() }
+			: {}),
+		...(end.customRecords.size > 0
+			? { customRecords: serializeCustomRecords(end.customRecords) }
+			: {}),
+		...(end.preimageRevealed === true
+			? { preimageRevealed: true as const }
+			: {}),
+		...(end.shortChannelId !== undefined
+			? { shortChannelId: end.shortChannelId.toString('hex') }
+			: {}),
+		...(end.valueMsat !== undefined
+			? { valueMsat: end.valueMsat.toString() }
+			: {})
+	};
+}
+
+function deserializeForwardLegEnd(
+	s: ISerializedForwardLegEnd
+): [string, IAuxiliaryForwardLegResolution] {
+	if (
+		typeof s.key !== 'string' ||
+		(s.leg !== 'incoming' && s.leg !== 'outgoing') ||
+		(s.outcome !== 'fulfilled' &&
+			s.outcome !== 'failed' &&
+			s.outcome !== 'never-offered')
+	) {
+		throw new Error('Malformed serialized forward leg end');
+	}
+	return [
+		s.key,
+		{
+			paymentHash: Buffer.from(s.paymentHash, 'hex'),
+			incomingChannelId: Buffer.from(s.incomingChannelId, 'hex'),
+			incomingHtlcId: BigInt(s.incomingHtlcId),
+			leg: s.leg,
+			...(s.channelId !== undefined
+				? { channelId: Buffer.from(s.channelId, 'hex') }
+				: {}),
+			...(s.htlcId !== undefined ? { htlcId: BigInt(s.htlcId) } : {}),
+			outcome: s.outcome,
+			onChain: s.onChain === true,
+			...(s.auxiliaryAmount !== undefined
+				? { auxiliaryAmount: BigInt(s.auxiliaryAmount) }
+				: {}),
+			customRecords:
+				s.customRecords !== undefined
+					? deserializeCustomRecords(s.customRecords)
+					: new Map(),
+			...(s.preimageRevealed === true
+				? { preimageRevealed: true as const }
+				: {}),
+			...(s.shortChannelId !== undefined
+				? { shortChannelId: Buffer.from(s.shortChannelId, 'hex') }
+				: {}),
+			...(s.valueMsat !== undefined ? { valueMsat: BigInt(s.valueMsat) } : {})
+		}
+	];
+}
 
 // ─── Primitive helpers ───
 
-export function bufToHex(buf: Buffer | null | undefined): string | null {
-	return buf ? buf.toString('hex') : null;
-}
-
-export function hexToBuf(hex: string | null | undefined): Buffer | null {
-	return hex ? Buffer.from(hex, 'hex') : null;
-}
-
-export function bigintToStr(val: bigint): string {
-	return val.toString();
-}
-
-export function strToBigint(val: string): bigint {
-	return BigInt(val);
-}
+export {
+	bufToHex,
+	hexToBuf,
+	bigintToStr,
+	strToBigint
+} from './serialization-primitives';
 
 // ─── IChannelConfig ───
 
@@ -149,48 +264,8 @@ export function deserializeBasepoints(
 
 // ─── IHtlcEntry ───
 
-export interface ISerializedHtlcEntry {
-	key: string;
-	id: string;
-	amountMsat: string;
-	paymentHash: string;
-	cltvExpiry: number;
-	onionRoutingPacket: string;
-	direction: string;
-	state: string;
-	/** Route blinding: blinding_point (hex) so an in-flight blinded receive
-	 * survives restart and can still peel its onion with the blinded key. */
-	blindingPoint?: string;
-	/** The preimage the peer's fulfil revealed (hex; see
-	 * IHtlcEntry.paymentPreimage). Absent on rows written before it existed. */
-	paymentPreimage?: string;
-	/** Two-phase update flags (see IHtlcEntry). Optional for compatibility. */
-	addRemoteCommitted?: boolean;
-	removalRemoteCommitted?: boolean;
-	commitCoverPending?: boolean;
-	addLocallyRevoked?: boolean;
-	removalLocallyRevoked?: boolean;
-	addRemotelyRevoked?: boolean;
-	addCoverPending?: boolean;
-	/** FFOR Variant D voucher marker (see IHtlcEntry.fforVoucher). */
-	fforVoucher?: boolean;
-	/** FFOR Variant D mismatching-add marker (see IHtlcEntry.fforMismatch). */
-	fforMismatch?: boolean;
-	/** Whether the stored remote signature covers this add (see IHtlcEntry). */
-	addRemoteSigned?: boolean;
-	/** Edge-trigger marker for HTLC_FORWARDED dispatch (see IHtlcEntry). */
-	forwardEmitted?: boolean;
-	/** Admission-time dust-exposure classification (see IHtlcEntry). */
-	dustExposureFailback?: boolean;
-	/** Admission-time expired-at-our-tip classification (see IHtlcEntry). */
-	expiredOnArrival?: boolean;
-	/** Admission-time funder-fee band classification (see IHtlcEntry). */
-	funderFeeFailback?: boolean;
-	/** Admitted while the capsule-restore hold stood (see IHtlcEntry). */
-	addedWhileRestoreUnproven?: boolean;
-	/** Admitted while the funding-missing quarantine stood (see IHtlcEntry). */
-	addedWhileFundingUnaccounted?: boolean;
-}
+export { serializeHtlcEntry, deserializeHtlcEntry } from './htlc-serialization';
+export type { ISerializedHtlcEntry } from './htlc-serialization';
 
 export interface ISerializedHtlcSnapshot {
 	commitmentNumber: string;
@@ -222,140 +297,6 @@ export function deserializeHtlcSnapshotEntries(
 		cltvExpiry: e.cltvExpiry,
 		direction: e.direction as HtlcDirection
 	}));
-}
-
-export function serializeHtlcEntry(
-	key: string,
-	e: IHtlcEntry
-): ISerializedHtlcEntry {
-	return {
-		key,
-		id: bigintToStr(e.id),
-		amountMsat: bigintToStr(e.amountMsat),
-		paymentHash: e.paymentHash.toString('hex'),
-		cltvExpiry: e.cltvExpiry,
-		onionRoutingPacket: e.onionRoutingPacket.toString('hex'),
-		direction: e.direction,
-		state: e.state,
-		...(e.fforVoucher === true ? { fforVoucher: true } : {}),
-		...(e.fforMismatch === true ? { fforMismatch: true } : {}),
-		...(e.blindingPoint
-			? { blindingPoint: e.blindingPoint.toString('hex') }
-			: {}),
-		...(e.paymentPreimage
-			? { paymentPreimage: e.paymentPreimage.toString('hex') }
-			: {}),
-		...(e.addRemoteCommitted !== undefined
-			? { addRemoteCommitted: e.addRemoteCommitted }
-			: {}),
-		...(e.removalRemoteCommitted !== undefined
-			? { removalRemoteCommitted: e.removalRemoteCommitted }
-			: {}),
-		...(e.commitCoverPending !== undefined
-			? { commitCoverPending: e.commitCoverPending }
-			: {}),
-		...(e.addLocallyRevoked !== undefined
-			? { addLocallyRevoked: e.addLocallyRevoked }
-			: {}),
-		...(e.removalLocallyRevoked !== undefined
-			? { removalLocallyRevoked: e.removalLocallyRevoked }
-			: {}),
-		...(e.addRemotelyRevoked !== undefined
-			? { addRemotelyRevoked: e.addRemotelyRevoked }
-			: {}),
-		...(e.addCoverPending !== undefined
-			? { addCoverPending: e.addCoverPending }
-			: {}),
-		...(e.addRemoteSigned !== undefined
-			? { addRemoteSigned: e.addRemoteSigned }
-			: {}),
-		...(e.forwardEmitted !== undefined
-			? { forwardEmitted: e.forwardEmitted }
-			: {}),
-		...(e.dustExposureFailback !== undefined
-			? { dustExposureFailback: e.dustExposureFailback }
-			: {}),
-		...(e.expiredOnArrival !== undefined
-			? { expiredOnArrival: e.expiredOnArrival }
-			: {}),
-		...(e.funderFeeFailback !== undefined
-			? { funderFeeFailback: e.funderFeeFailback }
-			: {}),
-		...(e.addedWhileRestoreUnproven !== undefined
-			? { addedWhileRestoreUnproven: e.addedWhileRestoreUnproven }
-			: {}),
-		...(e.addedWhileFundingUnaccounted !== undefined
-			? { addedWhileFundingUnaccounted: e.addedWhileFundingUnaccounted }
-			: {})
-	};
-}
-
-export function deserializeHtlcEntry(s: ISerializedHtlcEntry): {
-	key: string;
-	entry: IHtlcEntry;
-} {
-	return {
-		key: s.key,
-		entry: {
-			id: strToBigint(s.id),
-			amountMsat: strToBigint(s.amountMsat),
-			paymentHash: Buffer.from(s.paymentHash, 'hex'),
-			cltvExpiry: s.cltvExpiry,
-			onionRoutingPacket: Buffer.from(s.onionRoutingPacket, 'hex'),
-			direction: s.direction as HtlcDirection,
-			state: s.state as HtlcState,
-			...(s.fforVoucher === true ? { fforVoucher: true } : {}),
-			...(s.fforMismatch === true ? { fforMismatch: true } : {}),
-			...(s.blindingPoint
-				? { blindingPoint: Buffer.from(s.blindingPoint, 'hex') }
-				: {}),
-			...(s.paymentPreimage
-				? { paymentPreimage: Buffer.from(s.paymentPreimage, 'hex') }
-				: {}),
-			...(s.addRemoteCommitted !== undefined
-				? { addRemoteCommitted: s.addRemoteCommitted }
-				: {}),
-			...(s.removalRemoteCommitted !== undefined
-				? { removalRemoteCommitted: s.removalRemoteCommitted }
-				: {}),
-			...(s.commitCoverPending !== undefined
-				? { commitCoverPending: s.commitCoverPending }
-				: {}),
-			...(s.addLocallyRevoked !== undefined
-				? { addLocallyRevoked: s.addLocallyRevoked }
-				: {}),
-			...(s.removalLocallyRevoked !== undefined
-				? { removalLocallyRevoked: s.removalLocallyRevoked }
-				: {}),
-			...(s.addRemotelyRevoked !== undefined
-				? { addRemotelyRevoked: s.addRemotelyRevoked }
-				: {}),
-			...(s.addCoverPending !== undefined
-				? { addCoverPending: s.addCoverPending }
-				: {}),
-			...(s.addRemoteSigned !== undefined
-				? { addRemoteSigned: s.addRemoteSigned }
-				: {}),
-			...(s.forwardEmitted !== undefined
-				? { forwardEmitted: s.forwardEmitted }
-				: {}),
-			...(s.dustExposureFailback !== undefined
-				? { dustExposureFailback: s.dustExposureFailback }
-				: {}),
-			...(s.expiredOnArrival !== undefined
-				? { expiredOnArrival: s.expiredOnArrival }
-				: {}),
-			...(s.funderFeeFailback !== undefined
-				? { funderFeeFailback: s.funderFeeFailback }
-				: {}),
-			...(s.addedWhileRestoreUnproven !== undefined
-				? { addedWhileRestoreUnproven: s.addedWhileRestoreUnproven }
-				: {}),
-			...(s.addedWhileFundingUnaccounted !== undefined
-				? { addedWhileFundingUnaccounted: s.addedWhileFundingUnaccounted }
-				: {})
-		}
-	};
 }
 
 // ─── ShaChainStore ───
@@ -479,6 +420,12 @@ export interface ISerializedChannelState {
 	 * outside that window is byte for byte what it was.
 	 */
 	signedLocalRemovals?: ISerializedHtlcEntry[];
+	/**
+	 * Issue #2098, step 5: the ends of forward legs the host has not taken
+	 * (see IChannelState.forwardLegEnds). Absent when there are none, so a row
+	 * outside such a forward is byte for byte what it was.
+	 */
+	forwardLegEnds?: ISerializedForwardLegEnd[];
 	/** Per-remote-commitment HTLC snapshots for penalty completeness (H2). */
 	revokedHtlcSnapshots?: ISerializedHtlcSnapshot[];
 	compactHtlcHistory?: ICompactHtlcHistory;
@@ -498,6 +445,7 @@ export interface ISerializedChannelState {
 	 * pre-taproot serialized states.
 	 */
 	remoteSigningNonce?: string | null;
+	readonly commitmentProfile?: string;
 	channelType: string | null;
 	localChannelReady: boolean;
 	remoteChannelReady: boolean;
@@ -563,8 +511,19 @@ export interface ISerializedChannelState {
 	closeSpendsSpliceTxid?: string | null;
 	/** Issue #1523: funding (internal hex) the last broadcast force close spends. */
 	closeSpendsFundingTxid?: string;
-	/** Issue #756: fully signed splice txs not yet seen confirmed (txid internal hex). */
-	unconfirmedSpliceTxs?: Array<{ txid: string; txHex: string }>;
+	/**
+	 * Issue #756: fully signed splice txs not yet seen confirmed (txid
+	 * internal hex). Issue #2248: `previous`, the earlier funding a zero-conf
+	 * adoption kept, and `conflict`, the confirmed competing spend that holds
+	 * the channel; a build that predates them drops the members on its next
+	 * write (docs/SPLICE-LOCK-DEPTH.md section 3).
+	 */
+	unconfirmedSpliceTxs?: Array<{
+		txid: string;
+		txHex: string;
+		previous?: ISerializedSplicePreviousFunding;
+		conflict?: ISerializedAdoptedSpliceConflict;
+	}>;
 	/** Issue #760: splices reverted on a confirmed input conflict (display hex). */
 	revertedSplices?: Array<{
 		spliceTxid: string;
@@ -682,6 +641,14 @@ export interface ISerializedChannelState {
 	/** FFOR Variant D epoch record (see IChannelState.ffor). */
 	ffor?: ISerializedFforEpoch | null;
 	fforUsedEpochIds?: string[];
+	/**
+	 * Asset channels only (see IChannelState). Each key is written only when
+	 * the channel has the value, so the row of every other channel is the
+	 * bytes it always was.
+	 */
+	fundingTaprootMerkleRoot?: string;
+	auxiliaryState?: ISerializedAuxiliaryState;
+	lastSentAuxiliaryRecords?: SerializedCustomRecords;
 }
 
 export interface ISerializedSpliceInFlight {
@@ -808,6 +775,181 @@ export function deserializeSpliceInFlight(
 		confirmedHeight: s.confirmedHeight,
 		lockAtDepth: s.lockAtDepth,
 		conflict: s.conflict ? { ...s.conflict } : undefined
+	};
+}
+
+/**
+ * Issue #2248: an unconfirmed zero-conf splice's earlier funding and our
+ * commitment on it (ISplicePreviousFunding). Txid internal hex, amounts and
+ * numbers decimal strings, offsets signed. The signatures are absent once
+ * the channel moved past `localCommitmentNumber`.
+ */
+export interface ISerializedSplicePreviousFunding {
+	fundingTxid: string;
+	fundingOutputIndex: number;
+	fundingSatoshis: string;
+	remoteFundingPubkey: string;
+	localOffsetMsat: string;
+	remoteOffsetMsat: string;
+	remoteCommitmentSignature?: string;
+	remoteHtlcSignatures?: string[];
+	lastSignedCommitFeeratePerKw?: number;
+	lastSignedCommitLeaseBlockheight?: number;
+	localCommitmentNumber: string;
+}
+
+function serializeSplicePreviousFunding(
+	p: ISplicePreviousFunding
+): ISerializedSplicePreviousFunding {
+	return {
+		fundingTxid: p.fundingTxid.toString('hex'),
+		fundingOutputIndex: p.fundingOutputIndex,
+		fundingSatoshis: bigintToStr(p.fundingSatoshis),
+		remoteFundingPubkey: p.remoteFundingPubkey.toString('hex'),
+		localOffsetMsat: bigintToStr(p.localOffsetMsat),
+		remoteOffsetMsat: bigintToStr(p.remoteOffsetMsat),
+		...(p.remoteCommitmentSignature
+			? {
+					remoteCommitmentSignature:
+						p.remoteCommitmentSignature.toString('hex'),
+					remoteHtlcSignatures: (p.remoteHtlcSignatures ?? []).map((s) =>
+						s.toString('hex')
+					)
+			  }
+			: {}),
+		...(p.lastSignedCommitFeeratePerKw !== undefined
+			? { lastSignedCommitFeeratePerKw: p.lastSignedCommitFeeratePerKw }
+			: {}),
+		...(p.lastSignedCommitLeaseBlockheight !== undefined
+			? { lastSignedCommitLeaseBlockheight: p.lastSignedCommitLeaseBlockheight }
+			: {}),
+		localCommitmentNumber: bigintToStr(p.localCommitmentNumber)
+	};
+}
+
+function deserializeSplicePreviousFunding(
+	s: ISerializedSplicePreviousFunding
+): ISplicePreviousFunding {
+	return {
+		fundingTxid: Buffer.from(s.fundingTxid, 'hex'),
+		fundingOutputIndex: s.fundingOutputIndex,
+		fundingSatoshis: strToBigint(s.fundingSatoshis),
+		remoteFundingPubkey: Buffer.from(s.remoteFundingPubkey, 'hex'),
+		localOffsetMsat: strToBigint(s.localOffsetMsat),
+		remoteOffsetMsat: strToBigint(s.remoteOffsetMsat),
+		...(s.remoteCommitmentSignature
+			? {
+					remoteCommitmentSignature: Buffer.from(
+						s.remoteCommitmentSignature,
+						'hex'
+					),
+					remoteHtlcSignatures: (s.remoteHtlcSignatures ?? []).map((h) =>
+						Buffer.from(h, 'hex')
+					)
+			  }
+			: {}),
+		...(s.lastSignedCommitFeeratePerKw !== undefined
+			? { lastSignedCommitFeeratePerKw: s.lastSignedCommitFeeratePerKw }
+			: {}),
+		...(s.lastSignedCommitLeaseBlockheight !== undefined
+			? { lastSignedCommitLeaseBlockheight: s.lastSignedCommitLeaseBlockheight }
+			: {}),
+		localCommitmentNumber: strToBigint(s.localCommitmentNumber)
+	};
+}
+
+/**
+ * The kept record of an entry as read (issue #2248), or nothing when it is
+ * not the shape this build writes. The record is optional and only feeds a
+ * later exit that verifies the kept signatures before using them, so a
+ * malformed one is dropped, never trusted, and never stops the channel's
+ * row from loading: a throw here would skip the whole channel at startup.
+ */
+function readSplicePreviousFunding(s: unknown): {
+	previous?: ISplicePreviousFunding;
+} {
+	if (!s || typeof s !== 'object' || Array.isArray(s)) return {};
+	const r = s as Record<string, unknown>;
+	const hex = (v: unknown, bytes: number): boolean =>
+		typeof v === 'string' && v.length === bytes * 2 && /^[0-9a-f]*$/i.test(v);
+	const whole = (v: unknown): boolean =>
+		typeof v === 'string' && /^[0-9]+$/.test(v);
+	const signed = (v: unknown): boolean =>
+		typeof v === 'string' && /^-?[0-9]+$/.test(v);
+	const optionalNumber = (v: unknown): boolean =>
+		v === undefined || Number.isSafeInteger(v);
+	const signatures =
+		r.remoteCommitmentSignature === undefined
+			? r.remoteHtlcSignatures === undefined
+			: hex(r.remoteCommitmentSignature, 64) &&
+			  (r.remoteHtlcSignatures === undefined ||
+					(Array.isArray(r.remoteHtlcSignatures) &&
+						r.remoteHtlcSignatures.every((h) => hex(h, 64))));
+	if (
+		!hex(r.fundingTxid, 32) ||
+		!Number.isSafeInteger(r.fundingOutputIndex) ||
+		(r.fundingOutputIndex as number) < 0 ||
+		!whole(r.fundingSatoshis) ||
+		!hex(r.remoteFundingPubkey, 33) ||
+		!signed(r.localOffsetMsat) ||
+		!signed(r.remoteOffsetMsat) ||
+		!whole(r.localCommitmentNumber) ||
+		!signatures ||
+		!optionalNumber(r.lastSignedCommitFeeratePerKw) ||
+		!optionalNumber(r.lastSignedCommitLeaseBlockheight)
+	) {
+		return {};
+	}
+	return {
+		previous: deserializeSplicePreviousFunding(
+			r as unknown as ISerializedSplicePreviousFunding
+		)
+	};
+}
+
+/**
+ * Issue #2248: the confirmed competing spend recorded on an adopted
+ * zero-conf splice's entry (IAdoptedSpliceConflict). Every field is a JSON
+ * primitive already, so it is written as it is held.
+ */
+export interface ISerializedAdoptedSpliceConflict {
+	/** Display byte order. */
+	txid: string;
+	inputIndex: number;
+	height: number;
+	at: number;
+}
+
+/**
+ * The recorded conflict of an entry as read (issue #2248), or nothing when
+ * it is not the shape this build writes. Dropped, never fatal to the row,
+ * for the reason readSplicePreviousFunding gives: a throw here would skip
+ * the whole channel at startup. A dropped record is re-raised by the first
+ * chain read after the restart, which reads the competing spend again.
+ */
+function readAdoptedSpliceConflict(s: unknown): {
+	conflict?: IAdoptedSpliceConflict;
+} {
+	if (!s || typeof s !== 'object' || Array.isArray(s)) return {};
+	const r = s as Record<string, unknown>;
+	const count = (v: unknown): boolean =>
+		Number.isSafeInteger(v) && (v as number) >= 0;
+	if (
+		typeof r.txid !== 'string' ||
+		!/^[0-9a-f]{64}$/.test(r.txid) ||
+		!count(r.inputIndex) ||
+		!count(r.height) ||
+		!count(r.at)
+	) {
+		return {};
+	}
+	return {
+		conflict: {
+			txid: r.txid,
+			inputIndex: r.inputIndex as number,
+			height: r.height as number,
+			at: r.at as number
+		}
 	};
 }
 
@@ -942,9 +1084,60 @@ export function deserializeV2InFlight(s: ISerializedV2InFlight): IV2InFlight {
 	};
 }
 
+function channelCommitmentProfile(
+	s: IChannelState | ISerializedChannelState,
+	finalTaproot: boolean | undefined,
+	direction: 'encode' | 'decode'
+): 'simple-taproot-final' | undefined {
+	if (finalTaproot !== true) {
+		assertLegacyCommitmentProfile(s);
+		return undefined;
+	}
+	const raw = s.channelType;
+	// Check the bytes the reader would actually load, including historical
+	// permissive hex decoding. A marked row must additionally carry exact hex.
+	const type = direction === 'decode' ? hexToBuf(raw as string | null) : raw;
+	const hex = Buffer.isBuffer(type) ? type.toString('hex') : undefined;
+	if (!hasCommitmentProfile(s)) {
+		if (Buffer.isBuffer(type) && type.length >= 11) {
+			const flags = FeatureFlags.fromBuffer(type);
+			if (
+				flags.hasFeature(Feature.OPTION_SIMPLE_TAPROOT) &&
+				!flags.hasFeature(Feature.STATIC_REMOTE_KEY) &&
+				!flags.hasFeature(Feature.OPTION_TAPROOT) &&
+				!flags.hasFeature(Feature.OPTION_TAPROOT_OVERLAY)
+			) {
+				throw new UnsupportedCommitmentProfileError(
+					'Missing final Taproot commitment profile'
+				);
+			}
+		}
+		return undefined;
+	}
+	if (
+		s.commitmentProfile !== 'simple-taproot-final' ||
+		hex === undefined ||
+		!isFinalTaprootTypeHex(hex) ||
+		(direction === 'decode' && raw !== hex) ||
+		s.fundingVersion !== 2 ||
+		s.fundingTaprootMerkleRoot !== undefined ||
+		s.auxiliaryState !== undefined ||
+		s.lastSentAuxiliaryRecords !== undefined ||
+		('auxiliaryProvider' in s && s.auxiliaryProvider !== undefined) ||
+		('auxiliaryAnswers' in s && s.auxiliaryAnswers !== undefined)
+	) {
+		throw new UnsupportedCommitmentProfileError(
+			'Invalid final Taproot commitment profile, channel type or funding state'
+		);
+	}
+	return s.commitmentProfile;
+}
+
 export function serializeChannelState(
 	s: IChannelState,
 	options: {
+		/** Permit the final Bitcoin commitment profile in this codec only. */
+		finalTaproot?: boolean;
 		legacyHtlcHistory?: boolean;
 		/**
 		 * Which revoked-commitment snapshots to write. Storage keeps them in
@@ -961,6 +1154,11 @@ export function serializeChannelState(
 		addOnionsByReference?: boolean;
 	} = {}
 ): ISerializedChannelState {
+	const commitmentProfile = channelCommitmentProfile(
+		s,
+		options.finalTaproot,
+		'encode'
+	);
 	const htlcs: ISerializedHtlcEntry[] = [];
 	for (const [key, entry] of s.htlcs) {
 		htlcs.push(serializeHtlcEntry(key, entry));
@@ -1040,6 +1238,13 @@ export function serializeChannelState(
 					serializeHtlcEntry(`received-${e.id}`, e)
 			  )
 			: undefined,
+		...(s.forwardLegEnds?.size
+			? {
+					forwardLegEnds: [...s.forwardLegEnds].map(([key, end]) =>
+						serializeForwardLegEnd(key, end)
+					)
+			  }
+			: {}),
 		revokedHtlcSnapshots,
 		...(compactHistory
 			? { compactHtlcHistory: encodeHtlcHistory(history) }
@@ -1058,6 +1263,7 @@ export function serializeChannelState(
 		remoteCommitmentSignature: bufToHex(s.remoteCommitmentSignature),
 		remoteHtlcSignatures: s.remoteHtlcSignatures.map((b) => b.toString('hex')),
 		remoteSigningNonce: bufToHex(s.remoteSigningNonce ?? null),
+		...(commitmentProfile && { commitmentProfile }),
 		channelType: bufToHex(s.channelType),
 		localChannelReady: s.localChannelReady,
 		remoteChannelReady: s.remoteChannelReady,
@@ -1142,7 +1348,20 @@ export function serializeChannelState(
 		unconfirmedSpliceTxs: s.unconfirmedSpliceTxs?.length
 			? s.unconfirmedSpliceTxs.map((e) => ({
 					txid: e.txid.toString('hex'),
-					txHex: e.txHex
+					txHex: e.txHex,
+					...(e.previous
+						? { previous: serializeSplicePreviousFunding(e.previous) }
+						: {}),
+					...(e.conflict
+						? {
+								conflict: {
+									txid: e.conflict.txid,
+									inputIndex: e.conflict.inputIndex,
+									height: e.conflict.height,
+									at: e.conflict.at
+								}
+						  }
+						: {})
 			  }))
 			: undefined,
 		revertedSplices: s.revertedSplices?.length
@@ -1202,7 +1421,18 @@ export function serializeChannelState(
 		ffor: s.ffor ? serializeFforEpoch(s.ffor) : null,
 		fforUsedEpochIds: s.fforUsedEpochIds?.length
 			? [...s.fforUsedEpochIds]
-			: undefined
+			: undefined,
+		// Asset channels only. Conditional on purpose: a row without asset
+		// state gains no key, so it and every recovery frame that carries it
+		// hash as they did before asset channels existed.
+		...serializeAssetChannelFields(s),
+		...(s.lastSentAuxiliaryRecords
+			? {
+					lastSentAuxiliaryRecords: serializeCustomRecords(
+						s.lastSentAuxiliaryRecords
+					)
+			  }
+			: {})
 	};
 }
 
@@ -1603,8 +1833,14 @@ export function deserializeFforEpoch(
 }
 
 export function deserializeChannelState(
-	s: ISerializedChannelState
+	s: ISerializedChannelState,
+	options: { finalTaproot?: boolean } = {}
 ): IChannelState {
+	const commitmentProfile = channelCommitmentProfile(
+		s,
+		options.finalTaproot,
+		'decode'
+	);
 	const htlcs = new Map<string, IHtlcEntry>();
 	for (const h of s.htlcs) {
 		const { key, entry } = deserializeHtlcEntry(h);
@@ -1684,6 +1920,13 @@ export function deserializeChannelState(
 		signedLocalRemovals: s.signedLocalRemovals?.length
 			? s.signedLocalRemovals.map((h) => deserializeHtlcEntry(h).entry)
 			: undefined,
+		...(s.forwardLegEnds?.length
+			? {
+					forwardLegEnds: new Map(
+						s.forwardLegEnds.map((end) => deserializeForwardLegEnd(end))
+					)
+			  }
+			: {}),
 		revokedHtlcSnapshots,
 		...(s.compactHtlcHistory !== undefined ||
 		isFforConcurrentVersion(s.ffor?.concurrentVersion)
@@ -1710,6 +1953,7 @@ export function deserializeChannelState(
 			Buffer.from(h, 'hex')
 		),
 		remoteSigningNonce: hexToBuf(s.remoteSigningNonce) ?? undefined,
+		...(commitmentProfile && { commitmentProfile }),
 		channelType: hexToBuf(s.channelType),
 		localChannelReady: s.localChannelReady,
 		remoteChannelReady: s.remoteChannelReady,
@@ -1797,7 +2041,9 @@ export function deserializeChannelState(
 		unconfirmedSpliceTxs: s.unconfirmedSpliceTxs?.length
 			? s.unconfirmedSpliceTxs.map((e) => ({
 					txid: Buffer.from(e.txid, 'hex'),
-					txHex: e.txHex
+					txHex: e.txHex,
+					...(e.previous ? readSplicePreviousFunding(e.previous) : {}),
+					...(e.conflict ? readAdoptedSpliceConflict(e.conflict) : {})
 			  }))
 			: [],
 		revertedSplices: s.revertedSplices?.length
@@ -1857,8 +2103,161 @@ export function deserializeChannelState(
 		ffor: s.ffor ? deserializeFforEpoch(s.ffor) : null,
 		fforUsedEpochIds: s.fforUsedEpochIds?.length
 			? [...s.fforUsedEpochIds]
-			: undefined
+			: undefined,
+		...(s.fundingTaprootMerkleRoot !== undefined
+			? {
+					fundingTaprootMerkleRoot: deserializeFundingTaprootMerkleRoot(
+						s.fundingTaprootMerkleRoot
+					)
+			  }
+			: {}),
+		...(s.auxiliaryState !== undefined
+			? { auxiliaryState: deserializeAuxiliaryState(s.auxiliaryState) }
+			: {}),
+		...(s.lastSentAuxiliaryRecords !== undefined
+			? {
+					lastSentAuxiliaryRecords: deserializeCustomRecords(
+						s.lastSentAuxiliaryRecords
+					)
+			  }
+			: {})
 	};
+}
+
+/** A stored asset funding root: exactly 32 bytes of lowercase hex, or a throw. */
+/**
+ * The funding root and asset state of an asset channel, and no key at all
+ * for any other channel. An asset channel is stored whole or not at all:
+ * the overlay channel type, the funding root and the asset state are only
+ * runnable together, so a state that has one without the others is refused
+ * here, at the save, where the fault is, and not at the next start. Each
+ * value goes through the reader's own checks for the same reason.
+ */
+function serializeAssetChannelFields(
+	s: IChannelState
+): Pick<
+	ISerializedChannelState,
+	'fundingTaprootMerkleRoot' | 'auxiliaryState'
+> {
+	if (
+		s.auxiliaryState === undefined &&
+		s.fundingTaprootMerkleRoot === undefined &&
+		!isOverlayChannel(s.channelType)
+	) {
+		return {};
+	}
+	const id = (s.channelId ?? s.temporaryChannelId).toString('hex');
+	if (!s.auxiliaryState || !s.fundingTaprootMerkleRoot) {
+		throw new Error(
+			`Refusing to store an incomplete asset channel (${id}): the overlay channel type, the funding root and the asset state go together`
+		);
+	}
+	if (!Buffer.isBuffer(s.fundingTaprootMerkleRoot)) {
+		throw new Error('Malformed asset funding root');
+	}
+	const fundingTaprootMerkleRoot = s.fundingTaprootMerkleRoot.toString('hex');
+	deserializeFundingTaprootMerkleRoot(fundingTaprootMerkleRoot);
+	return {
+		fundingTaprootMerkleRoot,
+		auxiliaryState: serializeAuxiliaryState(s.auxiliaryState)
+	};
+}
+
+/** Whether a channel row, as the codec writes it, carries any mark of an asset channel. */
+function channelRowCarriesAssetState(row: unknown): boolean {
+	if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
+	const fields = row as Record<string, unknown>;
+	if (
+		fields.auxiliaryState !== undefined ||
+		fields.fundingTaprootMerkleRoot !== undefined
+	) {
+		return true;
+	}
+	return (
+		typeof fields.channelType === 'string' &&
+		/^(?:[0-9a-f]{2})+$/i.test(fields.channelType) &&
+		isOverlayChannel(Buffer.from(fields.channelType, 'hex'))
+	);
+}
+
+/**
+ * The stored form of an asset channel's row: the row inside an envelope.
+ *
+ * A release from before asset channels reads a channel row field by field
+ * and ignores keys it does not know, so it would load an asset channel as
+ * an ordinary one and write it back without its asset state. It cannot
+ * decode this envelope at all: it skips the row as corrupt, reports it and
+ * leaves it as it is, and the channel is whole again under a release that
+ * knows it.
+ */
+export interface IStoredAssetChannelRow {
+	assetChannelRow: 1;
+	channel: ISerializedChannelState;
+}
+
+/**
+ * The form a channel row is stored in. A channel without asset state is
+ * stored as the row it always was, byte for byte; an asset channel is
+ * stored in its envelope (IStoredAssetChannelRow).
+ */
+export function channelRowToStore(
+	row: ISerializedChannelState
+): ISerializedChannelState | IStoredAssetChannelRow {
+	assertLegacyCommitmentProfile(row);
+	return channelRowCarriesAssetState(row)
+		? { assetChannelRow: 1, channel: row }
+		: row;
+}
+
+/**
+ * The channel row inside its stored form, or a throw. The reader takes
+ * exactly what the writer makes: an envelope of this version around a row
+ * of an asset channel, or a bare row of a channel that is not one. An
+ * asset channel's row outside its envelope was written by nothing that
+ * knows asset channels, and is refused.
+ */
+export function channelRowFromStore(stored: unknown): ISerializedChannelState {
+	assertLegacyCommitmentProfile(stored);
+	if (
+		stored &&
+		typeof stored === 'object' &&
+		!Array.isArray(stored) &&
+		'assetChannelRow' in stored
+	) {
+		const envelope = stored as Record<string, unknown>;
+		assertLegacyCommitmentProfile(envelope.channel);
+		if (
+			envelope.assetChannelRow !== 1 ||
+			Object.keys(envelope).length !== 2 ||
+			!channelRowCarriesAssetState(envelope.channel)
+		) {
+			throw new Error('Malformed stored asset channel row');
+		}
+		return envelope.channel as ISerializedChannelState;
+	}
+	if (channelRowCarriesAssetState(stored)) {
+		throw new Error('An asset channel row is stored without its envelope');
+	}
+	return stored as ISerializedChannelState;
+}
+
+/**
+ * Whether a parsed channel row, stored or bare, belongs to an asset
+ * channel, told from its keys alone and without decoding it. A loader that
+ * skips rows it cannot decode uses this to tell an unreadable asset row
+ * from any other, because an asset channel that is silently left out is
+ * neither run nor watched.
+ */
+export function serializedChannelCarriesAssetState(row: unknown): boolean {
+	if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
+	return 'assetChannelRow' in row || channelRowCarriesAssetState(row);
+}
+
+function deserializeFundingTaprootMerkleRoot(hex: string): Buffer {
+	if (typeof hex !== 'string' || !/^[0-9a-f]{64}$/.test(hex)) {
+		throw new Error('Malformed serialized asset funding root');
+	}
+	return Buffer.from(hex, 'hex');
 }
 
 // ─── IPaymentInfo ───
@@ -1878,6 +2277,12 @@ export interface ISerializedPaymentInfo {
 	sentMsat?: string;
 	/** Msat an incoming payment's settled HTLCs paid, when amountMsat is not that. */
 	receivedMsat?: string;
+	/** Carried by asset HTLCs; present only then. */
+	auxiliary?: true;
+	/** OUTGOING asset payment: what it is worth to the payee. */
+	auxiliaryValueMsat?: string;
+	/** A PENDING record a restore left without its channel; present only then. */
+	unresolved?: { code: string; channelIds: string[] };
 	status: string;
 	direction: string;
 	route?: string; // JSON string
@@ -1910,6 +2315,20 @@ export function serializePaymentInfo(p: IPaymentInfo): ISerializedPaymentInfo {
 		...(p.sentMsat !== undefined ? { sentMsat: bigintToStr(p.sentMsat) } : {}),
 		...(p.receivedMsat !== undefined
 			? { receivedMsat: bigintToStr(p.receivedMsat) }
+			: {}),
+		...(p.auxiliary === true ? { auxiliary: true as const } : {}),
+		...(p.auxiliaryValueMsat !== undefined
+			? { auxiliaryValueMsat: bigintToStr(p.auxiliaryValueMsat) }
+			: {}),
+		// Only a PENDING record is unresolved: one that has an outcome is
+		// written without the mark, whatever its object still carries.
+		...(p.unresolved && (p.status as string) === 'PENDING'
+			? {
+					unresolved: {
+						code: p.unresolved.code,
+						channelIds: [...p.unresolved.channelIds]
+					}
+			  }
 			: {}),
 		status: p.status,
 		direction: p.direction,
@@ -1968,6 +2387,18 @@ export function deserializePaymentInfo(
 		...(s.sentMsat !== undefined ? { sentMsat: strToBigint(s.sentMsat) } : {}),
 		...(s.receivedMsat !== undefined
 			? { receivedMsat: strToBigint(s.receivedMsat) }
+			: {}),
+		...(s.auxiliary === true ? { auxiliary: true as const } : {}),
+		...(s.auxiliaryValueMsat !== undefined
+			? { auxiliaryValueMsat: strToBigint(s.auxiliaryValueMsat) }
+			: {}),
+		...(s.unresolved && s.status === 'PENDING'
+			? {
+					unresolved: {
+						code: s.unresolved.code as 'CHANNEL_OMITTED_AT_RESTORE',
+						channelIds: [...s.unresolved.channelIds]
+					}
+			  }
 			: {}),
 		status: s.status as PaymentStatus,
 		direction: s.direction as PaymentDirection,
@@ -2117,6 +2548,8 @@ export interface ISerializedInvoiceInfo {
 	jitFee?: { flatFeeSat: number; feePpm: number };
 	minFinalCltvExpiry?: number;
 	paymentMetadata?: string;
+	/** Paid by asset HTLCs; present only then. */
+	auxiliary?: true;
 }
 
 export function serializeInvoiceInfo(
@@ -2137,7 +2570,8 @@ export function serializeInvoiceInfo(
 		cancelledAt: invoice.cancelledAt,
 		jitFee: invoice.jitFee,
 		minFinalCltvExpiry: invoice.minFinalCltvExpiry,
-		paymentMetadata: invoice.paymentMetadata
+		paymentMetadata: invoice.paymentMetadata,
+		...(invoice.auxiliary === true ? { auxiliary: true as const } : {})
 	};
 }
 
@@ -2160,6 +2594,7 @@ export function deserializeInvoiceInfo(
 		// A row written before #770 has none: the final hop then enforces
 		// the node default, which is what it advertised.
 		minFinalCltvExpiry: s.minFinalCltvExpiry,
-		paymentMetadata: s.paymentMetadata
+		paymentMetadata: s.paymentMetadata,
+		...(s.auxiliary === true ? { auxiliary: true as const } : {})
 	};
 }

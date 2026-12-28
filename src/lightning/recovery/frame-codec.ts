@@ -28,13 +28,20 @@ import {
 	serializeChainMonitorState,
 	deserializeChainMonitorState,
 	serializePaymentInfo,
-	deserializePaymentInfo
+	deserializePaymentInfo,
+	serializedChannelCarriesAssetState
 } from '../storage/serialization';
+import { isOverlayChannel } from '../channel/types';
 import {
 	addWithoutOnion,
 	hasReferencedAddOnions,
 	restoreAddOnion
 } from '../storage/add-onion';
+import {
+	decodeForwardingRow,
+	encodeForwardingRow
+} from '../storage/forwarding-row-serialization';
+import type { EncodedForwardingRow } from '../storage/forwarding-row-serialization';
 import { usesCompactHtlcHistory } from '../storage/htlc-history';
 import type {
 	IForwardingEvent,
@@ -42,6 +49,8 @@ import type {
 	IRecoveryOutboxMessage
 } from '../storage/types';
 import type {
+	IOriginalDeviceStreamHead,
+	IOriginalDeviceStreamHeads,
 	RecoveryDurability,
 	RecoveryFrame,
 	RecoveryMutation,
@@ -101,14 +110,9 @@ type IEncodedInvoice = Omit<IInvoiceInfo, 'amountMsat'> & {
 	amountMsat?: string;
 };
 
-type IEncodedForwardingEvent = Omit<
-	Omit<IForwardingEvent, 'id'>,
-	'amountInMsat' | 'amountOutMsat' | 'feeMsat'
-> & {
-	amountInMsat: string;
-	amountOutMsat: string;
-	feeMsat: string;
-};
+type IEncodedForwardingEvent = EncodedForwardingRow<
+	Omit<IForwardingEvent, 'id'>
+>;
 
 function encodeInvoice(invoice: IInvoiceInfo): IEncodedInvoice {
 	const { amountMsat, ...rest } = invoice;
@@ -124,28 +128,6 @@ function decodeInvoice(encoded: IEncodedInvoice): IInvoiceInfo {
 		: { ...rest };
 }
 
-function encodeForwardingEvent(
-	event: Omit<IForwardingEvent, 'id'>
-): IEncodedForwardingEvent {
-	return {
-		...event,
-		amountInMsat: event.amountInMsat.toString(),
-		amountOutMsat: event.amountOutMsat.toString(),
-		feeMsat: event.feeMsat.toString()
-	};
-}
-
-function decodeForwardingEvent(
-	encoded: IEncodedForwardingEvent
-): Omit<IForwardingEvent, 'id'> {
-	return {
-		...encoded,
-		amountInMsat: BigInt(encoded.amountInMsat),
-		amountOutMsat: BigInt(encoded.amountOutMsat),
-		feeMsat: BigInt(encoded.feeMsat)
-	};
-}
-
 interface IEncodedFrame {
 	version: RecoveryFrame['version'];
 	writerEpoch: string;
@@ -157,6 +139,7 @@ interface IEncodedFrame {
 	durability?: RecoveryDurability;
 	durabilityPolicy?: number;
 	snapshot?: IEncodedSnapshot;
+	originalDeviceChannel?: RecoveryFrame['originalDeviceChannel'];
 }
 
 /** The only durability values a frame may declare (spec 5.8). */
@@ -190,7 +173,7 @@ function encodeMutation(
 				state: serializeChannelState(mutation.state, {
 					legacyHtlcHistory: version === 1,
 					htlcHistory: 'unsaved',
-					addOnionsByReference: version === 4
+					addOnionsByReference: version >= 4
 				}),
 				peerPubkey: mutation.peerPubkey
 			};
@@ -270,7 +253,7 @@ function encodeMutation(
 		case 'forwarding_event':
 			return {
 				type: mutation.type,
-				event: encodeForwardingEvent(mutation.event)
+				event: encodeForwardingRow(mutation.event)
 			};
 		case 'channel_closed':
 			return { type: mutation.type, channelId: mutation.channelId };
@@ -382,7 +365,7 @@ function decodeMutation(encoded: IEncodedMutation): RecoveryMutation {
 		case 'forwarding_event':
 			return {
 				type: encoded.type,
-				event: decodeForwardingEvent(encoded.event as IEncodedForwardingEvent)
+				event: decodeForwardingRow(encoded.event as IEncodedForwardingEvent)
 			};
 		case 'channel_closed':
 			return { type: encoded.type, channelId: encoded.channelId as string };
@@ -443,7 +426,7 @@ function encodeSnapshot(
 			channelId: c.channelId,
 			state: serializeChannelState(c.state, {
 				legacyHtlcHistory: version === 1,
-				addOnionsByReference: version === 4
+				addOnionsByReference: version >= 4
 			}),
 			peerPubkey: c.peerPubkey
 		})),
@@ -482,9 +465,11 @@ function encodeSnapshot(
 			paymentHash: i.paymentHash,
 			pathId: i.pathId.toString('hex')
 		})),
-		forwardingEvents: snapshot.forwardingEvents.map(encodeForwardingEvent),
+		forwardingEvents: snapshot.forwardingEvents.map((event) =>
+			encodeForwardingRow(event)
+		),
 		outbox: snapshot.outbox.map((row) => {
-			const rest = version === 4 ? outboxAddWithoutOnion(snapshot, row) : null;
+			const rest = version >= 4 ? outboxAddWithoutOnion(snapshot, row) : null;
 			return {
 				...encodeOutboundMessage(row),
 				...(rest
@@ -595,7 +580,9 @@ function decodeSnapshot(encoded: IEncodedSnapshot): RecoverySnapshot {
 			paymentHash: i.paymentHash,
 			pathId: Buffer.from(i.pathId, 'hex')
 		})),
-		forwardingEvents: encoded.forwardingEvents.map(decodeForwardingEvent),
+		forwardingEvents: encoded.forwardingEvents.map((event) =>
+			decodeForwardingRow(event)
+		),
 		outbox: encoded.outbox.map((row) => {
 			const message = decodeOutboundMessage(row);
 			if (row.onionFromHtlc === true) {
@@ -644,12 +631,28 @@ export function frameVersionForContent(
 	// entry carries, which would otherwise take every add's onion twice and
 	// let one channel with hundreds of HTLCs in flight outgrow a guardian
 	// record. Releases before it would replay those adds truncated.
+	if (frame.originalDeviceChannel) return 6;
 	const states = [
 		...frame.mutations.flatMap((mutation) =>
 			mutation.type === 'channel_state' ? [mutation.state] : []
 		),
 		...(frame.snapshot?.channels.map((channel) => channel.state) ?? [])
 	];
+	// Version 5 is a version 4 frame that carries the state of an asset
+	// channel. A release before it reads a channel state without its asset
+	// keys and would restore the channel as an ordinary one, so it must
+	// refuse the version. A frame with no asset channel in it keeps the
+	// version it always had.
+	if (
+		states.some(
+			(state) =>
+				state.auxiliaryState !== undefined ||
+				state.fundingTaprootMerkleRoot !== undefined ||
+				isOverlayChannel(state.channelType)
+		)
+	) {
+		return 5;
+	}
 	if (
 		states.some(hasReferencedAddOnions) ||
 		frame.snapshot?.outbox.some(
@@ -666,6 +669,99 @@ export function frameVersionForContent(
 	)
 		? 2
 		: 1;
+}
+
+/** A generation 6 frame's stream heads in their one order (#2151 Step 7, 2.3). */
+const STREAM_KEYS = ['update', 'splice', 'channelType', 'conversion'] as const;
+
+/** The heads rebuilt in that order, each exactly `{ sequence, hash }`; any other shape is refused. */
+function originalDeviceStreams(value: unknown): IOriginalDeviceStreamHeads {
+	const heads = value as Record<string, Record<string, unknown> | null>;
+	if (
+		!heads ||
+		typeof heads !== 'object' ||
+		Array.isArray(heads) ||
+		Object.keys(heads).length !== STREAM_KEYS.length ||
+		STREAM_KEYS.some((key): boolean => {
+			const head = heads[key];
+			return (
+				!head ||
+				typeof head !== 'object' ||
+				Object.keys(head).length !== 2 ||
+				!Number.isSafeInteger(head.sequence) ||
+				(head.sequence as number) < 0 ||
+				typeof head.hash !== 'string' ||
+				!/^[a-f0-9]{64}$/.test(head.hash)
+			);
+		})
+	)
+		throw Error('Invalid original-device asset channel recovery frame');
+	const head = (
+		key: (typeof STREAM_KEYS)[number]
+	): IOriginalDeviceStreamHead => ({
+		sequence: heads[key]!.sequence as number,
+		hash: heads[key]!.hash as string
+	});
+	return {
+		update: head('update'),
+		splice: head('splice'),
+		channelType: head('channelType'),
+		conversion: head('conversion')
+	};
+}
+
+function originalDeviceCheckpoint(
+	frame: RecoveryFrame
+): NonNullable<RecoveryFrame['originalDeviceChannel']> {
+	const row = frame.originalDeviceChannel;
+	if (
+		!row ||
+		frame.version !== 6 ||
+		frame.writerEpoch !== 1n ||
+		frame.sequence < 1n ||
+		frame.sequence > BigInt(Number.MAX_SAFE_INTEGER) ||
+		frame.previousFrameHash.length !== 32 ||
+		(frame.sequence === 1n) !==
+			frame.previousFrameHash.equals(Buffer.alloc(32)) ||
+		!Number.isSafeInteger(frame.timestamp) ||
+		frame.timestamp < 0 ||
+		frame.mutations.length ||
+		frame.outboundMessages.length ||
+		frame.snapshot ||
+		frame.durability !== 'local' ||
+		frame.durabilityPolicy !== undefined ||
+		!Number.isSafeInteger(row.channelIndex) ||
+		row.channelIndex < 0 ||
+		row.channelIndex > 0x7fffffff ||
+		!Number.isSafeInteger(row.spliceSequence) ||
+		row.spliceSequence < 0 ||
+		typeof row.channelId !== 'string' ||
+		!/^[a-f0-9]{64}$/.test(row.channelId) ||
+		typeof row.spliceHash !== 'string' ||
+		!/^[a-f0-9]{64}$/.test(row.spliceHash) ||
+		typeof row.fundingOutpoint !== 'string' ||
+		!/^[a-f0-9]{64}:(0|[1-9][0-9]{0,9})$/.test(row.fundingOutpoint) ||
+		Number(row.fundingOutpoint.slice(65)) > 0xffffffff ||
+		typeof row.openingRecord !== 'string' ||
+		!row.openingRecord.startsWith('enc1:') ||
+		typeof row.openingNonces !== 'string' ||
+		!row.openingNonces.startsWith('enc1:')
+	)
+		throw Error('Invalid original-device asset channel recovery frame');
+	return {
+		channelId: row.channelId,
+		channelIndex: row.channelIndex,
+		fundingOutpoint: row.fundingOutpoint,
+		openingRecord: row.openingRecord,
+		openingNonces: row.openingNonces,
+		spliceSequence: row.spliceSequence,
+		spliceHash: row.spliceHash,
+		// The key's presence tells the two forms apart (#2151 Step 7, 2.3):
+		// a frame without it encodes byte for byte as before.
+		...(row.streams !== undefined && {
+			streams: originalDeviceStreams(row.streams)
+		})
+	};
 }
 
 /** Encode a frame to the plaintext bytes the frame hash commits to. */
@@ -699,30 +795,47 @@ export function encodeFrame(frame: RecoveryFrame): Buffer {
 	if (frame.snapshot) {
 		encoded.snapshot = encodeSnapshot(frame.snapshot, frame.version);
 	}
+	if (frame.version === 6 || frame.originalDeviceChannel !== undefined)
+		encoded.originalDeviceChannel = originalDeviceCheckpoint(frame);
 	return Buffer.from(JSON.stringify(encoded), 'utf8');
 }
 
 /** Decode plaintext frame bytes. Throws on any malformed content. */
-export function decodeFrame(plaintext: Buffer): RecoveryFrame {
+export function decodeFrame(
+	plaintext: Buffer,
+	options?: { originalDevice: true }
+): RecoveryFrame {
 	const encoded = JSON.parse(plaintext.toString('utf8')) as IEncodedFrame;
 	if (
 		encoded.version !== 1 &&
 		encoded.version !== 2 &&
 		encoded.version !== 3 &&
-		encoded.version !== 4
+		encoded.version !== 4 &&
+		encoded.version !== 5 &&
+		!(encoded.version === 6 && options?.originalDevice === true)
 	) {
 		throw new Error(`Unsupported recovery frame version: ${encoded.version}`);
 	}
+	if (encoded.version !== 6 && encoded.originalDeviceChannel !== undefined)
+		throw Error('Original-device channel recovery requires a version 6 frame');
+	const encodedStates = [
+		...encoded.mutations.flatMap((mutation) =>
+			mutation.type === 'channel_state'
+				? [mutation.state as ISerializedChannelState]
+				: []
+		),
+		...(encoded.snapshot?.channels.map((channel) => channel.state) ?? [])
+	];
+	// The writer marks every frame that carries asset channel state as
+	// version 5, so the reader holds a frame to the same rule.
 	if (
-		encoded.version !== 4 &&
-		([
-			...encoded.mutations.flatMap((mutation) =>
-				mutation.type === 'channel_state'
-					? [mutation.state as ISerializedChannelState]
-					: []
-			),
-			...(encoded.snapshot?.channels.map((channel) => channel.state) ?? [])
-		].some((state) =>
+		encoded.version !== 5 &&
+		encodedStates.some(serializedChannelCarriesAssetState)
+	)
+		throw new Error('Asset channel state requires recovery frame version 5');
+	if (
+		encoded.version < 4 &&
+		(encodedStates.some((state) =>
 			(state.pendingLocalUpdates ?? []).some((u) => u.onionFromHtlc === true)
 		) ||
 			encoded.snapshot?.outbox.some((row) => row.onionFromHtlc === true))
@@ -788,6 +901,12 @@ export function decodeFrame(plaintext: Buffer): RecoveryFrame {
 	}
 	if (encoded.snapshot) {
 		frame.snapshot = decodeSnapshot(encoded.snapshot);
+	}
+	if (encoded.version === 6) {
+		frame.originalDeviceChannel = encoded.originalDeviceChannel;
+		frame.originalDeviceChannel = originalDeviceCheckpoint(frame);
+		if (!encodeFrame(frame).equals(plaintext))
+			throw Error('Noncanonical original-device asset channel recovery frame');
 	}
 	return frame;
 }

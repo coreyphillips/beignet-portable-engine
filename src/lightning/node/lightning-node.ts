@@ -1,3 +1,19 @@
+import {
+	completeAssetSplicePaymentsHost,
+	completeAssetSpliceRecoveryHost
+} from '../channel/asset-splice-update-transport';
+import { completeAssetCloseHost } from '../channel/asset-close-provider';
+import { completeAssetConversionHost } from '../channel/asset-conversion-transport';
+import type { AssetUpdateChange } from '../channel/asset-splice-update-provider';
+import {
+	completeAssetSpliceHost,
+	type IStartAssetSplice
+} from '../channel/asset-splice-transport';
+import {
+	finalOpeningChannelType,
+	finalOpeningDependencies,
+	finalOpeningNegotiated
+} from '../features/final-opening';
 /**
  * Lightning Node API: Top-level orchestrator.
  *
@@ -29,7 +45,9 @@ import {
 import { archiveFforChainEvidence } from '../ffor/voucher-chain';
 import { FforVoucherIndex } from '../ffor/voucher-index';
 import {
+	deserializeChainMonitorState,
 	deserializeChannelState,
+	serializeChainMonitorState,
 	serializeChannelState
 } from '../storage/serialization';
 import { SPLICE_LOCK_DEPTH_ACCEPT_MAX } from '../message/splice';
@@ -58,12 +76,48 @@ import {
 	encodeSpliceConflict,
 	encodeSpliceConflictAck
 } from '../message/splice-conflict';
+import {
+	attachConversionChain,
+	type ConversionConflictCheck,
+	type IConversionChainHandle
+} from '../channel/asset-conversion-conflict';
+import type {
+	IConversionBumpResult,
+	IConversionCancelResult,
+	IConversionStartResult
+} from '../channel/asset-opening-provider';
+import { finalBranchReaders } from '../storage/final-branch-readers';
+import {
+	assetUpdateChainEnd,
+	assetUpdateOutbox
+} from '../storage/asset-update-outbox';
+import type { SqliteStorage } from '../storage/sqlite-storage';
 import { TypedEmitter } from '../../utils/typed-emitter';
 import type { TxidHex } from '../../utils/identifiers';
 import type { LightningNodeEvents, NodeErrorCode } from './events';
 import { randomBytes, sha256 } from '../crypto/provider';
 import type { ILogger } from '../../logger';
-import { getPublicKey } from '../crypto/ecdh';
+import {
+	finalChannelOutputClaims,
+	finalOpeningOutputClaims,
+	sponsorFinalClaim
+} from '../chain/final-output-claims';
+import { assetOpeningOutputClaims } from '../chain/asset-opening-claims';
+import {
+	assetAnchorCoins,
+	assetHtlcEndedKey,
+	assetHtlcHeldOutpoints,
+	assetHtlcRetiredKey,
+	assetHtlcSelections,
+	assetSponsorCoinSatoshis,
+	assetSponsorLedgerCount,
+	paysAssetHtlcClaims,
+	type IAssetSponsorLedgerHtlc,
+	type IProfileClaims
+} from '../chain/asset-htlc-claims';
+import { finalDaemonForNode } from '../storage/final-daemon-admission';
+import { requireLegacyWallet } from '../storage/wallet-format-guard';
+import { getPublicKey, isValidPublicKey } from '../crypto/ecdh';
 import {
 	signMessageWithKey,
 	verifyMessageSignature
@@ -81,11 +135,75 @@ import {
 	payInfoRequiresUnknownFeature,
 	resolveIntroductionNode
 } from '../onion/blinded-path';
+import { auxiliaryUnsupported } from '../channel/auxiliary-guard';
 import type { IPerChannelKeys } from '../channel/channel-manager';
+import { auxiliaryHtlcDecisionOf } from '../channel/auxiliary';
 import { ChannelManager, txInputOutpoints } from '../channel/channel-manager';
 import type { ChannelResult } from '../channel/types';
+import type {
+	IAuxiliaryChannelConfig,
+	IAuxiliaryFundingOptions,
+	IAuxiliaryChannelHtlc,
+	IAuxiliaryChannelInfo,
+	IAuxiliaryPayment,
+	IAuxiliaryPaymentHtlc,
+	IAuxiliaryFundingDescriptor
+} from '../channel/auxiliary-funding';
+import type { IAssetUpdateAmount } from '../channel/asset-splice-update-provider';
+import type {
+	IAuxiliaryForwardLegResolution,
+	IAuxiliaryForwardRequest,
+	IAuxiliaryForwardTerms
+} from '../channel/auxiliary-forward';
+import {
+	ASSET_FORWARD_LEDGER_PREFIX,
+	AssetForwardRows,
+	assetForwardRowId,
+	outKeyOf,
+	type AssetForwardEnded,
+	type IAssetForwardIn,
+	type IAssetForwardRow
+} from './asset-forward-rows';
+import {
+	assetSplicePayments,
+	auxiliaryForwards,
+	auxiliaryPartsReceived,
+	auxiliaryPartsSent
+} from '../channel/auxiliary-switch';
+import { copyCustomRecords } from '../message/custom-records';
+import {
+	AuxiliaryGuardianModeError,
+	AuxiliaryGuardianStartError,
+	auxiliaryRestoreRefusal,
+	isGuardianRecoveryMode
+} from '../recovery/auxiliary-restore';
+import {
+	FixedOutputFeeBudgetExhaustedError,
+	FixedOutputFeeError,
+	fixedOutputFeePolicyRefusal
+} from '../wallet/fixed-output-fees';
 import type { ISpliceWalletInput } from '../channel/channel';
 import { Channel } from '../channel/channel';
+import type {
+	IEarlierSignatureExport,
+	IEarlierSignatureOperatorValues
+} from '../channel/earlier-signature';
+import {
+	EARLIER_SIGNATURE_IMPORT_REFUSED,
+	earlierFundingLeg
+} from '../channel/earlier-signature';
+import {
+	adoptedSplicePredecessor,
+	adoptedSpliceWatchedInputs,
+	conflictedLocalBalanceMsat,
+	fundingConflictReason,
+	heldSpliceEntry
+} from '../channel/channel-helpers';
+import {
+	DEFAULT_AUXILIARY_MAX_HTLCS,
+	auxiliaryMaxHtlcs
+} from '../channel/auxiliary';
+import { countPendingHtlcs } from '../channel/htlc-policy';
 import { isValidShutdownScript } from '../channel/validation';
 import {
 	estimateSpliceTxWeight,
@@ -102,7 +220,7 @@ import type {
 	ICompositeSpliceStartResult
 } from './composite-splice-engine';
 import type { ICompositeSpliceRecord } from '../channel/composite-splice-record';
-import type { IHtlcEntry } from '../channel/types';
+import type { IHtlcEntry, IHtlcForwardTerms } from '../channel/types';
 import {
 	ChannelState,
 	ChannelRole,
@@ -112,7 +230,9 @@ import {
 	BITCOIN_CHAIN_HASH,
 	TESTNET_CHAIN_HASH,
 	REGTEST_CHAIN_HASH,
-	SIGNET_CHAIN_HASH
+	SIGNET_CHAIN_HASH,
+	isFixedAssetHtlcChannel,
+	isOverlayChannel
 } from '../channel/types';
 import type {
 	IPeerDialOptions,
@@ -139,7 +259,14 @@ import {
 } from '../gossip/pathfinding';
 import type { IPayAllRouteResult } from '../gossip/pay-all';
 import { findPayAllRoute } from '../gossip/pay-all';
-import type { IPayAllBudget, IPayAllQuote } from './types';
+import type {
+	IPayAllBudget,
+	IPayAllQuote,
+	IAuxiliaryAdvertisement,
+	AuxiliaryPaymentGate,
+	AuxiliaryForwardGate,
+	IAuxiliaryGatedForward
+} from './types';
 import type { IRapidGossipResult } from '../gossip/rapid-sync';
 import {
 	applyRapidGossipSnapshot,
@@ -254,6 +381,14 @@ import {
 } from '../invoice/types';
 import { MessageType } from '../message/types';
 import {
+	assetOpeningDependencies,
+	assetOpeningNegotiated,
+	ASSET_OPENING_TYPE_HEX,
+	ASSET_SPLICE_RECOVERY_TYPE_HEX,
+	isAssetOpeningType
+} from '../features/asset-opening';
+import { completeAssetOpeningHost } from '../channel/asset-opening-coordinator';
+import {
 	PEER_STORAGE_MAX_BYTES,
 	encodePeerStorageMessage,
 	decodePeerStorageMessage,
@@ -345,6 +480,8 @@ import type {
 	ILightningError,
 	ILightningBalance,
 	IFundingProvider,
+	IFinalSponsorStatus,
+	ISponsorCoinRule,
 	IUtxoSelectionOpts,
 	IFeeEstimator,
 	IPaymentRetryContext,
@@ -359,6 +496,7 @@ import type {
 	HoldCancelReason,
 	HoldInvoiceState,
 	ISendPaymentOptions,
+	ISendToRouteOptions,
 	IOutgoingPaymentResolution,
 	IOutgoingHtlcView,
 	OutgoingHtlcState,
@@ -388,7 +526,12 @@ import {
 	LightningPaymentError,
 	PaymentWaitTimeoutError,
 	InvalidChannelOpenError,
+	AuxiliaryPaymentError,
+	AuxiliaryInvoiceError,
+	PaymentUnresolvedError,
 	ChannelFundingUnavailableError,
+	AuxiliaryChannelRowError,
+	AuxiliaryProviderRequiredError,
 	ChannelFundingUnavailableCode,
 	InvalidSpliceError,
 	SpliceRefusalCode,
@@ -416,12 +559,17 @@ import {
 	MAX_SCRIPT_SIZE
 } from '../validation';
 import * as bitcoin from 'bitcoinjs-lib';
+import {
+	fundableDeadlineSpends,
+	reserveCoinSatoshis
+} from '../channel/fixed-output-reserve';
 import { ecc } from '../../utils/ecc';
 import type {
 	IStorageBackend,
 	IPersistedChannelPolicy,
 	IForwardingEvent,
 	IForwardingEventFilter,
+	ForwardingRow,
 	IForwardingSummary
 } from '../storage/types';
 import { withStorageTransaction } from '../storage/transaction';
@@ -454,16 +602,26 @@ import {
 import type {
 	IChannelPersistOutbox,
 	IChannelPersistRequest,
-	IChannelPersistResult
+	IChannelPersistResult,
+	IErrorAction
 } from '../channel/channel-actions';
-import { ChannelErrorCode } from '../channel/channel-actions';
-import { FeatureFlags, Feature } from '../features/flags';
 import {
+	ChannelActionType,
+	ChannelErrorCode
+} from '../channel/channel-actions';
+import {
+	FeatureFlags,
+	Feature,
+	TAPROOT_OVERLAY_DEPENDENCIES
+} from '../features/flags';
+import {
+	ChainBackendUnavailableError,
 	ChainWatcher,
 	classifyAnnouncedChannelFunding,
 	classifyRemoteFundingInput,
 	computeScriptHash
 } from '../chain/chain-watcher';
+import type { SpliceConflictRead } from '../chain/chain-watcher';
 import { signP2wpkhInput } from '../chain/sweep';
 import { isDuplicateBroadcastRejection } from '../chain/broadcast-rejection';
 import type { ISweepUneconomicChainAction } from '../chain/types';
@@ -471,6 +629,7 @@ import {
 	satPerVbyteToSatPerKw,
 	MIN_FEERATE_PER_KW,
 	CommitmentType,
+	IRREVOCABLE_DEPTH,
 	MonitorState,
 	OutputStatus,
 	OutputType
@@ -512,6 +671,7 @@ import {
 	isRecencyUnproven,
 	recencyHoldOrigin
 } from '../channel/channel-state';
+import { assertLegacyCommitmentProfile } from '../channel/commitment-profile';
 import type { IScbChannelEntry } from '../backup/scb';
 import { encodeScb, parseScbAddress, validateScbEntry } from '../backup/scb';
 import { signRemoteCommitment } from '../channel/commitment-builder';
@@ -680,8 +840,152 @@ export const MAX_HELD_PARTS_PER_HASH = 64;
  * channel. LND's OutgoingCltvRejectDelta defaults to the same 3 blocks.
  */
 export const OUTGOING_CLTV_REJECT_DELTA = 3;
+/**
+ * Issue #2098: the fewest blocks a forward with an asset leg may have
+ * between its incoming expiry and its outgoing one, whatever the outgoing
+ * channel's policy allows. An outgoing HTLC that times out on the chain is
+ * spent there at the earliest a few blocks past its expiry, and the
+ * incoming leg is failed back once that spend is
+ * ASSET_FORWARD_FAIL_BACK_DEPTH deep: about 14 blocks past the outgoing
+ * expiry with a fee coin ready. An incoming asset leg whose outgoing leg is
+ * still unresolved goes to the chain INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER
+ * blocks before its own expiry. Below about 33 blocks the second comes
+ * first, and the incoming channel is closed for a forward that failed. The
+ * hint of a quote names 40, as lnd with tapd does.
+ */
+export const ASSET_FORWARD_MIN_CLTV_DELTA = 40;
+/**
+ * Issue #2098: how deep the spend that timed out the outgoing HTLC of a
+ * forward with an asset leg, or the commitment that confirmed without it,
+ * has to be before the incoming leg is failed back. An ordinary forward
+ * waits until the spend is irrevocable (IRREVOCABLE_DEPTH); with the
+ * expiry delta of a quote that comes after the incoming deadline, so the
+ * incoming channel would go to the chain. The risk taken is a reorganisation
+ * deeper than this that puts the peer's claim by preimage in the place of
+ * the timeout.
+ */
+export const ASSET_FORWARD_FAIL_BACK_DEPTH = 6;
+
+/**
+ * #2187 Step 1, SHOULD 1: the listed states in which a plain final channel
+ * is hinted: usable now, in a plain splice's quiet window, or with its peer
+ * away (a wallet offline at invoice time keeps its hint).
+ */
+const FINAL_HINT_STATES: ReadonlySet<ChannelState> = new Set([
+	ChannelState.NORMAL,
+	ChannelState.CHANNEL_READY,
+	ChannelState.AWAITING_REESTABLISH
+]);
+
+/**
+ * #2187 Step 1 (section 10, MUST 3): the texts of a forward over a plain
+ * final channel. Not exported, since the node's barrel re-exports this
+ * module and the public surface stays as section 11 names it.
+ */
+const FINAL_FORWARD_TEXTS = {
+	linkNotRetained: 'Forward link could not be retained; nothing was offered',
+	idLinked: 'The outgoing HTLC id is still linked; nothing was offered',
+	neverOffered: 'the outgoing HTLC was never offered',
+	incomingLeft: 'the incoming HTLC has left its final channel'
+} as const;
+/**
+ * #2187 Step 4a (section 13): the texts of an asset payment over a channel
+ * of the private splice profile. Not exported, as FINAL_FORWARD_TEXTS.
+ */
+const PROFILE_PAYMENT_TEXTS = {
+	/** N1, ASSET_PAYMENT_INVALID for a profile payment's form. */
+	form: 'An asset payment over a channel of the private splice profile carries allocations, at most a 1,024-byte host record and a bitcoin amount above zero, and no custom records',
+	/** N2, ASSET_PAYMENT_INVALID for allocations or a host record over any other channel. */
+	elsewhere:
+		'An asset payment carries allocations and a host record only over a channel of the private splice profile',
+	/** N3, the never-offered listener's throw. */
+	neverOffered: 'Could not record an asset payment part that was never offered'
+} as const;
+/** The bounds of a profile payment's form (#2187 Step 4a, section 7 step 2). */
+const PROFILE_MAX_ALLOCATIONS = 483;
+const PROFILE_MAX_HOST_RECORD = 1024;
+/**
+ * #2187 Step 4b (section 14 with v1.1 item 7): the texts of a receive over
+ * a channel of the private splice profile. Not exported, as
+ * PROFILE_PAYMENT_TEXTS.
+ */
+const PROFILE_RECEIVE_TEXTS = {
+	/** Q1, ASSET_INVOICE_INVALID for the option minFinalCltvExpiry. */
+	finalCltv:
+		'An asset invoice whose routing hint ends at a peer with a channel of the private splice profile takes a minFinalCltvExpiry above 24',
+	/** Q2, settleHeldHtlc's throw. */
+	notNow:
+		'settleHeldHtlc: a part on a channel of the private splice profile cannot take its fulfil now; the parts stay held',
+	/** Q3, the final hop's throw when the decision does not commit. */
+	decision: "Could not record an asset payment's settlement before its fulfil",
+	/** Q7, the refusal of a peer add with no allocations. */
+	plain:
+		'an HTLC of a channel of the private splice profile carries allocations'
+} as const;
+/**
+ * #2187 Step 5a (section 12 with v1.1): the texts of a forward whose
+ * outgoing leg is an asset channel of the private splice profile, each an
+ * asset_forward_declined reason. Not exported, as PROFILE_PAYMENT_TEXTS.
+ * P3 was retired by #2187 Step 7 (section 1.4): a forward between the
+ * overlay and the profile is taken both ways.
+ */
+const PROFILE_FORWARD_TEXTS = {
+	/** P1, after "the terms are refused: ". */
+	terms:
+		'outgoingHtlc does not carry allocations of 1 to 483 issuances, at most a 1,024-byte host record and a carrier above zero, and no custom records',
+	/** P2, the same, for an overlay leg. */
+	overlayTerms:
+		'outgoingHtlc carries allocations or a host record, which only a channel of the private splice profile takes',
+	/** P4: a plain final inbound toward the overlay. */
+	plainFinal:
+		'a forward from a plain final channel goes on only over a channel of the private splice profile',
+	/** P5. */
+	takesNone:
+		'the outgoing channel of the private splice profile takes no new HTLC now',
+	/** P6. */
+	expiry:
+		'the outgoing HTLC of a channel of the private splice profile expires 24 blocks or fewer past the tip, more than 5,040 past it, or at or above 500,000,000',
+	/** P7. */
+	notKept: 'the terms of the forward could not be kept; nothing was offered'
+} as const;
+/**
+ * #2187 Step 6c2 (section 5): the texts of the sponsor refusals on a
+ * channel of the private splice profile. Not exported, as
+ * PROFILE_FORWARD_TEXTS.
+ */
+const PROFILE_SPONSOR_TEXTS = {
+	/** T1, asset_settle_declined's reason. */
+	settle: 'the sponsor coins ready would not pay to claim it on the chain',
+	/** T2, FEE_COINS_SHORT's message at settleHeldHtlc. */
+	held: 'settleHeldHtlc: the sponsor coins ready would not pay to claim the asset HTLCs on the chain; the parts stay held',
+	/** T3, asset_forward_declined's reason. */
+	forward: (ready: number, needed: number): string =>
+		`the sponsor coins ready are ${ready} and the forward would leave the node needing ${needed}`,
+	/** T4, the same log's, before the read's own message. */
+	unread: 'the sponsor coins could not be read: '
+} as const;
+/** Whether two optional buffers hold the same bytes, or both are absent. */
+function sameOptionalBuffer(a?: Buffer, b?: Buffer): boolean {
+	return a === undefined || b === undefined ? a === b : a.equals(b);
+}
+/** #2187 Step 5a (section 5): P6's bounds, past the tip. */
+const PROFILE_FORWARD_MIN_EXPIRY = 24;
+const PROFILE_FORWARD_MAX_EXPIRY = 5040;
+/**
+ * The ledger's window: no round commits while an HTLC it leaves is within
+ * this many blocks of its expiry (#2187 Step 4b, section 4).
+ */
+const PROFILE_LEDGER_WINDOW = 18;
+/** The admission bound an asset invoice's final CLTV must pass (#2187 Step 4b, section 10). */
+const PROFILE_MIN_FINAL_CLTV = 24;
 /** awaitPaymentResolution re-reads the HTLC view on this clock (#737). */
 const PAYMENT_RESOLUTION_POLL_MS = 250;
+/**
+ * How long the restore's commitment CPFP re-arm waits for the funding
+ * watches to be armed: a backend that never answers must not hold back the
+ * re-broadcast of an unconfirmed commitment for good.
+ */
+const RESTORED_FUNDINGS_READ_WAIT_MS = 60_000;
 /**
  * How long the held-HTLC sweep waits for the swap provider's per-block
  * chain look before running anyway (#737 audit): long enough for an
@@ -703,6 +1007,58 @@ const HELD_FORWARD_ROW_BYTES = 1024;
 const PAYMENT_FAILURE_REASON_MAX_BYTES = 256;
 /** The widest htlc id or amount a settled incoming row can record. */
 const U64_MAX = 2n ** 64n - 1n;
+
+/**
+ * Issue #2098, step 7: what a host or a gate threw, as a sentence for the
+ * log, whatever it threw. Reading it never throws: a value with no
+ * prototype, or an error whose message is a getter that throws, would
+ * otherwise throw again out of the catch that refuses the forward, and leave
+ * the forward neither refused nor offered.
+ */
+function describeThrown(err: unknown): string {
+	try {
+		return err instanceof Error ? err.message : String(err);
+	} catch {
+		return 'something that could not be read';
+	}
+}
+
+/**
+ * Issue #2098, step 3: what an HTLC that came in on an asset channel carries
+ * besides its carrier, as the forward path is handed it.
+ */
+interface IAssetIncomingLeg {
+	/** The units it carries. */
+	auxiliaryAmount: bigint;
+	/** The custom records it was added with. */
+	customRecords: Map<bigint, Buffer>;
+	/** Present only for a leg of the private splice profile (#2187 Step 5b1, section 1). */
+	kind?: 'profile';
+	allocations?: IAssetUpdateAmount[];
+	hostRecord?: Buffer;
+}
+
+/**
+ * Issue #2098: a host's terms for a forward as the node read them, or why
+ * they are refused (readForwardTerms).
+ */
+type IForwardTermsRead =
+	| {
+			outChannelId: Buffer;
+			/**
+			 * An overlay leg carries customRecords; a leg of the private
+			 * splice profile carries allocations and an optional hostRecord
+			 * instead (#2187 Step 5a, section 3).
+			 */
+			outgoingHtlc?: {
+				wireAmountMsat: bigint;
+				customRecords?: Map<bigint, Buffer>;
+				allocations?: IAssetUpdateAmount[];
+				hostRecord?: Buffer;
+			};
+			incomingValueMsat?: bigint;
+	  }
+	| { refused: string; channelId?: Buffer };
 /** Metadata key the receiver's async receive grants persist under. */
 const ASYNC_RECEIVE_GRANTS_KEY = 'async_receive_grants';
 /**
@@ -783,14 +1139,17 @@ const FINAL_CLTV_EXPIRY_PADDING = 3;
 /**
  * Fallback sat/vB feerate for a force-close package when we have no live fee data
  * at all (no fee estimator / no samples). Matches the historical default so nodes
- * without a fee estimator behave exactly as before.
+ * without a fee estimator behave exactly as before. It is also the least a
+ * package with an HTLC on its commitment bids (resolveForceCloseFeeRatePerVbyte);
+ * a package with none bids the live rate (resolveNoDeadlineFeeRatePerVbyte).
  */
 const FORCE_CLOSE_DEFAULT_SAT_PER_VBYTE = 10;
 
 /**
- * Urgency multiplier applied to the freshest live fee sample when force-closing.
- * The commitment CPFP child and the second-level HTLC txs MUST confirm before an
- * HTLC's cltv_expiry, so we bid above the current going rate rather than at it.
+ * Urgency multiplier applied to the freshest live fee sample when force-closing
+ * with an HTLC on the commitment. The commitment CPFP child and the second-level
+ * HTLC txs MUST confirm before an HTLC's cltv_expiry, so we bid above the current
+ * going rate rather than at it.
  */
 const FORCE_CLOSE_FEE_MULTIPLIER = 1.5;
 
@@ -799,6 +1158,20 @@ const FORCE_CLOSE_FEE_MULTIPLIER = 1.5;
  * words, and 639 bytes is the most that fits.
  */
 const MAX_INVOICE_METADATA_BYTES = 639;
+
+/**
+ * The most hops one BOLT 11 routing hint holds: each takes 51 bytes, and a
+ * tagged field holds at most 1023 5-bit words (639 bytes). An asset
+ * invoice's hints are checked against it (issue #2098, step 10).
+ */
+const ASSET_INVOICE_HINT_MAX_HOPS = 12;
+
+/**
+ * The most routing hints an asset invoice takes. At 12 hops each they take
+ * about 20,000 of the 65,535 characters an encoded invoice may hold, so its
+ * encoding never fails after anything was kept (issue #2098, step 10).
+ */
+const ASSET_INVOICE_MAX_HINTS = 20;
 
 /** BOLT 2: a node forgets an unconfirmed funding only after 2016 blocks. */
 const FUNDING_FORGET_BLOCKS = 2016;
@@ -1004,9 +1377,175 @@ interface IGraphRestoreRun {
 let constructingForCreate = false;
 
 /**
+ * Issue #2098, step 9: one HTLC of an asset payment sent by a host that
+ * sets sendInParts, as the payment's record keeps it in
+ * `_auxiliaryPartsSent` before the HTLC is added: what its route asked its
+ * first hop to carry and its carrier, in msat as decimal strings, the set
+ * of parts it was sent in, and, once it ended without paying, that it
+ * failed.
+ */
+interface IAuxiliaryPartSent {
+	route: string;
+	wire: string;
+	set: number;
+	failed?: true;
+}
+
+// Keep supported feature updates live in both directions. A caller can use its
+// own feature vector for other purposes, including describing a reference peer.
+class NodeFeatureFlags extends FeatureFlags {
+	constructor(
+		private readonly configured: FeatureFlags,
+		private readonly finalDaemon: boolean,
+		private readonly assetOpening: boolean,
+		private readonly assetSplice: boolean,
+		private readonly assetRecovery: boolean,
+		private readonly assetConversion: boolean,
+		private readonly assetPayments: boolean,
+		private readonly assetClose: boolean
+	) {
+		super();
+	}
+
+	private masksFinalBit(bit: number): boolean {
+		if (bit === Feature.OPTION_ASSET_CLOSE) return true;
+		if (bit === Feature.OPTION_ASSET_CLOSE + 1)
+			return (
+				!this.assetClose ||
+				this.masksFinalBit(Feature.OPTION_ASSET_SPLICE_RECOVERY + 1) ||
+				!this.configured.hasFeature(Feature.OPTION_ASSET_SPLICE_RECOVERY)
+			);
+		// 465 needs the build switch, read live, and 461 (#2187 Step 3a, section 1).
+		if (bit === Feature.OPTION_ASSET_SPLICE_PAYMENTS) return true;
+		if (bit === Feature.OPTION_ASSET_SPLICE_PAYMENTS + 1)
+			return (
+				!this.assetPayments ||
+				!assetSplicePayments.enabled ||
+				this.masksFinalBit(Feature.OPTION_ASSET_SPLICE_RECOVERY + 1) ||
+				!this.configured.hasFeature(Feature.OPTION_ASSET_SPLICE_RECOVERY)
+			);
+		if (bit === Feature.OPTION_ASSET_CONVERSION) return true;
+		// 463 also stands for the plain final type, so it needs what that type needs.
+		if (bit === Feature.OPTION_ASSET_CONVERSION + 1)
+			return (
+				!this.assetConversion ||
+				this.masksFinalBit(Feature.OPTION_ASSET_SPLICE_RECOVERY + 1) ||
+				![
+					Feature.OPTION_ASSET_SPLICE_RECOVERY,
+					Feature.CHANNEL_TYPE,
+					Feature.SHUTDOWN_ANY_SEGWIT,
+					Feature.DUAL_FUND
+				].every((f) => this.configured.hasFeature(f))
+			);
+		if (bit === Feature.OPTION_ASSET_SPLICE_RECOVERY) return true;
+		if (bit === Feature.OPTION_ASSET_SPLICE_RECOVERY + 1)
+			return (
+				!this.assetRecovery ||
+				this.masksFinalBit(Feature.OPTION_ASSET_SPLICE + 1) ||
+				!this.configured.hasFeature(Feature.OPTION_ASSET_SPLICE)
+			);
+		if (bit === Feature.OPTION_ASSET_SPLICE) return true;
+		if (bit === Feature.OPTION_ASSET_SPLICE + 1)
+			return (
+				!this.assetSplice ||
+				!this.assetOpening ||
+				!assetOpeningDependencies(this.configured) ||
+				![
+					Feature.QUIESCE,
+					Feature.SPLICE,
+					Feature.OPTION_DUAL_FUNDED_ASSETS
+				].every((f) => this.configured.hasFeature(f))
+			);
+		if (bit === Feature.OPTION_DUAL_FUNDED_ASSETS) return true;
+		if (bit === Feature.OPTION_DUAL_FUNDED_ASSETS + 1)
+			return !this.assetOpening || !assetOpeningDependencies(this.configured);
+		if (bit === Feature.OPTION_SIMPLE_TAPROOT) return true;
+		return (
+			bit === Feature.OPTION_SIMPLE_TAPROOT + 1 &&
+			(!this.finalDaemon ||
+				this.configured.hasFeature(Feature.OPTION_TAPROOT) ||
+				!finalOpeningDependencies(this.configured))
+		);
+	}
+
+	override setBit(bit: number): void {
+		if (!this.masksFinalBit(bit)) this.configured.setBit(bit);
+	}
+
+	override clearBit(bit: number): void {
+		this.configured.clearBit(bit);
+	}
+
+	override hasBit(bit: number): boolean {
+		return !this.masksFinalBit(bit) && this.configured.hasBit(bit);
+	}
+
+	private advertised(): FeatureFlags {
+		const masked = [
+			Feature.OPTION_ASSET_CLOSE,
+			Feature.OPTION_ASSET_CLOSE + 1,
+			Feature.OPTION_ASSET_SPLICE_PAYMENTS,
+			Feature.OPTION_ASSET_SPLICE_PAYMENTS + 1,
+			Feature.OPTION_ASSET_CONVERSION,
+			Feature.OPTION_ASSET_CONVERSION + 1,
+			Feature.OPTION_ASSET_SPLICE_RECOVERY,
+			Feature.OPTION_ASSET_SPLICE_RECOVERY + 1,
+			Feature.OPTION_ASSET_SPLICE,
+			Feature.OPTION_ASSET_SPLICE + 1,
+			Feature.OPTION_SIMPLE_TAPROOT,
+			Feature.OPTION_SIMPLE_TAPROOT + 1,
+			Feature.OPTION_DUAL_FUNDED_ASSETS,
+			Feature.OPTION_DUAL_FUNDED_ASSETS + 1
+		].filter((bit) => this.configured.hasBit(bit) && this.masksFinalBit(bit));
+		if (!masked.length) return this.configured;
+		const flags = FeatureFlags.fromBuffer(this.configured.toBuffer());
+		for (const bit of masked) flags.clearBit(bit);
+		return flags;
+	}
+
+	override maxBit(): number {
+		return this.advertised().maxBit();
+	}
+
+	override toBuffer(): Buffer {
+		return this.advertised().toBuffer();
+	}
+
+	override listSetBits(): number[] {
+		return this.advertised().listSetBits();
+	}
+}
+
+/** #2187 Step 6c1 (section 5, T3): a sponsor count that threw. */
+const SPONSOR_UNCOUNTED = 'Sponsor coins could not be counted: ';
+
+/**
  * Top-level Lightning node orchestrator. Its events and their listener
  * signatures are LightningNodeEvents (./events.ts).
  */
+/**
+ * The exit sentence of a channel held on an adopted zero-conf splice that
+ * can never confirm (issue #2248): with `open`, the one exit the gate
+ * proved safe, our commitment on the earlier funding; else none is safe for
+ * this node.
+ */
+function fundingConflictExitSentence(
+	previousFundingTxid?: string,
+	open = false
+): string {
+	const earlier = previousFundingTxid ?? '(not recorded)';
+	if (open) {
+		return (
+			`Our commitment on the earlier funding ${earlier} is safe for this node to publish: ` +
+			"a force close of this channel, the operator's or an automatic one, publishes it there, and the HTLCs on it are claimed on chain."
+		);
+	}
+	return (
+		`No commitment on the earlier funding ${earlier} is safe for this node to publish; its funds come back through the peer's close of that funding, the chain taking the splice, or the peer's cooperation. ` +
+		'HTLCs on this channel are lost unless the peer closes the earlier funding or cooperates.'
+	);
+}
+
 export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private nodePrivkey: Buffer;
 	/**
@@ -1020,9 +1559,17 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private acceptableChainHashes: Buffer[];
 	private nodeId: string;
 	private network: Network;
+	private auxiliaryPaymentGate: AuxiliaryPaymentGate | undefined;
+	/** Issue #2098, step 7: see setAuxiliaryForwardGate. */
+	private auxiliaryForwardGate: AuxiliaryForwardGate | undefined;
+	private auxiliaryAdvertisement: IAuxiliaryAdvertisement = {
+		advertised: false,
+		reason: 'No auxiliary channel provider is configured'
+	};
 	private channelManager: ChannelManager;
 	private graph: NetworkGraph;
 	private peerManager: PeerManager | null = null;
+	private readonly rawCustomMessageTypes = new Map<number, number>();
 	private payments: Map<string, IPaymentInfo> = new Map();
 	private prunedPayAllBudgets = new Map<string, IPayAllBudget>();
 	/**
@@ -1054,6 +1601,24 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	// retryable.
 	private prunedCompletedOutgoingHashes: Set<string> = new Set();
 	private scidToChannelId: Map<string, Buffer> = new Map();
+	// #2187 Step 1, section 1: each final channel's local alias (hex) to its
+	// channel. Memory only: the alias is durable in the opening record, and
+	// an entry is never removed (the lookup asks the channel each time).
+	private finalScidToChannelId: Map<string, Buffer> = new Map();
+	// #2187 Step 1, section 7 and NIT 1: the policy each final channel's peer
+	// sent in its direct channel_update, by channel id hex. Memory only: the
+	// peer sends it again at each reconnect.
+	private finalPeerPolicies: Map<
+		string,
+		{
+			peer: string;
+			feeBaseMsat: number;
+			feeProportionalMillionths: number;
+			cltvExpiryDelta: number;
+			timestamp: number;
+			disabled: boolean;
+		}
+	> = new Map();
 	private htlcPaymentMap: Map<string, string> = new Map(); // "channelId:htlcId" → paymentHash hex
 	// For forwarded HTLCs: maps "outChannelId:outHtlcId" → { inChannelId, inHtlcId }
 	private forwardedHtlcs: Map<
@@ -1063,8 +1628,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			inHtlcId: bigint;
 			/**
 			 * The downstream failure bytes held back while the outgoing leg's
-			 * removal round is still provisional (issue #623), replayed by
-			 * settleForwardsOwedUpstream once the leg is terminally failed.
+			 * removal round is still provisional (issue #623), or kept when
+			 * the leg was failed for good on arrival but the inbound refused
+			 * the fail (handleHtlcFailed names the refusals). Replayed by
+			 * settleForwardsOwedUpstream, and drainForwardsAwaitingRemoval,
+			 * once the leg is terminally failed and the inbound takes it.
 			 * Memory-only, and deliberately so: it hangs off the linkage row so
 			 * it cannot outlive it, and a restart falls back to the synthesized
 			 * temporary_channel_failure that pass already uses for a downstream
@@ -1102,6 +1670,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private resourceConfig: Required<IResourceConfig>;
 	private cleanupTimer: ReturnType<typeof setInterval> | null = null;
 	private storage: IStorageBackend | null = null;
+	private readonly assetOpeningType: string;
+	/** A generation 6 wallet negotiates the plain final type through bit 463 only. */
+	private readonly conversionWallet: boolean;
 	/** Safety transition committer; null when the node persists nothing. */
 	private recovery: RecoveryManager | null = null;
 	/**
@@ -1138,6 +1709,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * the same one is never wired twice.
 	 */
 	private _wiredChainWatcher: ChainWatcher | null = null;
+	/**
+	 * A final channel's conversion verdicts go here (#2151 Step 6b, v1.1
+	 * item 5): the handle of the chain port attached to the manager.
+	 */
+	private conversionChain?: IConversionChainHandle;
 	private currentBlockHeight = 0;
 	/** Composite splice-out engine (issue #1922); built once the manager exists. */
 	private compositeSplices: CompositeSpliceEngine | null = null;
@@ -1332,6 +1908,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private _gossipRefreshTimer?: ReturnType<typeof setInterval>;
 	// MPP: pending multi-part payments awaiting all parts (keyed by paymentHash hex)
 	private pendingMppPayments: Map<string, IPendingMppPayment> = new Map();
+	/**
+	 * Issue #2098, step 8: the asset sets this node committed to settle,
+	 * by payment hash, each with its parts, until every part is fulfilled or
+	 * has ended on the chain. Memory only: the COMPLETED record of each,
+	 * with its `_auxiliaryReceivedParts`, is what a restart rebuilds it from.
+	 */
+	private readonly assetSetSettles = new Map<
+		string,
+		Array<{ channelId: Buffer; htlcId: bigint }>
+	>();
 	// Hold invoices: payment hashes whose incoming HTLCs are parked, not settled.
 	private heldInvoiceHashes: Set<string> = new Set();
 	// Parked HTLCs awaiting settleHeldHtlc/cancelHeldHtlc, keyed by payment hash.
@@ -1342,6 +1928,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			htlcId: bigint;
 			amountMsat: bigint;
 			cltvExpiry: number;
+			/** Asset channels: the HTLC carries asset units. Present only then. */
+			auxiliary?: true;
 		}>
 	> = new Map();
 	// Payment hashes whose parked set is mid-dispatch in settleHeldHtlc or
@@ -1366,7 +1954,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					failureCode: number;
 					reason: HoldCancelReason;
 			  }
-		) & { resolved: Array<{ amountMsat: bigint; cltvExpiry: number }> }
+		) & {
+			/**
+			 * Each with the HTLC it was, where that is known: a set whose last
+			 * parts end on the chain lists every part it settled.
+			 */
+			resolved: Array<{
+				amountMsat: bigint;
+				cltvExpiry: number;
+				channelId?: Buffer;
+				htlcId?: bigint;
+			}>;
+			/** Asset channels: a part of the set, resolved or parked, holds units. */
+			auxiliary?: true;
+		}
 	> = new Map();
 	private holdInvoiceEventQueue: THoldInvoiceEvent[] = [];
 	private emittingHoldInvoiceEvent = false;
@@ -1384,6 +1985,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	> = new Map();
 	private fundingPubkey: Buffer;
 	private fundingProvider: IFundingProvider | null = null;
+	/** Asset channel support, when this node is configured with a provider. */
+	private readonly auxiliaryChannels: IAuxiliaryChannelConfig | undefined;
 	private fundingPrivkey: Buffer;
 	/** Custom channel-signer factory (see INodeConfig.signerFactory). */
 	private signerFactory: SignerFactory | undefined;
@@ -1488,6 +2091,18 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private rateLimiter: PeerRateLimiter;
 	// Outbound MPP: tracks multi-part payment outcomes (keyed by paymentHash hex)
 	private outboundMppPayments: Map<string, IOutboundMppState> = new Map();
+	/**
+	 * Issue #2098, step 9: the route and onion secrets of each part of an
+	 * asset payment sent in parts, by `<channel hex>:offered-<id>`, so that
+	 * a part's failure decrypts with its own. Put in before the part's add,
+	 * since a fulfil or a failure can run inside it, and dropped when the
+	 * part ends. In memory only: after a restart a part's failure decrypts
+	 * with the record's, which are its set's first part's.
+	 */
+	private readonly assetPartSends = new Map<
+		string,
+		{ route: IPaymentInfo['route']; sharedSecrets: Buffer[] }
+	>();
 	private invoices: Map<string, IInvoiceInfo> = new Map();
 	private feeUpdateTimer: ReturnType<typeof setInterval> | null = null;
 	private lastKnownFeeratePerKw = 0;
@@ -1495,6 +2110,98 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private _reconnectTimers: Set<ReturnType<typeof setTimeout>> = new Set();
 	private _activeWaitCleanups: Set<() => void> = new Set();
 	private _destroyed = false;
+	/**
+	 * Channels of the private splice profile restored at start whose
+	 * received HTLCs wait for their first reestablish, when each undecided
+	 * one is dispatched again (#2187 Step 4b, section 7 with v1.1 MUST-2).
+	 */
+	private readonly profileAwaitingRestore = new Set<string>();
+	/**
+	 * Whether the first block's work has run since the start (#2187 Step 6a,
+	 * section 7): until then the stored height may be stale, so the start
+	 * re-drive leaves a decided fulfil near its expiry to the first block.
+	 */
+	private chainTipSeen = false;
+	/** Offered asset HTLCs whose chain claim was logged (#2187 Step 6a, T2). */
+	private readonly assetClaimsLogged = new Set<string>();
+	/** #2187 Step 6b (2.3 step 2, v1.1 NIT-1): the coin path calls under way. */
+	private readonly profileClaimCalls = new Set<string>();
+	/** #2187 Step 6b2 (v1.1 NIT-1): the heights the claims the coins paid went out. */
+	private readonly profileClaimSent = new Map<string, number>();
+	/** #2187 Step 6c3 (v1.1 SHOULD-2): the tips the claims' coins first read gone. */
+	private readonly profileClaimGone = new Map<string, number>();
+	/** #2187 Step 6c1 (3.1 with v1.1 MUST-4): the provider last given the sponsor rule. */
+	private sponsorRuleGiven?: IFundingProvider;
+	/**
+	 * #2187 Step 6c1 (1.5 with v1.1 SHOULD-4): each channel's last good
+	 * read, with the HTLCs its ledger listed (#2187 Step 6c4, 5.2).
+	 */
+	private readonly sponsorChannels = new Map<
+		string,
+		{ count: number; htlcs: number; held: Set<string> }
+	>();
+	/** The channels (and '' for the whole read) whose fault was reported (T3). */
+	private readonly sponsorFaults = new Set<string>();
+	/** #2187 Step 6d (2.2): the profile's channels read at a height, for the two per-block scans. */
+	private profileBlockList?: { height: number; ids: Buffer[] };
+	/**
+	 * #2187 Step 6c2 (diff review MUST-1): the coins each channel's settles
+	 * and forwards took since its last good read.
+	 */
+	private readonly sponsorTakenSince = new Map<string, number>();
+	/** #2187 Step 6c1 (diff review NOTE-10): the owed swap fundings renewed once. */
+	private swapFundingsRenewed = false;
+	/** #2187 Step 6c1 (diff review recheck R-e): a throwing rule setter reported. */
+	private sponsorSetterReported = false;
+	/** #2187 Step 6c1 (diff review R2-a): the start's first block renewal has run. */
+	private blockRenewalRan = false;
+	/** The sponsor rule's last answer (v1.1 MUST-6). */
+	private sponsorLast?: ISponsorCoinRule & { held: Set<string> };
+	/**
+	 * #2187 Step 6d (1.1 with v1.1 MUST-1): the next height at which each
+	 * channel's peer was recycled by the drained stop, and how many of the
+	 * channel's resumes had found the peer behind then (diff review
+	 * MUST-1).
+	 */
+	private readonly drainRecycled = new Map<
+		string,
+		{ at: bigint; behind: number }
+	>();
+	/**
+	 * #2187 Step 5a (section 2): the forward rows of legs that have no
+	 * `Channel` entry, over the metadata table, loaded on first use with the
+	 * switch on (v1.1 NIT-3); absent without a store that scans and deletes.
+	 */
+	private readonly assetForwardRows: AssetForwardRows | undefined;
+	/** Whether the last load of the rows threw: logged once until one loads. */
+	private assetForwardRowsUnread = false;
+	/** The identities of row ends being told, so each is told once at a time (v1.1 SHOULD-3). */
+	private readonly forwardRowEndsInFlight = new Set<string>();
+	/** Where the next pass over the rows' ends starts, behind the last one tried. */
+	private forwardRowEndsTriedLast: string | undefined;
+	/**
+	 * Never-offered ends whose row could not be written, kept until the
+	 * next row write (v1.1 NIT-8, as the overlay keeps its own in memory).
+	 */
+	private readonly forwardRowEndsUnwritten = new Map<
+		string,
+		{ base: IAssetForwardRow; end: IAuxiliaryForwardLegResolution }
+	>();
+	/**
+	 * A profile inbound's resolution whose row write threw, by row id, read
+	 * by the close pass until a row write carries the end (#2187 Step 5b1,
+	 * v1.1 SHOULD-1, as NIT-8 keeps an end).
+	 */
+	private readonly forwardRowResolutionsUnwritten = new Map<
+		string,
+		'fulfill' | 'fail'
+	>();
+	/**
+	 * While a dispatch of a profile HTLC runs: each channel's received HTLC
+	 * ids that carry units, from one info read per channel (#2187 Step 4b,
+	 * v1.1 NIT-8).
+	 */
+	private profileUnits: Map<string, Set<bigint>> | undefined;
 	/**
 	 * Bumped by destroy() and by each startChainWatcher(). The chain startup
 	 * sequence is a long chain of awaits (watcher start, then a restore loop
@@ -1505,6 +2212,21 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * it started in, which also retires a superseded startChainWatcher().
 	 */
 	private chainStartupGeneration = 0;
+	/**
+	 * With a chain watcher: settles once the constructor's start of it has
+	 * ended, restoreChainWatches included, however it ended. The restore's
+	 * commitment CPFP re-arm waits for it.
+	 */
+	private restoredFundingsRead: Promise<void> | undefined;
+	private settleRestoredFundingsRead: () => void = (): void => undefined;
+	/**
+	 * The constructor's start of the chain watcher failed: no restored
+	 * funding watch was armed or read in this run, and none will be (issue
+	 * #2248, d).
+	 */
+	private _chainWatcherStartFailed = false;
+	/** Waits on restoredFundingsRead to end at destroy (awaitRestoredFundingsRead). */
+	private _restoredReadStops = new Set<() => void>();
 	private missionControlTimer: ReturnType<typeof setInterval> | null = null;
 	private onionMessageManager: OnionMessageManager;
 	private offerManager: OfferManager;
@@ -1749,6 +2471,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		this.setMaxListeners(50);
 		const leaveLifecycleToCreate = constructingForCreate;
 		constructingForCreate = false;
+		const finalDaemon = finalDaemonForNode(nodeConfig);
 		const config = resolveNodeConfig(nodeConfig);
 		// Peers ignore a node_announcement whose alias breaks the BOLT 1 string
 		// rule, so the node would silently vanish from their graphs.
@@ -1915,31 +2638,35 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		this.recoveryJournal = journal;
 		this.recoveryGuardians = config.recovery.guardians;
 		this.recovery = this.storage
-			? new RecoveryManager(this.storage, {
-					journal,
-					onCommitted: journal
-						? (): void => {
-								this.scheduleRecoveryCapsuleRefresh();
-								// Start replicating without waiting for it. This is
-								// "appends are pipelined" from the commit side: the
-								// frame is handed to the pump and the transition
-								// returns, so later frames keep landing while an
-								// earlier receipt is still outstanding.
-								this.recoveryBarrier?.noteCommitted();
-						  }
-						: undefined,
-					onError: (err: Error, context): void => {
-						// persistChannel reports its own failures with the channel id
-						// attached, which is strictly more useful; emitting here too
-						// would give a listener two events for one failure.
-						if (context.reportedByCaller) return;
-						this.emit('node:error', {
-							code: 'PERSISTENCE_ERROR',
-							message: `safety transition failed: ${err.message}`,
-							timestamp: Date.now()
-						});
-					}
-			  })
+			? new RecoveryManager(
+					this.storage,
+					{
+						journal,
+						onCommitted: journal
+							? (): void => {
+									this.scheduleRecoveryCapsuleRefresh();
+									// Start replicating without waiting for it. This is
+									// "appends are pipelined" from the commit side: the
+									// frame is handed to the pump and the transition
+									// returns, so later frames keep landing while an
+									// earlier receipt is still outstanding.
+									this.recoveryBarrier?.noteCommitted();
+							  }
+							: undefined,
+						onError: (err: Error, context): void => {
+							// persistChannel reports its own failures with the channel id
+							// attached, which is strictly more useful; emitting here too
+							// would give a listener two events for one failure.
+							if (context.reportedByCaller) return;
+							this.emit('node:error', {
+								code: 'PERSISTENCE_ERROR',
+								message: `safety transition failed: ${err.message}`,
+								timestamp: Date.now()
+							});
+						}
+					},
+					finalDaemon
+			  )
 			: null;
 
 		this.resourceConfig = { ...config.resourceConfig };
@@ -1957,6 +2684,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		this.announcedAddresses = config.announcedAddresses;
 		this.fundingPubkey = config.channelBasepoints.fundingPubkey;
 		this.fundingProvider = config.fundingProvider || null;
+		this.auxiliaryChannels = config.auxiliaryChannels;
 		this.fundingPrivkey = config.fundingPrivkey;
 		this.signerFactory = config.signerFactory;
 		this.sweepDestinationScript = config.sweepDestinationScript;
@@ -1988,8 +2716,76 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// Set default features if not provided (includes static_remotekey).
 		// Computed before the ChannelManager so per-peer feature-dependent
 		// behavior (e.g. option_simple_close) can consult our own advertisement.
-		const localFeatures =
-			config.localFeatures || LightningNode.defaultFeatures();
+		const recoveryWallet = !!finalDaemon?.storage.canRecoverAssetSplice;
+		this.assetOpeningType = recoveryWallet
+			? ASSET_SPLICE_RECOVERY_TYPE_HEX
+			: ASSET_OPENING_TYPE_HEX;
+		const recoveryHost =
+			recoveryWallet &&
+			completeAssetSpliceRecoveryHost(config.auxiliaryChannels?.dualFunding);
+		const conversionWallet = !!finalDaemon?.storage.supportsAssetConversion;
+		this.conversionWallet = conversionWallet;
+		// Bit 463 needs the whole conversion surface (#2151 step 3b).
+		const conversionHost =
+			!!finalDaemon?.storage.canConvertAssetChannels &&
+			recoveryHost &&
+			completeAssetConversionHost(config.auxiliaryChannels?.dualFunding);
+		// Bit 465 needs a host complete for payments (#2187 Step 3a, section 1).
+		const paymentsHost =
+			recoveryHost &&
+			completeAssetSplicePaymentsHost(config.auxiliaryChannels?.dualFunding) &&
+			typeof config.auxiliaryChannels?.valueIncomingHtlc === 'function';
+		// Bit 467 needs a host that closes asset channels (#2226).
+		const closeHost =
+			recoveryHost &&
+			completeAssetCloseHost(config.auxiliaryChannels?.dualFunding);
+		// #2187 Step 6d (section 5 with v1.1 NIT-7): a host that declares the
+		// payments version but lacks a member gets no bit 465, and one log
+		// naming what it lacks.
+		const paymentsDeclared = config.auxiliaryChannels?.dualFunding as
+			| { assetSplicePaymentsVersion?: unknown; [member: string]: unknown }
+			| undefined;
+		if (paymentsDeclared?.assetSplicePaymentsVersion === 1 && !paymentsHost)
+			try {
+				this.emitStructuredLog('channel', 'asset_payments_not_advertised', {
+					missing: [
+						typeof paymentsDeclared.checkAssetUpdate !== 'function' &&
+							'checkAssetUpdate',
+						typeof config.auxiliaryChannels?.valueIncomingHtlc !== 'function' &&
+							'valueIncomingHtlc',
+						typeof paymentsDeclared.retireHtlcPayout !== 'function' &&
+							'retireHtlcPayout',
+						!recoveryHost && 'recovery'
+					].filter((m): m is string => typeof m === 'string')
+				});
+			} catch {
+				// A listener's throw does not stop the construction.
+			}
+		// An asset channel is not opened or accepted by a node whose wallet
+		// refused the fee policy its transactions need.
+		const feePolicyRefusal = config.auxiliaryChannels
+			? fixedOutputFeePolicyRefusal(config.fundingProvider)
+			: undefined;
+		// The private profile needs no fee pool, only a wallet whose coins can
+		// pay its claims (#2239). A provider that says it keeps a pool is
+		// taken at its word, as before.
+		const paysProfileClaims =
+			!feePolicyRefusal &&
+			(config.fundingProvider?.supportsFixedOutputFees?.() === true ||
+				paysAssetHtlcClaims(config.fundingProvider));
+		const localFeatures = new NodeFeatureFlags(
+			config.localFeatures ?? LightningNode.defaultFeatures(),
+			Boolean(finalDaemon),
+			paysProfileClaims &&
+				!!finalDaemon?.storage.canOpenDualFundedAssets &&
+				completeAssetOpeningHost(config.auxiliaryChannels?.dualFunding),
+			!!finalDaemon?.storage.canSpliceDualFundedAssets &&
+				completeAssetSpliceHost(config.auxiliaryChannels?.dualFunding),
+			recoveryHost,
+			conversionHost,
+			paymentsHost,
+			closeHost
+		);
 		// Advertise anchor support whenever anchors are preferred (the default).
 		if (
 			preferAnchors &&
@@ -2036,6 +2832,70 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (config.preferTaproot) {
 			localFeatures.clearBit(Feature.DUAL_FUND);
 			localFeatures.clearBit(Feature.DUAL_FUND + 1);
+		}
+		// Asset channels (issue #2093): a node with an auxiliary channel
+		// provider advertises the taproot overlay pair as LND and tapd deploy
+		// it (optional bit 2025) and the simple taproot bit the overlay
+		// depends on in the init of both peers. This sits above the simple
+		// close strip below on purpose: advertising taproot costs this node
+		// option_simple_close like any other taproot advertisement does
+		// (issue #1929). Fixed asset HTLC outputs (450) are offered, by the
+		// optional bit, when the node's funding provider keeps the fee pool
+		// their spends take their fee from; without one the node could not
+		// open such a channel, so it does not say it can. The private
+		// profile's bits do not wait for it (#2239). Child custody (452)
+		// is offered only when the host allows it and the provider can make
+		// what it needs. A caller-supplied set cannot advertise either
+		// otherwise. dual_fund stays advertised: an asset open asks for v1
+		// negotiation itself. A node without a provider is left exactly as
+		// it was, nothing here sets or clears a bit for it.
+		//
+		// A peer may check what the overlay depends on and drop a connection
+		// whose init sets it without the rest (LND does). Simple taproot is
+		// set here; everything else in TAPROOT_OVERLAY_DEPENDENCIES is in the
+		// default set, so only a caller-supplied set can lack one. Such a
+		// node does not advertise the overlay at all: its init is the one its
+		// configuration asked for, it opens and accepts no asset channel, and
+		// the reason is logged and kept for getAuxiliaryAdvertisement().
+		if (config.auxiliaryChannels) {
+			// A number for the HTLCs of an asset channel that cannot be one
+			// is refused here, not at the first open or payment.
+			auxiliaryMaxHtlcs(config.auxiliaryChannels.maxHtlcs);
+			for (const feature of [
+				Feature.OPTION_ASSET_FIXED_HTLC_OUTPUTS,
+				Feature.OPTION_ASSET_CHILD_CUSTODY
+			]) {
+				localFeatures.clearBit(feature);
+				localFeatures.clearBit(feature + 1);
+			}
+			const missing = TAPROOT_OVERLAY_DEPENDENCIES.filter(
+				([feature]) =>
+					feature !== Feature.OPTION_TAPROOT &&
+					!localFeatures.hasFeature(feature)
+			).map(([, name]) => name);
+			if (missing.length === 0) {
+				localFeatures.setOptional(Feature.OPTION_TAPROOT);
+				localFeatures.setOptional(Feature.OPTION_TAPROOT_OVERLAY);
+				if (config.fundingProvider?.supportsFixedOutputFees?.() === true) {
+					localFeatures.setOptional(Feature.OPTION_ASSET_FIXED_HTLC_OUTPUTS);
+					if (
+						config.auxiliaryChannels.allowRevokedChildCustody === true &&
+						config.auxiliaryChannels.provider.prepareRevokedChild
+					) {
+						localFeatures.setOptional(Feature.OPTION_ASSET_CHILD_CUSTODY);
+					}
+				}
+				this.auxiliaryAdvertisement = { advertised: true };
+			} else {
+				localFeatures.clearBit(Feature.OPTION_TAPROOT_OVERLAY);
+				// The overlay's optional bit, as deployed.
+				localFeatures.clearBit(2025);
+				const reason = `Asset channels are not advertised: the configured feature set lacks ${missing.join(
+					', '
+				)}, which a peer requires of a node that advertises the taproot overlay`;
+				this.auxiliaryAdvertisement = { advertised: false, reason };
+				this.logger.warn(reason);
+			}
 		}
 		// Taproot channels only close through closing_signed here (MuSig2
 		// partial signature in TLV 6), while LND 0.21 runs its RBF close
@@ -2085,6 +2945,24 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			localFeatures.clearBit(Feature.OPTION_ZERO_RESERVE);
 			localFeatures.clearBit(Feature.OPTION_ZERO_RESERVE + 1);
 		}
+		if (finalDaemon) localFeatures.setOptional(Feature.OPTION_SIMPLE_TAPROOT);
+		if (
+			finalDaemon?.storage.canOpenDualFundedAssets &&
+			completeAssetOpeningHost(config.auxiliaryChannels?.dualFunding)
+		)
+			localFeatures.setOptional(Feature.OPTION_DUAL_FUNDED_ASSETS);
+		if (
+			finalDaemon?.storage.canSpliceDualFundedAssets &&
+			completeAssetSpliceHost(config.auxiliaryChannels?.dualFunding)
+		)
+			localFeatures.setOptional(Feature.OPTION_ASSET_SPLICE);
+		if (recoveryHost)
+			localFeatures.setOptional(Feature.OPTION_ASSET_SPLICE_RECOVERY);
+		if (conversionHost)
+			localFeatures.setOptional(Feature.OPTION_ASSET_CONVERSION);
+		if (paymentsHost)
+			localFeatures.setOptional(Feature.OPTION_ASSET_SPLICE_PAYMENTS);
+		if (closeHost) localFeatures.setOptional(Feature.OPTION_ASSET_CLOSE);
 		this.localFeatures = localFeatures;
 
 		this.channelManager = new ChannelManager({
@@ -2092,11 +2970,41 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				persist: (request: IChannelPersistRequest): IChannelPersistResult =>
 					this.persistForChannelManager(request)
 			},
+			// A node without storage has nothing to wait for. One with storage
+			// has stored a monitor once it is no longer dirty, is not held back
+			// for its channel's row, and no transition of its channel is open.
+			loadAuxiliaryRevokedCommitment: (channelIdHex, commitmentNumber) =>
+				this.storage?.loadAuxiliaryRevokedCommitment?.(
+					channelIdHex,
+					commitmentNumber
+				),
+			isMonitorPersisted: (channelIdHex) =>
+				!this.recovery ||
+				(!this.dirtyMonitors.has(channelIdHex) &&
+					!this.monitorsAwaitingChannel.has(channelIdHex) &&
+					!this.openTransitions.includes(channelIdHex)),
 			fforVoucherLookup:
 				this.storage && !this.storage.loadAllFforVouchers
 					? undefined
 					: (hash) => this.fforVoucherIndex.get(hash),
 			localFeatures,
+			// With a provider the manager is always told what a peer
+			// advertised, so an asset opening this node drives or answers is
+			// refused when that cannot be read.
+			...(config.auxiliaryChannels
+				? {
+						auxiliaryChannels: config.auxiliaryChannels,
+						auxiliaryPeerFeatures: (peerPubkey: string) =>
+							this.peerInitFeatures(peerPubkey),
+						auxiliaryOpenFeeRefusal: (): Error | undefined =>
+							this.auxiliaryOpenFeeRefusal(),
+						...(isGuardianRecoveryMode(config.recovery)
+							? { auxiliaryOpenRefusal: new AuxiliaryGuardianModeError() }
+							: feePolicyRefusal
+							? { auxiliaryOpenRefusal: feePolicyRefusal }
+							: {})
+				  }
+				: {}),
 			zeroReserve: { ...config.zeroReserve },
 			localConfig: config.channelConfig,
 			localBasepoints: config.channelBasepoints,
@@ -2117,6 +3025,25 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			chainHash: config.chainHashes?.[0] ?? this.chainHash(),
 			nodePrivateKey: config.nodePrivateKey,
 			channelKeyDeriver: config.channelKeyDeriver,
+			finalOpening: finalDaemon?.runtime,
+			finalOpeningNegotiated: finalDaemon
+				? (peerPubkey, channelType) =>
+						isAssetOpeningType(channelType.toString('hex'))
+							? assetOpeningNegotiated(
+									localFeatures,
+									this.peerInitFeatures(peerPubkey),
+									channelType.toString('hex')
+							  )
+							: finalOpeningNegotiated(
+									localFeatures,
+									this.peerInitFeatures(peerPubkey),
+									channelType,
+									conversionWallet
+							  )
+				: undefined,
+			allocateChannelKeyIndex: finalDaemon
+				? (minimum) => finalDaemon.storage.allocateFinalChannelKeyIndex(minimum)
+				: undefined,
 			// Issue #917: every index the manager hands out is durable before
 			// anything derived from it can reach the wire. Throws when the
 			// write fails, which refuses that open rather than letting a
@@ -2134,6 +3061,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			largeChannels: this.largeChannels,
 			// BOLT 2 quiescence watchdog window (default 60s in the manager).
 			quiescenceTimeoutMs: config.quiescenceTimeoutMs,
+			// An asset conversion's feerate floor starts from this (#2151).
+			conversionFeerateEstimate: async (): Promise<number | null> => {
+				const satPerVbyte = await this.estimateClampedFeeSatPerVbyte(6);
+				return satPerVbyte === null ? null : satPerVbyteToSatPerKw(satPerVbyte);
+			},
 			// Recovery 5.7 (issue #462): on a node that may still be an
 			// incomplete restore target, park an unknown channel's reestablish
 			// for this long instead of failing it. Unset everywhere else, where
@@ -2159,6 +3091,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// and the manager fails open.
 			...(config.chainBackend
 				? {
+						getFinalPreviousTransaction: (txid: string) =>
+							this._chainBackend!.getTransaction(txid),
 						verifyRemoteFundingInput: async (input: {
 							txid: Buffer;
 							vout: number;
@@ -2200,6 +3134,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// Let the channel manager attach wallet inputs for anchor fee bumps
 		// (zero-fee second-level HTLC txs and commitment CPFP).
 		this.channelManager.setFundingProvider(this.fundingProvider);
+		this.giveSponsorRule();
+		// #2187 Step 6c2 (3.3): a link lives until its upstream settle or
+		// fail is done, and keys its outgoing channel first.
+		this.channelManager['conversionForwardOwed'] = (id: string): boolean =>
+			[...this.forwardedHtlcs.keys()].some((k): boolean =>
+				k.startsWith(id + ':')
+			);
+		// Issue #2098, step 6: a node whose host forwards asset HTLCs keeps
+		// fee coins for the spends of its asset channels that have a deadline.
+		// A node that does not forward funds its spends as before.
+		this.channelManager.setFixedOutputFeeReserve(
+			this.keepsFixedOutputFeeReserve()
+		);
 		this.compositeSplices = new CompositeSpliceEngine(
 			this.compositeSpliceDeps()
 		);
@@ -2345,6 +3292,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				: new MemoryLedgerStore<IHeldForwardRecord>()
 		);
 		this.heldForwardLedger.rehydrate();
+		// #2187 Step 5a (section 2): the forward rows ride the same table,
+		// found by key scan; read only on first use with the switch on.
+		this.assetForwardRows =
+			this.storage &&
+			typeof this.storage.loadMetadataByPrefix === 'function' &&
+			typeof this.storage.deleteMetadata === 'function'
+				? new AssetForwardRows(this.storage, onCorruptLedgerRow)
+				: undefined;
 		// Swap ledger (issue #737): same rule, rehydrated at construction.
 		// A create is free to send, so its rows are found by key scan: an
 		// insert writes one row, not an index of every swap (issue #1387).
@@ -2594,6 +3549,17 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 		if (config.enableNetworking) {
 			this.peerManager = new PeerManager({
+				isKnownCustomMessageType: (type): boolean =>
+					this.rawCustomMessageTypes.has(type),
+				// Init custom records are sent and read only with an auxiliary
+				// channel provider. Without one both are off and the init codec
+				// is the standard one.
+				// A provider node that could not advertise the overlay is,
+				// on the wire, a node without a provider.
+				initCustomRecords: this.auxiliaryAdvertisement.advertised
+					? config.auxiliaryChannels?.initCustomRecords
+					: undefined,
+				readInitCustomRecords: this.auxiliaryAdvertisement.advertised,
 				localPrivateKey: config.nodePrivateKey,
 				localFeatures,
 				networks: config.chainHashes,
@@ -2601,7 +3567,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				maxReconnectDelay: config.maxReconnectDelay,
 				maxInboundPeers: config.maxInboundPeers,
 				isChannelPeer: (pubkey): boolean =>
-					this.channelManager.getChannelsByPeer(pubkey).length > 0,
+					this.channelManager.getChannelsByPeer(pubkey).length > 0 ||
+					this.channelManager.finalOpeningPeers().includes(pubkey),
 				socks5Proxy: config.socks5Proxy,
 				socks5ProxyScope: this.socks5ProxyScope,
 				learnedAddressDials: config.learnedAddressDials,
@@ -2695,6 +3662,100 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// land in the tracked wallet; else fall back to the funding-key P2WPKH.
 			const destinationScript = this.getSweepDestinationScript();
 			this.chainWatcher = new ChainWatcher({
+				// A generation 6 original claims each channel by its own kind.
+				finalOutputClaims: finalDaemon?.storage.canConvertAssetChannels
+					? (id, parent, destination, rate, trimmed, absent) =>
+							finalChannelOutputClaims(
+								finalDaemon.runtime,
+								id,
+								parent,
+								destination,
+								rate,
+								config.auxiliaryChannels?.dualFunding,
+								trimmed,
+								(channelId) =>
+									finalDaemon.storage.loadFinalChannelKind(channelId),
+								// The asset builder is passed, not loaded on use (#2151).
+								{ asset: assetOpeningOutputClaims },
+								undefined,
+								// #2187 Step 1, section 5: a forward's owed preimage.
+								(hash, htlcId): Buffer | undefined =>
+									this.owedFinalPreimage(id.toString('hex'), htlcId, hash),
+								// #2187 Step 6a, section 3: the profile's claim rules.
+								this.profileClaims(id, absent)
+							)
+					: finalDaemon?.storage.canOpenDualFundedAssets
+					? (id, parent, destination, rate, trimmed, absent) =>
+							assetOpeningOutputClaims(
+								finalDaemon.runtime,
+								id,
+								parent,
+								destination,
+								rate,
+								config.auxiliaryChannels?.dualFunding,
+								trimmed,
+								undefined,
+								// #2187 Step 6a, section 3: the profile's claim rules.
+								this.profileClaims(id, absent)
+							)
+					: finalDaemon?.storage.canUpdateFinalCommitments
+					? (id, parent, destination, rate, trimmed) =>
+							finalOpeningOutputClaims(
+								finalDaemon.runtime,
+								id,
+								parent,
+								destination,
+								rate,
+								trimmed,
+								undefined,
+								// #2187 Step 1, section 5: a forward's owed preimage.
+								(hash, htlcId): Buffer | undefined =>
+									this.owedFinalPreimage(id.toString('hex'), htlcId, hash)
+							)
+					: undefined,
+				sponsorFinalClaim:
+					finalDaemon &&
+					(finalDaemon.storage.canUpdateFinalCommitments ||
+						finalDaemon.storage.canRecoverAssetSplice)
+						? (id, tx, rate) =>
+								sponsorFinalClaim(
+									finalDaemon.runtime,
+									this.fundingProvider,
+									id,
+									tx,
+									rate,
+									this.sponsorCoinRecords(id)
+								)
+						: undefined,
+				finalPreimage: (hash, preimage) =>
+					this.handleOnChainPreimageLearned(hash, preimage),
+				// #2187 Step 6a, section 4.3: the profile's offered HTLCs' chain ends.
+				finalAssetTimeout: (id, hash, htlcId): void => {
+					if (finalDaemon)
+						this.finalAssetTimedOut(finalDaemon.storage, id, hash, htlcId);
+				},
+				finalAssetClaimed: (id, hash, htlcId, preimage): void =>
+					this.finalAssetClaimed(id, hash, htlcId, preimage),
+				// #2187 Step 6b, section 5: the profile's received HTLCs' chain ends.
+				finalAssetReceived: (id, hash, htlcId, outcome): void =>
+					this.finalAssetReceived(id, hash, htlcId, outcome),
+				finalTimeout: (id, hash, htlcId) => {
+					if (
+						finalDaemon?.storage.finalHtlcTimedOut(
+							id.toString('hex'),
+							hash,
+							htlcId,
+							true
+						)
+					) {
+						this.handleOnChainOutputResolved(
+							id,
+							OutputType.OFFERED_HTLC,
+							hash,
+							htlcId
+						);
+					}
+				},
 				backend: config.chainBackend,
 				channelManager: this.channelManager,
 				destinationScript,
@@ -2704,11 +3765,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					this.resolveForceCloseFeeRatePerVbyte()
 			});
 			this.wireChainWatcherEvents();
+			this.restoredFundingsRead = new Promise<void>((resolve) => {
+				this.settleRestoredFundingsRead = resolve;
+			});
 		}
 
 		this.wireChannelManagerEvents();
 
 		if (leaveLifecycleToCreate) return;
+		nodeConfig.beforeRestore?.(this);
 		this.restore();
 		this.start();
 	}
@@ -2728,6 +3793,79 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// HTLC history included. Nothing writes a channel row before
 		// restore's main loop has walked them.
 		const storedChannels = this.storage.loadAllChannels();
+		for (const row of storedChannels) assertLegacyCommitmentProfile(row.state);
+		// Asset channels (issue #2093): a stored channel with asset state
+		// cannot be run without the provider that reads it. Signing for it as
+		// an ordinary channel would commit to outputs without their asset
+		// leaves, so refuse here, before restore rewrites or deletes any row
+		// and before the node says anything to a peer. Nothing is changed:
+		// the same database starts once the provider is configured.
+		const isAssetRow = (state: IChannelState): boolean =>
+			state.auxiliaryState !== undefined ||
+			state.fundingTaprootMerkleRoot !== undefined ||
+			isOverlayChannel(state.channelType);
+		// Asset rows the backend skipped because they did not decode. They
+		// are not in storedChannels, and going on without them would leave
+		// those channels neither run nor watched.
+		const unreadableAssetChannels =
+			this.storage.unreadableAssetChannelIds?.() ?? [];
+		// A node that replicates its journal to guardians does not start
+		// over asset channels: a guardian restore cannot bring one back, and
+		// can only be refused after the takeover has fenced this device.
+		// Refused with or without a provider, and before the first write.
+		if (
+			isGuardianRecoveryMode({
+				barrier: this.recoveryBarrier,
+				startupGate: this.recoveryGate,
+				guardians: this.recoveryGuardians
+			})
+		) {
+			const held = [
+				...storedChannels
+					.filter((row) => isAssetRow(row.state))
+					.map((row) => row.channelId),
+				...unreadableAssetChannels
+			];
+			if (held.length > 0) throw new AuxiliaryGuardianStartError(held);
+		}
+		if (!this.auxiliaryChannels) {
+			const assetChannels = [
+				...storedChannels
+					.filter((row) => isAssetRow(row.state))
+					.map((row) => row.channelId),
+				...unreadableAssetChannels
+			];
+			if (assetChannels.length > 0) {
+				throw new AuxiliaryProviderRequiredError(assetChannels);
+			}
+		} else {
+			// With the provider configured, every stored asset channel has
+			// to be one it can run: readable, and whole. A row with the
+			// overlay type or a funding root but no asset state would fail
+			// in the middle of the loop below, after earlier rows were
+			// already rewritten, so it is refused here, by name.
+			const invalid = [
+				...unreadableAssetChannels.map((channelId) => ({
+					channelId,
+					reason: 'the stored row cannot be read'
+				})),
+				...storedChannels
+					.filter(
+						(row) =>
+							isAssetRow(row.state) &&
+							!(
+								row.state.auxiliaryState &&
+								row.state.fundingTaprootMerkleRoot?.length === 32
+							)
+					)
+					.map((row) => ({
+						channelId: row.channelId,
+						reason:
+							'the stored row has an asset channel type or funding root without its asset state'
+					}))
+			];
+			if (invalid.length > 0) throw new AuxiliaryChannelRowError(invalid);
+		}
 		// The quorum eligibility preflight runs BEFORE restoration touches
 		// anything: restore deletes record-less DUAL_FUNDING_V2 rows
 		// durably (RBF residue) and can journal the first quorum frame
@@ -2787,6 +3925,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const restoreStarted = Date.now();
 		this.restoreFromStorage(storedChannels);
 		this.storageRestoreMs = Date.now() - restoreStarted;
+		// Issue #2098, step 6: the monitors restored take the deadlines of the
+		// forwards' outgoing timeouts before they look at the chain again.
+		this.pushForwardTimeoutDeadlines();
 		// Inline, the network map is already back; in slices, it reports
 		// once it is.
 		if (this.graphRestoreStats) this.reportGraphRestore();
@@ -2794,6 +3935,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// Channels and forward linkage are loaded: settle every held
 		// forward whose outcome those durable facts already decide.
 		this.asyncPaymentManager.reconcile();
+		// Links, payments and preimages are loaded, and no peer is dialled
+		// yet: each asset channel of the private splice profile runs its
+		// never-offered closes and deliveries (#2187 Step 3b, v1.1 SHOULD-1).
+		// Their received HTLCs wait for the channel's first reestablish, and
+		// a decided fulfil is admitted at once (#2187 Step 4b, section 7).
+		for (const channelId of this.profileCandidatesContained())
+			try {
+				if (this.profileChannel(channelId))
+					this.profileAwaitingRestore.add(channelId.toString('hex'));
+			} catch {
+				this.profileAwaitingRestore.add(channelId.toString('hex'));
+			}
+		this.channelManager.deliverAssetSpliceUpdates();
+		this.fulfillSettledProfileHtlcs();
 		// One-time snapshot-content repair: heads compacted by an older
 		// release omitted deleted channels' key-index rows, and a quiet
 		// upgraded node might never write a replacement frame. Forcing a
@@ -2990,6 +4145,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * the chain watcher.
 	 */
 	private start(): void {
+		// Before anyone is dialled: a channel with an adopted zero-conf splice
+		// reestablishes only once the chain has been read for it (issue
+		// #2248).
+		this.holdAdoptedFirstReads();
 		// Auto-reconnect peers after crash recovery (Fix 2.1); deferred
 		// to the receipt callback while the repair quarantine holds.
 		if (this.storage && !this.startupRepairPending) {
@@ -3008,6 +4167,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (this.localFeatures.hasFeature(Feature.BASIC_MPP)) {
 			this.mppCleanupTimer = setInterval(() => {
 				this.failTimedOutMppPayments();
+				this.retryAuxiliaryOwed();
 			}, 30_000);
 			if (this.mppCleanupTimer.unref) {
 				this.mppCleanupTimer.unref?.();
@@ -3107,13 +4267,23 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 		// Auto-start chain watcher if backend was provided
 		if (this.chainWatcher) {
-			this.startChainWatcher().catch((err) => {
-				this.emit('node:error', {
-					code: 'CHAIN_WATCHER_START_FAILED',
-					message: (err as Error).message,
-					timestamp: Date.now()
+			void this.startChainWatcher()
+				.catch((err) => {
+					this._chainWatcherStartFailed = true;
+					this.emit('node:error', {
+						code: 'CHAIN_WATCHER_START_FAILED',
+						message: (err as Error).message,
+						timestamp: Date.now()
+					});
+				})
+				// Watches armed, or never to be by this start: the restore's
+				// commitment CPFP re-arm waits no longer, and neither does a
+				// reestablish held for a first read that never started (issue
+				// #2248).
+				.then(() => {
+					this.releaseAdoptedFirstReadHolds();
+					this.settleRestoredFundingsRead();
 				});
-			});
 		}
 	}
 
@@ -3348,7 +4518,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				}
 				continue;
 			}
-			const channel = new Channel(state);
+			const channel = new Channel(
+				state,
+				undefined,
+				this.auxiliaryChannels?.provider
+			);
 			// Before restoreChainWatches or a resumed exchange can arm a funding
 			// watch from the stored depth (issue #1197).
 			const depthRaised = channel.repairLegacyV2OpenerDepth();
@@ -3397,6 +4571,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		for (const { scidHex, channelId } of this.storage.loadAllScidMappings()) {
 			this.scidToChannelId.set(scidHex, channelId);
 		}
+		// A final channel's local alias, whatever its type (#2187 Step 1,
+		// section 1): the lookup asks the channel whether it forwards.
+		for (const { channelId, local } of this.channelManager.finalAliases()) {
+			if (local)
+				this.finalScidToChannelId.set(local.toString('hex'), channelId);
+		}
 
 		// Backfill real SCIDs for channels that were already open before this node
 		// learned to register them. Without this, an existing announced channel stays
@@ -3421,6 +4601,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			this.htlcPaymentMap.set(key, paymentHashHex);
 		}
 
+		// Asset channels: an outgoing asset payment whose HTLC never entered
+		// its channel is ended here, before the node takes new work.
+		this.endAuxiliaryPaymentsNeverSent();
+
 		// Restore forwarded HTLCs
 		for (const {
 			outKey,
@@ -3429,6 +4613,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		} of this.storage.loadAllForwardedHtlcs()) {
 			this.forwardedHtlcs.set(outKey, { inChannelId, inHtlcId });
 		}
+		// #2187 Step 5a (section 2, v1.1 NIT-1): the forward rows load
+		// before the drop arm, which writes them.
+		this.forwardRows();
+		// A final link at or above its channel's next id names nothing
+		// offered: dropped before any final channel resumes (#2187 Step 1,
+		// MUST 3), so its inbound is dispatched again.
+		this.dropUnofferedFinalLinks(true);
+		// #2187 Step 5a (section 2, v1.1 MUST-2): the rows a stop left between
+		// their row and their link are ended; their ends are told at a block.
+		this.closeAssetForwardRows(true);
 
 		// Restore payment secrets
 		for (const {
@@ -3542,7 +4736,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						outcome: 'settle' | 'cancel';
 						failureCode?: number;
 						reason?: HoldCancelReason;
-						resolved: Array<{ amountMsat: string; cltvExpiry: number }>;
+						resolved: Array<{
+							amountMsat: string;
+							cltvExpiry: number;
+							channelId?: string;
+							htlcId?: string;
+						}>;
+						auxiliary?: true;
 					};
 				}>;
 				for (const entry of parsed) {
@@ -3552,25 +4752,36 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 							channelId: Buffer.from(h.channelId, 'hex'),
 							htlcId: BigInt(h.htlcId),
 							amountMsat: BigInt(h.amountMsat),
-							cltvExpiry: h.cltvExpiry
+							cltvExpiry: h.cltvExpiry,
+							...((h as { auxiliary?: unknown }).auxiliary === true
+								? { auxiliary: true as const }
+								: {})
 						}))
 					);
 					const r = entry.resolution;
 					if (!r) continue;
 					const resolved = r.resolved.map((h) => ({
 						amountMsat: BigInt(h.amountMsat),
-						cltvExpiry: h.cltvExpiry
+						cltvExpiry: h.cltvExpiry,
+						...(typeof h.channelId === 'string' && typeof h.htlcId === 'string'
+							? {
+									channelId: Buffer.from(h.channelId, 'hex'),
+									htlcId: BigInt(h.htlcId)
+							  }
+							: {})
 					}));
+					const mark = r.auxiliary === true ? { auxiliary: true as const } : {};
 					this.heldResolutions.set(
 						entry.hashHex,
 						r.outcome === 'settle'
-							? { outcome: 'settle', resolved }
+							? { outcome: 'settle', resolved, ...mark }
 							: {
 									outcome: 'cancel',
 									failureCode:
 										r.failureCode ?? INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS,
 									reason: r.reason ?? 'api',
-									resolved
+									resolved,
+									...mark
 							  }
 					);
 				}
@@ -3735,13 +4946,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// rearmCommitmentCpfp resolves its own live-or-floored feerate, so this
 			// MUST run regardless of whether the estimator succeeded (a transient
 			// estimator error or a <=0 sample must not leave the package unbumped).
+			// It waits for the funding watches to be armed: until then a spend
+			// check reads nothing, and a commitment that confirmed while the node
+			// was away still reads unconfirmed.
 			const rearmAllCommitmentCpfp = (): void => {
-				for (const { channelId: monitorChannelId } of monitors) {
-					this.channelManager.rearmCommitmentCpfp(
-						Buffer.from(monitorChannelId, 'hex'),
-						this.resolveForceCloseFeeRatePerVbyte()
-					);
-				}
+				this.afterRestoredFundingsRead(() => {
+					for (const { channelId: monitorChannelId } of monitors) {
+						this.channelManager.rearmCommitmentCpfp(
+							Buffer.from(monitorChannelId, 'hex'),
+							this.resolveForceCloseFeeRatePerVbyte(),
+							this.resolveNoDeadlineFeeRatePerVbyte()
+						);
+					}
+				});
 			};
 
 			// Update restored chain monitors with current fee rate if estimator available
@@ -3800,6 +5017,17 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// signatures, keep tracking what did. Channels are restored by now.
 		this.compositeSplices?.restore();
 
+		// A decision to settle a part without units on an asset channel
+		// stands only with its set's record COMPLETED: one whose record is
+		// not is taken back, ahead of the scan below.
+		this.takeBackPlainSettlesOfOpenSets();
+
+		// Issue #2098, step 8: the asset sets this node committed to settle
+		// are known again from their records, and a part whose decision to
+		// settle did not land before the stop gets it before the scan below.
+		this.rebuildAssetSetSettles();
+		this.writeOwedAssetSetDecisions();
+
 		// Scan for expiring HTLCs immediately on restore (may have missed blocks while down)
 		if (this.currentBlockHeight > 0) {
 			this.scanExpiringOfferedHtlcs(this.currentBlockHeight);
@@ -3853,7 +5081,28 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 */
 	private redispatchUnresolvedReceivedHtlcs(channelId: Buffer): void {
 		const channel = this.channelManager.getChannel(channelId);
-		if (!channel) return;
+		if (!channel) {
+			// #2187 Step 4b, section 7 with v1.1 MUST-2: a channel of the
+			// private splice profile, deferred out of the transport's
+			// callback, as channel:final-usable's pass is.
+			try {
+				if (!this.profileChannel(channelId)) return;
+			} catch (err) {
+				this.reportProfileFault(channelId, err);
+				return;
+			}
+			setImmediate((): void => {
+				if (this._destroyed) return;
+				// #2187 Step 5b1 (section 5): the forwards owed upstream first.
+				try {
+					this.settleForwardsOwedUpstream(channelId);
+				} catch (err) {
+					this.reportProfileFault(channelId, err);
+				}
+				this.dispatchRestoredProfileHtlcs(channelId);
+			});
+			return;
+		}
 
 		for (const [key, htlc] of channel.getFullState().htlcs) {
 			if (!key.startsWith('received-')) continue;
@@ -3868,6 +5117,22 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// outgoing HTLC for one inbound payment, the very duplication the
 			// marker exists to prevent.
 			if (this.findOutgoingLeg(channelId, htlc.id)) continue;
+			// Parked by this process (a quiescence session, or the full hold of
+			// issue #2248, whose reestablish deferred this repair): the drain
+			// owns its dispatch, and runs on the channel:reestablished that
+			// follows this repair or on the next block. Dispatched here as well,
+			// it would be offered twice.
+			if (
+				this.parkedQuiescentHtlcs
+					.get(channelId.toString('hex'))
+					?.some((e) => e.htlcId === htlc.id)
+			)
+				continue;
+			// Issue #2098: the incoming leg of a forward that came in on an
+			// asset channel, whose end this node decided and wrote with the
+			// channel, is driven to that decision and never forwarded again.
+			// Ahead of handleIncomingHtlc, whose bounds would fail it first.
+			if (this.driveForwardDecision(channelId, htlc)) continue;
 			// Parked against a hold invoice. settle/cancel drives it, not the
 			// forwarding machinery.
 			if (this.isHeldHtlc(channelId, htlc.id)) continue;
@@ -3948,11 +5213,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * otherwise, even when the fulfill is refused: the part is owed a
 	 * fulfill, never a dispatch. A refused part keeps its shared secret for
 	 * the retry on the next reestablish.
+	 *
+	 * With `cltvExpiry`, a received HTLC of a channel of the private splice
+	 * profile: none is fulfilled once its expiry has passed, as the
+	 * overlay's retry rule (#2187 Step 4b, v1.1 SHOULD-2).
 	 */
 	private fulfillSettledReceivedHtlc(
 		channelId: Buffer,
 		htlcId: bigint,
-		paymentHash: Buffer
+		paymentHash: Buffer,
+		cltvExpiry?: number
 	): boolean {
 		const hashHex = paymentHash.toString('hex');
 		const htlcKey = `${channelId.toString('hex')}:${htlcId}`;
@@ -3963,12 +5233,55 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		) {
 			return false;
 		}
+		// #2187 Step 6a (section 7): before the first block the stored height
+		// may be stale, so one near its claim buffer is judged at the tip.
+		if (
+			cltvExpiry !== undefined &&
+			!this.chainTipSeen &&
+			cltvExpiry -
+				Math.max(
+					INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER,
+					this.htlcSafetyMargin
+				) <=
+				this.currentBlockHeight
+		)
+			return true;
+		if (
+			cltvExpiry !== undefined &&
+			this.currentBlockHeight > 0 &&
+			cltvExpiry <= this.currentBlockHeight
+		)
+			return true;
 		const preimage = this.preimages.get(hashHex) ?? payment.preimage;
 		if (!preimage) return false;
 		if (this.channelManager.fulfillHtlc(channelId, htlcId, preimage).ok) {
 			this.cleanupHtlcSharedSecret(htlcKey);
+		} else if (
+			this.committedSetParts(payment)?.[htlcKey] ||
+			this.plainHtlcOnAssetChannel(channelId, htlcId)
+		) {
+			// Issue #2098, step 8: a part of a committed asset set whose fulfil
+			// cannot be made now has its decision to settle, by which a close
+			// claims it. So has a part without units on an asset channel that
+			// a completed payment lists: the preimage of its set has left the
+			// node, and only that decision makes a claim on the chain.
+			this.writeAssetSetDecision(channelId, htlcId, paymentHash, preimage);
 		}
 		return true;
+	}
+
+	/**
+	 * Whether a received HTLC that a channel holds carries no units and the
+	 * channel is an asset channel.
+	 */
+	private plainHtlcOnAssetChannel(channelId: Buffer, htlcId: bigint): boolean {
+		const state = this.channelManager.getChannel(channelId)?.getFullState();
+		const entry = state?.htlcs.get(`received-${htlcId}`);
+		return (
+			state?.auxiliaryState !== undefined &&
+			entry !== undefined &&
+			entry.auxiliaryAmount === undefined
+		);
 	}
 
 	/**
@@ -3994,10 +5307,38 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 */
 	private owesSettledFulfill(payment: IPaymentInfo): boolean {
 		if (payment.status !== PaymentStatus.COMPLETED) return false;
+		// Issue #2098, step 8: a committed asset set's record also stays while
+		// a part it names is open in a channel that has gone to the chain:
+		// the part's decision, and the claim by it, are made from this record.
+		const setParts = this.committedSetParts(payment);
+		if (
+			setParts &&
+			Object.keys(setParts).some((key) => this.assetSetPartOpen(key))
+		) {
+			return true;
+		}
 		for (const htlcKey of payment.settledHtlcs ?? []) {
 			const [channelHex, htlcId] = htlcKey.split(':');
 			const channelId = Buffer.from(channelHex, 'hex');
 			const channel = this.channelManager.getChannel(channelId);
+			// #2187 Step 4b, section 7: a channel of the private splice
+			// profile that lists it unresolved still owes its fulfil, and a
+			// read that throws keeps the record.
+			if (!channel && assetSplicePayments.enabled) {
+				try {
+					if (
+						this.profileListsReceived(
+							channelId,
+							BigInt(htlcId),
+							payment.paymentHash
+						)
+					)
+						return true;
+				} catch {
+					return true;
+				}
+				continue;
+			}
 			if (!channel || this.channelManager.getMonitor(channelId)) continue;
 			const state = channel.getState();
 			if (
@@ -4020,6 +5361,549 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			}
 		}
 		return false;
+	}
+
+	/**
+	 * Whether this node receives over channels of the private splice
+	 * profile: the switch, read live, and a host that declares the payments
+	 * version (#2187 Step 4b). Nothing is read.
+	 */
+	private profilePaymentsOn(): boolean {
+		return (
+			assetSplicePayments.enabled &&
+			this.auxiliaryChannels?.dualFunding?.assetSplicePaymentsVersion === 1
+		);
+	}
+
+	/**
+	 * A channel of the private splice profile, by the manager's predicate:
+	 * no Channel, and its receive read answers (#2187 Step 4b, section 1).
+	 * No journal is read. Throws what the store throws.
+	 */
+	private profileChannel(channelId: Buffer): boolean {
+		return (
+			!this.channelManager.getChannel(channelId) &&
+			this.channelManager.assetPaymentsReceiving(channelId) !== undefined
+		);
+	}
+
+	/** The final channels' ids, behind the switch and the host's version (#2187 Step 4b). */
+	private profileCandidates(): Buffer[] {
+		if (!this.profilePaymentsOn()) return [];
+		return this.channelManager
+			.finalAliases()
+			.map((row): Buffer => row.channelId)
+			.filter((id): boolean => !this.channelManager.getChannel(id));
+	}
+
+	/**
+	 * Whether a held part is on a channel of the private splice profile; a
+	 * read that throws answers yes, the earlier cancel (#2187 Step 4b,
+	 * section 9).
+	 */
+	private heldOnProfile(h: { channelId: Buffer; auxiliary?: true }): boolean {
+		if (h.auxiliary !== true || !assetSplicePayments.enabled) return false;
+		try {
+			return this.profileChannel(h.channelId);
+		} catch {
+			return true;
+		}
+	}
+
+	/**
+	 * Whether a held hash's incoming payment is already COMPLETED, with the
+	 * switch on: no give-up or cancel meets that decision (#2187 Step 4b,
+	 * v1.1 MUST-3). Only for a host that declares the payments version, so
+	 * an overlay hold of any other node is given up as before (#2187 Step
+	 * 6d, 4.2).
+	 */
+	private profileHoldDecided(hashHex: string): boolean {
+		return (
+			this.profilePaymentsOn() &&
+			this.payments.get(hashHex)?.status === PaymentStatus.COMPLETED
+		);
+	}
+
+	/** profileCandidates, with a read that throws read as none. */
+	private profileCandidatesContained(): Buffer[] {
+		try {
+			return this.profileCandidates();
+		} catch {
+			return [];
+		}
+	}
+
+	/**
+	 * profileCandidates for the two per-block scans, read once at a height
+	 * (#2187 Step 6d, 2.2 with v1.1 NIT-2: a block's or the restore's), less
+	 * the channels closed 6 deep at it (2.3): their commitment is fixed, the
+	 * claims read the decisions themselves, and no exit is left to request.
+	 * Throws what the store throws, and a throw is not kept.
+	 */
+	private profileCandidatesOfBlock(height: number): Buffer[] {
+		if (this.profileBlockList?.height === height)
+			return this.profileBlockList.ids;
+		const ids = this.profileCandidates().filter(
+			(id): boolean =>
+				!this.channelManager['finalChannelClosed'](id.toString('hex'), height)
+		);
+		this.profileBlockList = { height, ids };
+		return ids;
+	}
+
+	/** Whether a COMPLETED record of the hash lists this received HTLC. */
+	private settledByRecord(
+		channelId: Buffer,
+		htlcId: bigint,
+		paymentHash: Buffer
+	): boolean {
+		const payment = this.payments.get(paymentHash.toString('hex'));
+		return (
+			payment?.status === PaymentStatus.COMPLETED &&
+			!!payment.settledHtlcs?.includes(`${channelId.toString('hex')}:${htlcId}`)
+		);
+	}
+
+	/**
+	 * Whether a channel of the private splice profile lists a received HTLC
+	 * of this hash that this side has not resolved (#2187 Step 4b, sections
+	 * 2, 7 and 9). Throws what the store throws.
+	 */
+	private profileListsReceived(
+		channelId: Buffer,
+		htlcId: bigint,
+		paymentHash: Buffer
+	): boolean {
+		const htlc = this.channelManager.assetPaymentsReceivedHtlc(
+			channelId,
+			htlcId
+		);
+		return (
+			!!htlc &&
+			htlc.resolved === undefined &&
+			htlc.paymentHash.equals(paymentHash)
+		);
+	}
+
+	/** A fault of a pass over a channel of the private splice profile, reported and contained. */
+	private reportProfileFault(channelId: Buffer, err: unknown): void {
+		try {
+			this.emit('node:error', {
+				code: 'CHANNEL_ERROR',
+				channelId,
+				message: err instanceof Error ? err.message : String(err),
+				timestamp: Date.now()
+			});
+		} catch {
+			// A listener's throw is not the pass's to stop on.
+		}
+	}
+
+	/**
+	 * At start, before any peer connects, and at each block: the fulfil of
+	 * each received HTLC of a channel of the private splice profile whose
+	 * COMPLETED record lists it is admitted (#2187 Step 4b, section 7 with
+	 * v1.1 MUST-3, SHOULD-1 and SHOULD-2). The info leaves out an HTLC this
+	 * side resolved, so a fulfil already in the outbox or a remembered
+	 * intent is not made again. A held part is its hold's: a held hash
+	 * whose COMPLETED record lists one is settled again, once a pass. No
+	 * reestablish arm: a fulfil's admission needs no connection. Never
+	 * throws: each channel and each HTLC is contained.
+	 */
+	private fulfillSettledProfileHtlcs(height?: number): void {
+		let ids: Buffer[];
+		try {
+			// #2187 Step 6d (2.2 with v1.1 NIT-2): a block's list; the start's
+			// call reads the live one.
+			ids =
+				height === undefined
+					? this.profileCandidates()
+					: this.profileCandidatesOfBlock(height);
+		} catch {
+			return;
+		}
+		const heldHashes = new Set<string>();
+		for (const channelId of ids) {
+			try {
+				const info = this.channelManager.assetPaymentsChannelInfo(channelId);
+				for (const h of info?.htlcs ?? []) {
+					if (h.direction !== 'received') continue;
+					if (this.isHeldHtlc(channelId, h.htlcId)) {
+						if (this.settledByRecord(channelId, h.htlcId, h.paymentHash))
+							heldHashes.add(h.paymentHash.toString('hex'));
+						continue;
+					}
+					try {
+						this.fulfillSettledReceivedHtlc(
+							channelId,
+							h.htlcId,
+							h.paymentHash,
+							h.cltvExpiry
+						);
+					} catch (err) {
+						// A throwing admission is a refusal: the next block tries again.
+						this.emitStructuredLog('htlc', 'asset_fulfill_not_admitted', {
+							paymentHash: h.paymentHash.toString('hex'),
+							channelId: channelId.toString('hex'),
+							htlcId: h.htlcId.toString(),
+							error: err instanceof Error ? err.message : String(err)
+						});
+					}
+				}
+			} catch (err) {
+				this.reportProfileFault(channelId, err);
+			}
+		}
+		for (const hashHex of heldHashes) {
+			try {
+				this.settleHeldHtlc(Buffer.from(hashHex, 'hex'));
+			} catch (error) {
+				this.emitStructuredLog('htlc', 'held_resolution_retry_failed', {
+					paymentHash: hashHex,
+					outcome: 'settle',
+					error: error instanceof Error ? error.message : String(error)
+				});
+			}
+		}
+	}
+
+	/**
+	 * The first dispatch after a start of a channel of the private splice
+	 * profile (#2187 Step 4b, section 7 with v1.1 MUST-2): each received
+	 * HTLC its info lists that has no link, is not held, is owed no fail and
+	 * that no COMPLETED record lists goes to the final hop again, as the
+	 * overlay's restart redispatch does. Only while the channel takes a
+	 * fulfil now, from the deferred `channel:restore-ready` and from each
+	 * block while the channel waits. One try: the channel waits again on a
+	 * throw, reported, and the dedupes keep a repeat from counting.
+	 */
+	private dispatchRestoredProfileHtlcs(channelId: Buffer): void {
+		const hex = channelId.toString('hex');
+		if (this._destroyed || !this.profileAwaitingRestore.has(hex)) return;
+		try {
+			if (!this.channelManager.assetPaymentsReceiving(channelId)?.now) return;
+			// Out of the set while the final hop runs, which holds back the
+			// HTLCs of a channel in it; back in on a throw.
+			this.profileAwaitingRestore.delete(hex);
+			const info = this.channelManager.assetPaymentsChannelInfo(channelId);
+			for (const h of info?.htlcs ?? []) {
+				if (
+					h.direction !== 'received' ||
+					this.findOutgoingLeg(channelId, h.htlcId) ||
+					this.isHeldHtlc(channelId, h.htlcId) ||
+					this.owedHeldForwardFailures.has(`${hex}:${h.htlcId}`) ||
+					this.fulfillSettledReceivedHtlc(
+						channelId,
+						h.htlcId,
+						h.paymentHash,
+						h.cltvExpiry
+					)
+				)
+					continue;
+				this.handleIncomingHtlc(
+					channelId,
+					h.htlcId,
+					h.wireAmountMsat,
+					h.paymentHash
+				);
+			}
+		} catch (err) {
+			this.profileAwaitingRestore.add(hex);
+			this.reportProfileFault(channelId, err);
+		}
+	}
+
+	/**
+	 * Why parts on one channel of the private splice profile cannot take
+	 * their fulfils at once, or undefined when they can: "able to fulfil
+	 * now" (#2187 Step 4b, section 4). The channel takes a fulfil now; each
+	 * part is listed unresolved with its hash and owed no fail, more than
+	 * the claim buffer from its expiry; and no other HTLC the info lists is
+	 * within the ledger's window, which no round can leave. A splice under
+	 * construction is not read: rounds wait for it. A read that throws is
+	 * 'channel'. With `closing` (settleHeldHtlc only), parts that each read
+	 * on the chain are judged by their own reads instead (#2187 Step 7,
+	 * section 3.1).
+	 */
+	private profileFulfilRefusal(
+		channelId: Buffer,
+		parts: readonly { htlcId: bigint; paymentHash: Buffer }[],
+		closing = false
+	): { reason: string; failureCode: number } | undefined {
+		const channel = { reason: 'channel', failureCode: TEMPORARY_NODE_FAILURE };
+		try {
+			// #2187 Step 7 (section 3.1 with v1.1 MUST-1): on a closing channel
+			// no round runs, so the window is not read; the claim by decision
+			// takes each part, so it needs the claim buffer at the chain's tip,
+			// which a start does not know before its first block (6a's rule).
+			const hex = channelId.toString('hex');
+			const reads = closing
+				? parts.map(
+						(part): ReturnType<ChannelManager['assetPaymentsReceivedHtlc']> =>
+							this.owedHeldForwardFailures.has(`${hex}:${part.htlcId}`)
+								? undefined
+								: this.channelManager.assetPaymentsReceivedHtlc(
+										channelId,
+										part.htlcId
+								  )
+				  )
+				: [];
+			if (
+				reads.length > 0 &&
+				reads.every((r): boolean => r?.onChain === true)
+			) {
+				if (
+					reads.some(
+						(r, i): boolean =>
+							!r ||
+							r.resolved !== undefined ||
+							!r.paymentHash.equals(parts[i].paymentHash)
+					)
+				)
+					return { reason: 'part', failureCode: TEMPORARY_NODE_FAILURE };
+				const height = this.currentBlockHeight;
+				const claimBuffer = Math.max(
+					INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER,
+					this.htlcSafetyMargin
+				);
+				if (
+					!this.chainTipSeen ||
+					height <= 0 ||
+					reads.some((r): boolean => r!.cltvExpiry - height <= claimBuffer)
+				)
+					return {
+						reason: 'expiry',
+						failureCode: INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
+					};
+				return undefined;
+			}
+			if (!this.channelManager.assetPaymentsReceiving(channelId)?.now)
+				return channel;
+			const info = this.channelManager.assetPaymentsChannelInfo(channelId);
+			if (!info) return channel;
+			const listed = parts.map((part): IAuxiliaryChannelHtlc | undefined =>
+				this.owedHeldForwardFailures.has(`${hex}:${part.htlcId}`)
+					? undefined
+					: info.htlcs.find(
+							(h): boolean =>
+								h.direction === 'received' &&
+								h.htlcId === part.htlcId &&
+								h.paymentHash.equals(part.paymentHash)
+					  )
+			);
+			if (listed.some((h): boolean => h === undefined))
+				return { reason: 'part', failureCode: TEMPORARY_NODE_FAILURE };
+			const height = this.currentBlockHeight;
+			if (height <= 0) return undefined;
+			const claimBuffer = Math.max(
+				INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER,
+				this.htlcSafetyMargin
+			);
+			if (listed.some((h): boolean => h!.cltvExpiry - height <= claimBuffer))
+				return {
+					reason: 'expiry',
+					failureCode: INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
+				};
+			if (
+				info.htlcs.some(
+					(h): boolean =>
+						!listed.includes(h) &&
+						h.cltvExpiry - height <= PROFILE_LEDGER_WINDOW
+				)
+			)
+				return { reason: 'window', failureCode: TEMPORARY_NODE_FAILURE };
+			return undefined;
+		} catch {
+			return channel;
+		}
+	}
+
+	/**
+	 * The decision before the fulfil of one received HTLC of a channel of
+	 * the private splice profile (#2187 Step 4b, section 3 with v1.1
+	 * SHOULD-1 and SHOULD-7), the profile twin of fulfillPayment's final
+	 * branch. The payment's COMPLETED record naming the HTLC commits first,
+	 * safety critical; one that does not commit throws with nothing in
+	 * memory changed and nothing revealed, so the delivery is tried again.
+	 * Then the fulfil is admitted to the outbox. A refused or throwing
+	 * admission is logged and leaves the decision standing: the block's
+	 * re-drive admits it. A single HTLC takes no "able to fulfil now"
+	 * check: its fulfil waits in the outbox across a disconnect.
+	 */
+	private settleProfilePayment(
+		channelId: Buffer,
+		htlcId: bigint,
+		paymentHash: Buffer,
+		preimage: Buffer,
+		declaredMsat: bigint,
+		htlcMsat: bigint
+	): void {
+		const hashHex = paymentHash.toString('hex');
+		const key = `${channelId.toString('hex')}:${htlcId}`;
+		const payment = this.payments.get(hashHex);
+		// 1. No record to write the decision in: failed back.
+		if (payment?.direction !== PaymentDirection.INCOMING) {
+			const sharedSecret = this.receivedHtlcSharedSecrets.get(key);
+			const reason = sharedSecret
+				? createFailureMessage(
+						sharedSecret,
+						INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS,
+						this.incorrectPaymentDetailsData(htlcMsat)
+				  )
+				: Buffer.alloc(FAILURE_MESSAGE_LENGTH);
+			if (this.channelManager.failHtlc(channelId, htlcId, reason).ok)
+				this.cleanupHtlcSharedSecret(key);
+			return;
+		}
+		// 2. The decision, on a copy.
+		const carriesUnits = this.receivedHtlcCarriesUnits(channelId, htlcId);
+		const completed: IPaymentInfo = {
+			...payment,
+			status: PaymentStatus.COMPLETED,
+			preimage,
+			completedAt: Date.now(),
+			settledHtlcs: [key],
+			...(carriesUnits ? { auxiliary: true as const } : {})
+		};
+		delete completed.unresolved;
+		if (completed.amountMsat === 0n) completed.amountMsat = declaredMsat;
+		recordReceivedMsat(completed, htlcMsat);
+		const invoice = this.invoices.get(hashHex);
+		const markedInvoice: IInvoiceInfo | undefined =
+			carriesUnits && invoice && invoice.auxiliary !== true
+				? { ...invoice, auxiliary: true }
+				: undefined;
+		// 3. On disk before anything leaves.
+		if (
+			!this.commitMutations(
+				'asset channel receive settlement',
+				[
+					...(markedInvoice
+						? [
+								{
+									type: 'invoice_state' as const,
+									paymentHash: hashHex,
+									invoice: markedInvoice
+								}
+						  ]
+						: []),
+					{ type: 'delete_payment_secret', paymentHash: hashHex },
+					{ type: 'payment_state', paymentHash: hashHex, payment: completed }
+				],
+				RecoveryCriticality.SafetyCritical
+			)
+		)
+			throw new Error(PROFILE_RECEIVE_TEXTS.decision);
+		// 4. Memory takes the decision.
+		Object.assign(payment, completed);
+		delete payment.unresolved;
+		if (invoice && markedInvoice) invoice.auxiliary = true;
+		this.preimages.set(hashHex, preimage);
+		this.paymentSecrets.delete(hashHex);
+		this.clearJitSkim(hashHex);
+		this.channelManager.recordPreimage(paymentHash, preimage);
+		// #2187 Step 6c2 (1.6): the decision is counted; the coins kept now.
+		this.sponsorTaken(channelId, 2);
+		this.renewSponsorCoins(channelId);
+		// 5. The fulfil, admitted to the outbox.
+		let result: ChannelResult;
+		try {
+			result = this.channelManager.fulfillHtlc(channelId, htlcId, preimage);
+		} catch (err) {
+			result = {
+				ok: false,
+				actions: [],
+				error: err instanceof Error ? err.message : String(err)
+			};
+		}
+		if (result.ok) this.cleanupHtlcSharedSecret(key);
+		else
+			this.emitStructuredLog('htlc', 'asset_fulfill_not_admitted', {
+				paymentHash: hashHex,
+				channelId: channelId.toString('hex'),
+				htlcId: htlcId.toString(),
+				error: result.error ?? 'refused'
+			});
+		// 6. Received at the decision.
+		this.emit('payment:received', payment);
+		this.emitInvoiceSettled(paymentHash, payment);
+		this.emitStructuredLog('payment', 'received', {
+			paymentHash: hashHex,
+			amountMsat: Number(payment.amountMsat),
+			status: payment.status
+		});
+	}
+
+	/**
+	 * Each block, the received HTLCs of channels of the private splice
+	 * profile with no decision are failed by time at the claim buffer plus
+	 * one, outside the ledger's window (#2187 Step 4b, section 9 with v1.1
+	 * SHOULD-3 and NIT-5). One a COMPLETED record lists, a held one, one
+	 * with a link and one owed a fail are left to their own. The shared
+	 * secret goes only once the fail is admitted; a refused admission is
+	 * tried again at the next block. Never throws: each channel is
+	 * contained.
+	 */
+	private scanExpiringProfileHtlcs(height: number, claimBuffer: number): void {
+		if (height <= 0) return;
+		let ids: Buffer[];
+		try {
+			// #2187 Step 6d (2.2): the list the block's first scan read.
+			ids = this.profileCandidatesOfBlock(height);
+		} catch {
+			return;
+		}
+		for (const channelId of ids) {
+			try {
+				const info = this.channelManager.assetPaymentsChannelInfo(channelId);
+				const hex = channelId.toString('hex');
+				for (const h of info?.htlcs ?? []) {
+					const key = `${hex}:${h.htlcId}`;
+					if (
+						h.direction !== 'received' ||
+						h.cltvExpiry - height > claimBuffer + 1 ||
+						this.settledByRecord(channelId, h.htlcId, h.paymentHash) ||
+						this.isHeldHtlc(channelId, h.htlcId) ||
+						this.findOutgoingLeg(channelId, h.htlcId) ||
+						this.owedHeldForwardFailures.has(key)
+					)
+						continue;
+					const secret = this.receivedHtlcSharedSecrets.get(key);
+					const reason = secret
+						? createFailureMessage(
+								secret,
+								EXPIRY_TOO_SOON,
+								this.updateFlaggedFailureData(EXPIRY_TOO_SOON)
+						  )
+						: Buffer.alloc(FAILURE_MESSAGE_LENGTH);
+					if (this.channelManager.failHtlc(channelId, h.htlcId, reason).ok)
+						this.cleanupHtlcSharedSecret(key);
+				}
+			} catch (err) {
+				this.reportProfileFault(channelId, err);
+			}
+		}
+	}
+
+	/**
+	 * The channels of the private splice profile with a peer that take
+	 * HTLCs now or once the peer is back, and how many each holds at once
+	 * (#2187 Step 4b, section 10).
+	 */
+	private profileChannelsTakingHtlcs(
+		peerHex: string
+	): { channelId: Buffer; maxHtlcs: number }[] {
+		const taking: { channelId: Buffer; maxHtlcs: number }[] = [];
+		for (const channelId of this.profileCandidates()) {
+			const receiving = this.channelManager.assetPaymentsReceiving(channelId);
+			if (
+				receiving &&
+				(receiving.now || receiving.later) &&
+				this.channelManager.getPeerForChannel(channelId) === peerHex
+			)
+				taking.push({ channelId, maxHtlcs: receiving.maxHtlcs });
+		}
+		return taking;
 	}
 
 	// ─────────────── Storage Persist Helpers ───────────────
@@ -4119,7 +6003,31 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (!channel) return null;
 		const peer = this.channelManager.getPeerForChannel(channelId);
 		if (!peer) return null;
-		return this.persistChannelState(channel, peer, channelId);
+		return this.auxiliaryRowWritten(
+			channel,
+			this.persistChannelState(channel, peer, channelId)
+		);
+	}
+
+	/**
+	 * Asset channels: a write of a channel's row that committed is made
+	 * known to the channel manager, whichever path made it, so that an
+	 * opener past funding_signed whose host has not been told is told
+	 * (ChannelManager.auxiliaryRowWritten). A channel without asset state is
+	 * not looked at.
+	 */
+	private auxiliaryRowWritten<T extends IChannelPersistResult | null>(
+		channel: Channel,
+		result: T
+	): T {
+		if (
+			result?.committed === true &&
+			!this._destroyed &&
+			channel.getFullState().auxiliaryState !== undefined
+		) {
+			this.channelManager.auxiliaryRowWritten(channel);
+		}
+		return result;
 	}
 
 	/**
@@ -4148,12 +6056,253 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		) {
 			return { committed: true, outboxIds: [] };
 		}
-		return this.persistChannelState(
+		return this.auxiliaryRowWritten(
 			request.channel,
-			request.peerPubkey,
-			request.channelId,
-			request.outbox
+			this.persistChannelState(
+				request.channel,
+				request.peerPubkey,
+				request.channelId,
+				request.outbox
+			)
 		);
+	}
+
+	/**
+	 * The mutations of one channel's row, as a write of it makes them: its
+	 * state, the custody of its vouchers, its key index, and the monitor
+	 * delta not yet written, which rides with it. Null when they cannot be
+	 * made, with that delta armed again.
+	 */
+	private channelRowMutations(
+		channel: Channel,
+		peer: string,
+		channelId: Buffer
+	): {
+		mutations: RecoveryMutation[];
+		monitorMutation: RecoveryMutation | null;
+		settledSlots: { record: IFforEpochRecord; k: number }[];
+	} | null {
+		const channelIdHex = channelId.toString('hex');
+		const keyIndex = channel.channelKeyIndex;
+		// Channel state persisted without its key index restores a channel that
+		// signs its force-close with the wrong key, and the row looks complete
+		// so nothing flags it. Persisted without the monitor delta this same
+		// action produced, the two disagree about what has been revoked.
+		const mutations: RecoveryMutation[] = [
+			{
+				type: 'channel_state',
+				channelId: channelIdHex,
+				state: channel.getFullState(),
+				peerPubkey: peer
+			}
+		];
+		const epoch = channel.getFforEpoch();
+		if (
+			epoch &&
+			this.storage?.saveFforVoucher &&
+			this.storage.loadFforVoucher &&
+			this.storage.loadAllFforVouchers
+		) {
+			if (
+				!this.safeStorage(() => {
+					const records = archiveFforVouchers(channelIdHex, epoch);
+					this.fforVoucherIndex.assertAvailableAll(records);
+					for (const record of records) {
+						const previous =
+							this.fforArchivedVouchers.get(fforVoucherArchiveId(record)) ??
+							null;
+						const merged = mergeFforVoucherArchive(previous, record);
+						if (merged !== previous) {
+							mutations.push({ type: 'ffor_voucher', record: merged });
+						}
+					}
+				}, 'prepare voucher custody')
+			) {
+				return null;
+			}
+		} else if (isFforConcurrentVersion(epoch?.concurrentVersion)) {
+			this.emit('node:error', {
+				code: 'PERSISTENCE_ERROR',
+				channelId,
+				message: 'Storage cannot preserve concurrent voucher custody',
+				timestamp: Date.now()
+			});
+			return null;
+		}
+		let settledSlots: { record: IFforEpochRecord; k: number }[] = [];
+		if (
+			!this.safeStorage(() => {
+				settledSlots = this.prepareFforSettlementMutations(channel, mutations);
+			}, 'prepare delegated settlement receipt')
+		) {
+			return null;
+		}
+		if (keyIndex != null) {
+			mutations.push({
+				type: 'channel_key_index',
+				channelId: channelIdHex,
+				channelIndex: keyIndex
+			});
+		}
+		const monitorMutation = this.takeDirtyMonitorMutation(channelIdHex);
+		if (monitorMutation) mutations.push(monitorMutation);
+		if (!this.prepareFforChainCustody(channelIdHex, mutations)) {
+			if (monitorMutation) {
+				this.dirtyMonitors.add(channelIdHex);
+				this.monitorsAwaitingChannel.add(channelIdHex);
+			}
+			return null;
+		}
+		return { mutations, monitorMutation, settledSlots };
+	}
+
+	/**
+	 * Commit `mutations` with the rows of `channels`, each as its own write
+	 * makes it (channelRowMutations), in one transition: all of it, or none.
+	 * Nothing the node staged for its next transition joins it. True once
+	 * it is durable, and on a node that keeps nothing; false with nothing
+	 * written, each monitor delta it took armed again, and a node:error
+	 * PERSISTENCE_ERROR said.
+	 */
+	private commitChannelRows(
+		label: string,
+		channels: ReadonlyArray<{
+			channel: Channel;
+			peer: string;
+			channelId: Buffer;
+		}>,
+		mutations: RecoveryMutation[]
+	): boolean {
+		if (!this.storage) {
+			try {
+				for (const { channelId } of channels) {
+					this.captureInMemoryFforCustody(channelId.toString('hex'));
+				}
+			} catch {
+				return false;
+			}
+			return true;
+		}
+		if (!this.recovery) return true;
+		const rows: Array<{
+			channel: Channel;
+			hex: string;
+			mutations: RecoveryMutation[];
+			monitorMutation: RecoveryMutation | null;
+			settledSlots: { record: IFforEpochRecord; k: number }[];
+		}> = [];
+		const armAgain = (): void => {
+			for (const row of rows) {
+				if (!row.monitorMutation) continue;
+				this.dirtyMonitors.add(row.hex);
+				this.monitorsAwaitingChannel.add(row.hex);
+			}
+		};
+		for (const { channel, peer, channelId } of channels) {
+			const row = this.channelRowMutations(channel, peer, channelId);
+			if (!row) {
+				armAgain();
+				return false;
+			}
+			rows.push({ ...row, channel, hex: channelId.toString('hex') });
+		}
+		const { encodable, dropped } = this.dropUnencodable(mutations);
+		const result: IRecoveryCommitResult =
+			dropped.length > 0
+				? {
+						committed: false,
+						released: [],
+						error: new Error('a mutation cannot be encoded'),
+						frameSequence: null
+				  }
+				: this.recovery.commit({
+						criticality: RecoveryCriticality.SafetyCritical,
+						mutations: [...encodable, ...rows.flatMap((row) => row.mutations)],
+						outboundMessages: [],
+						reportedByCaller: true
+				  });
+		if (!result.committed) {
+			armAgain();
+			for (const error of dropped) this.emit('node:error', error);
+			this.emit('node:error', {
+				code: 'PERSISTENCE_ERROR',
+				message: `${label}: ${result.error?.message}`,
+				timestamp: Date.now()
+			});
+			return false;
+		}
+		for (const row of rows) {
+			for (const { record, k } of row.settledSlots) {
+				record.slotStates[k - 1] = FforSlotState.SETTLED;
+			}
+			for (const mutation of row.mutations) {
+				if (mutation.type === 'ffor_voucher') {
+					this.rememberFforVoucher(mutation.record);
+				}
+			}
+			this._failedTerminalPersists.delete(row.hex);
+			this.auxiliaryRowWritten(row.channel, {
+				committed: true,
+				outboxIds: []
+			});
+		}
+		return true;
+	}
+
+	/**
+	 * Asset channels: write the decision to settle each of `parts`, HTLCs
+	 * received on asset channels, by `preimage`, with the rows of their
+	 * channels and with `mutations`, in one transition (commitChannelRows):
+	 * all of it, or none. A decision to settle that stands already is kept
+	 * as it is. False, with nothing kept, when a channel does not hold its
+	 * part, when the decision to fail it stands, and when the write does
+	 * not land.
+	 */
+	private writeSettleDecisions(
+		label: string,
+		parts: ReadonlyArray<{ channelId: Buffer; htlcId: bigint }>,
+		preimage: Buffer,
+		mutations: RecoveryMutation[] = []
+	): boolean {
+		const recorded: Array<{ channel: Channel; htlcId: bigint }> = [];
+		const rows = new Map<
+			string,
+			{ channel: Channel; peer: string; channelId: Buffer }
+		>();
+		const takeBack = (): void => {
+			for (const { channel, htlcId } of recorded) {
+				channel.dropAuxiliaryHtlcDecision(htlcId);
+			}
+		};
+		for (const part of parts) {
+			const channel = this.channelManager.getChannel(part.channelId);
+			const peer = this.channelManager.getPeerForChannel(part.channelId);
+			if (!channel || !peer) {
+				takeBack();
+				return false;
+			}
+			if (channel.auxiliaryHtlcDecision(part.htlcId)?.outcome === 'settle') {
+				continue;
+			}
+			if (
+				!channel.recordAuxiliaryHtlcDecision(part.htlcId, 'settle', preimage)
+			) {
+				takeBack();
+				return false;
+			}
+			recorded.push({ channel, htlcId: part.htlcId });
+			rows.set(part.channelId.toString('hex'), {
+				channel,
+				peer,
+				channelId: part.channelId
+			});
+		}
+		if (rows.size === 0 && mutations.length === 0) return true;
+		if (!this.commitChannelRows(label, [...rows.values()], mutations)) {
+			takeBack();
+			return false;
+		}
+		return true;
 	}
 
 	/**
@@ -4181,76 +6330,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 		if (!this.recovery) return { committed: true, outboxIds: [] };
 		const channelIdHex = channelId.toString('hex');
-		const keyIndex = channel.channelKeyIndex;
-		// Channel state persisted without its key index restores a channel that
-		// signs its force-close with the wrong key, and the row looks complete
-		// so nothing flags it. Persisted without the monitor delta this same
-		// action produced, the two disagree about what has been revoked.
-		const mutations: RecoveryMutation[] = [
-			{
-				type: 'channel_state',
-				channelId: channelIdHex,
-				state: channel.getFullState(),
-				peerPubkey: peer
-			}
-		];
-		const epoch = channel.getFforEpoch();
-		if (
-			epoch &&
-			this.storage.saveFforVoucher &&
-			this.storage.loadFforVoucher &&
-			this.storage.loadAllFforVouchers
-		) {
-			if (
-				!this.safeStorage(() => {
-					const records = archiveFforVouchers(channelIdHex, epoch);
-					this.fforVoucherIndex.assertAvailableAll(records);
-					for (const record of records) {
-						const previous =
-							this.fforArchivedVouchers.get(fforVoucherArchiveId(record)) ??
-							null;
-						const merged = mergeFforVoucherArchive(previous, record);
-						if (merged !== previous) {
-							mutations.push({ type: 'ffor_voucher', record: merged });
-						}
-					}
-				}, 'prepare voucher custody')
-			) {
-				return notCommitted;
-			}
-		} else if (isFforConcurrentVersion(epoch?.concurrentVersion)) {
-			this.emit('node:error', {
-				code: 'PERSISTENCE_ERROR',
-				channelId,
-				message: 'Storage cannot preserve concurrent voucher custody',
-				timestamp: Date.now()
-			});
-			return notCommitted;
-		}
-		let settledSlots: { record: IFforEpochRecord; k: number }[] = [];
-		if (
-			!this.safeStorage(() => {
-				settledSlots = this.prepareFforSettlementMutations(channel, mutations);
-			}, 'prepare delegated settlement receipt')
-		) {
-			return notCommitted;
-		}
-		if (keyIndex != null) {
-			mutations.push({
-				type: 'channel_key_index',
-				channelId: channelIdHex,
-				channelIndex: keyIndex
-			});
-		}
-		const monitorMutation = this.takeDirtyMonitorMutation(channelIdHex);
-		if (monitorMutation) mutations.push(monitorMutation);
-		if (!this.prepareFforChainCustody(channelIdHex, mutations)) {
-			if (monitorMutation) {
-				this.dirtyMonitors.add(channelIdHex);
-				this.monitorsAwaitingChannel.add(channelIdHex);
-			}
-			return notCommitted;
-		}
+		const row = this.channelRowMutations(channel, peer, channelId);
+		if (!row) return notCommitted;
+		const { mutations, monitorMutation, settledSlots } = row;
 		// A peer-proven outbox supersede (its revoke_and_ack acknowledged the
 		// rows) deletes IN this same transaction: on rollback the rows survive
 		// alongside the pre-revoke state that still needs them.
@@ -5102,6 +7184,23 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		this.channelManager.on('channel:restore-ready', (channelId: Buffer) => {
 			this.redispatchUnresolvedReceivedHtlcs(channelId);
 		});
+		// #2187 Step 7, 7c (section 3 with v1.1 NIT-2): a round of a channel
+		// of the profile is irrevocable, so the rows whose inbound it carries
+		// close now, not at the next block; deferred out of the transport's
+		// queue, with no caller to take a throw.
+		this.channelManager.on(
+			'channel:asset-round-irrevocable',
+			(channelId: Buffer): void => {
+				setImmediate((): void => {
+					if (this._destroyed) return;
+					try {
+						this.closeAssetForwardRows(false, channelId);
+					} catch (err) {
+						this.reportForwardRowFailed(ASSET_FORWARD_LEDGER_PREFIX, err);
+					}
+				});
+			}
+		);
 		// A restored v2 open that could never be broadcast is disposed of in
 		// memory by ChannelManager.restoreChannel; this is what makes that
 		// durable (issue #387). Without it the unsafe row stays on disk in
@@ -5149,6 +7248,28 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			this.retryHeldResolutions(channelId);
 			const peer = this.channelManager.getPeerForChannel(channelId);
 			if (peer) this.asyncPaymentManager.sendNotice(peer);
+		});
+		// #2187 Step 1, section 7: a plain final channel's updates are ready.
+		// The owed pass is deferred, as fulfillSettledReceivedHtlcsAfterSplice
+		// is: the event fires inside the transport's queue.
+		this.channelManager.on(
+			'channel:final-usable',
+			(channelId: Buffer): void => {
+				this.exchangeFinalPolicy(channelId);
+				setImmediate((): void => {
+					if (!this._destroyed) this.settleForwardsOwedUpstream(channelId);
+				});
+			}
+		);
+		// #2238: an asset channel of the private splice profile does the same.
+		this.channelManager.on('channel:asset-usable', (channelId: Buffer): void =>
+			this.exchangeFinalPolicy(channelId)
+		);
+		// A peer that restarted may sign its next update at no later a timestamp
+		// than its last, so timestamps order the updates of one connection only.
+		this.channelManager.on('peer:disconnected', (peer: string): void => {
+			for (const kept of this.finalPeerPolicies.values())
+				if (kept.peer === peer) kept.timestamp = 0;
 		});
 		this.channelManager.on('channel:ready', (channelId: Buffer) => {
 			this.registerChannelScids(channelId);
@@ -5293,9 +7414,18 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// commitment-swap handling needs the watch alive to see the
 			// replacement; the watcher retires spends itself at IRREVOCABLE_DEPTH,
 			// and 'channel:resolved' cleans up below.
-			this.emit('channel:closed', { channelId });
+			// An asset channel that ended on a transaction this node holds no
+			// close payload for: the host is told with the close.
+			const unrecordedCloseTxid = this.channelManager
+				.getChannel(channelId)
+				?.getFullState().auxiliaryState?.unrecordedCloseTxid;
+			this.emit('channel:closed', {
+				channelId,
+				...(unrecordedCloseTxid ? { unrecordedCloseTxid } : {})
+			});
 			this.emitStructuredLog('channel', 'closed', {
-				channelId: channelId.toString('hex')
+				channelId: channelId.toString('hex'),
+				...(unrecordedCloseTxid ? { unrecordedCloseTxid } : {})
 			});
 		});
 
@@ -5356,45 +7486,58 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// (immediately if already 6 deep, else on the next block). Without this,
 		// the channel is only ever re-announced if the PEER re-sends
 		// announcement_signatures first.
-		this.channelManager.on('splice:complete', (channelId: Buffer) => {
-			this.persistChannel(channelId);
-			// The splice negotiation is over: its splice/splice_ack rows can
-			// never be retransmitted again (reestablish resumes a splice from
-			// channel state, never from these bytes), and nothing else retires
-			// them, so a long-lived channel would accrue one pair per splice.
-			this.recovery?.supersedeChannelOutbox(channelId.toString('hex'), [
-				MessageType.SPLICE,
-				MessageType.SPLICE_ACK
-			]);
-			this.emitStructuredLog('channel', 'splice_complete', {
-				channelId: channelId.toString('hex')
-			});
-			const channel = this.channelManager.getChannel(channelId);
-			const fundingTxid = channel?.getFullState().fundingTxid;
-			if (this.chainWatcher && fundingTxid) {
-				const displayTxid = Buffer.from(fundingTxid).reverse().toString('hex');
-				this.chainWatcher.rearmAnnouncementTracking(channelId, displayTxid);
-				// The splice is the live funding now: its input watches (issue
-				// #760) have nothing left to protect.
-				this.chainWatcher.unwatchSpliceInputs(channelId, displayTxid);
+		this.channelManager.on(
+			'splice:complete',
+			(channelId: Buffer, finalFundingTxid?: Buffer) => {
+				this.persistChannel(channelId);
+				// The splice negotiation is over: its splice/splice_ack rows can
+				// never be retransmitted again (reestablish resumes a splice from
+				// channel state, never from these bytes), and nothing else retires
+				// them, so a long-lived channel would accrue one pair per splice.
+				this.recovery?.supersedeChannelOutbox(channelId.toString('hex'), [
+					MessageType.SPLICE,
+					MessageType.SPLICE_ACK
+				]);
+				this.emitStructuredLog('channel', 'splice_complete', {
+					channelId: channelId.toString('hex')
+				});
+				const channel = this.channelManager.getChannel(channelId);
+				const fundingTxid =
+					finalFundingTxid ?? channel?.getFullState().fundingTxid;
+				if (this.chainWatcher && fundingTxid && channel) {
+					const displayTxid = Buffer.from(fundingTxid)
+						.reverse()
+						.toString('hex');
+					this.chainWatcher.rearmAnnouncementTracking(channelId, displayTxid);
+					// The splice is the live funding now: the in-flight watches of a
+					// splice locked at depth (issue #760) have nothing left to
+					// protect, since the chain already took it.
+					this.chainWatcher.unwatchSpliceInputs(channelId, displayTxid);
+					// One adopted at zero confirmations has (issue #2248): until the
+					// chain takes it, a confirmed competing spend of any input but
+					// the shared one leaves it unminable, and the channel's funding
+					// with it. Watched from the adoption, and read at once.
+					this.armAdoptedSpliceInputWatches(channelId, channel.getFullState());
+					void this.readAdoptedSpliceInputsFirst(channelId, false);
+				}
+				// Re-emit outward so the embedder can refresh a static channel backup
+				// NOW, while fundingTxid holds the NEW (post-splice) outpoint. A backup
+				// refreshed at splice initiation still encodes the OLD, already-spent
+				// outpoint, so an SCB restore would watch an outpoint the splice consumed
+				// and miss the peer's force-close on the new one (FS-7).
+				this.emit('splice:complete', { channelId, fundingTxid });
+				// A settle owed upstream that was still refused at quiescence:ended
+				// (a taproot channel parks updates until splice_locked) is carried
+				// now that the channel is NORMAL again, as is a completed payment's
+				// part. A reconnect that resumed the splice never emitted
+				// channel:reestablished. Deferred: this event fires from inside a
+				// processActions dispatch.
+				setImmediate(() => {
+					this.settleForwardsOwedUpstream(channelId);
+					this.fulfillSettledReceivedHtlcs(channelId);
+				});
 			}
-			// Re-emit outward so the embedder can refresh a static channel backup
-			// NOW, while fundingTxid holds the NEW (post-splice) outpoint. A backup
-			// refreshed at splice initiation still encodes the OLD, already-spent
-			// outpoint, so an SCB restore would watch an outpoint the splice consumed
-			// and miss the peer's force-close on the new one (FS-7).
-			this.emit('splice:complete', { channelId, fundingTxid });
-			// A settle owed upstream that was still refused at quiescence:ended
-			// (a taproot channel parks updates until splice_locked) is carried
-			// now that the channel is NORMAL again, as is a completed payment's
-			// part. A reconnect that resumed the splice never emitted
-			// channel:reestablished. Deferred: this event fires from inside a
-			// processActions dispatch.
-			setImmediate(() => {
-				this.settleForwardsOwedUpstream(channelId);
-				this.fulfillSettledReceivedHtlcs(channelId);
-			});
-		});
+		);
 
 		// A splice negotiation was unwound by tx_abort (the peer's initiating
 		// abort, or the echo answering ours) and the channel is back in
@@ -5413,7 +7556,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					// Diagnostics are public too and cannot gate the terminal signal.
 				}
 				this.notifySpliceAbortedObservers(channelId, reason);
-				this.chainWatcher?.unwatchSpliceInputs(channelId);
+				// A legacy splice's own watches only: a final channel's input
+				// watches are a released conversion's, which its revert or
+				// confirmation drops (#2151 Step 6b, v1.2 item 3).
+				const aborted = this.channelManager.getChannel(channelId);
+				if (aborted) {
+					this.chainWatcher?.unwatchSpliceInputs(channelId);
+					// The adopted splices before it are still owed their watches
+					// (issue #2248).
+					this.armAdoptedSpliceInputWatches(channelId, aborted.getFullState());
+				}
 				this.fulfillSettledReceivedHtlcsAfterSplice(channelId);
 			}
 		);
@@ -5482,6 +7634,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			}
 		);
 
+		// A final opening ended before this side signed it. Its record stays:
+		// the peer's reconnect is answered from it.
+		this.channelManager.on(
+			'opening:abandoned',
+			(channelId: Buffer, reason: string) => {
+				this.emitStructuredLog('channel', 'open_abandoned', {
+					channelId: channelId.toString('hex'),
+					reason
+				});
+				this.chainWatcher?.removeWatchedFunding(channelId);
+				this.emit('channel:voided', { channelId });
+			}
+		);
+
 		// The manager abandoned an unfunded open outright (a v2 RBF
 		// renegotiation dropped on disconnect): its row must go with it, or
 		// the next restart restores a channel the manager already removed.
@@ -5535,7 +7701,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 								row.state.v2InFlight
 							);
 						}
-						const channel = new Channel(row.state);
+						const channel = new Channel(
+							row.state,
+							undefined,
+							this.auxiliaryChannels?.provider
+						);
 						// The startup write of the raised depth may not have landed.
 						channel.repairLegacyV2OpenerDepth();
 						const keyIndex = this.storage!.loadChannelKeyIndex(idHex);
@@ -5579,7 +7749,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						// failed-persist arm, so this removal re-runs
 						// against a store that answers.
 						try {
-							const channel = new Channel(row!.state);
+							const channel = new Channel(
+								row!.state,
+								undefined,
+								this.auxiliaryChannels?.provider
+							);
 							const keyIndex = this.storage!.loadChannelKeyIndex(idHex);
 							this.channelManager.restoreChannel(
 								channel,
@@ -5982,6 +8156,18 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			}
 		);
 
+		// An add of this node on a channel of the private splice profile that
+		// ended before it was offered (#2187 Step 4a, section 10). The
+		// channel acks the delivery once this returns.
+		this.channelManager.on(
+			'htlc:never-offered',
+			(channelId: Buffer, htlcId: bigint): void => {
+				// #2187 Step 5a (section 7): a forward's add, by its link.
+				this.endProfileForwardNeverOffered(channelId, htlcId);
+				this.endAssetPartNeverOffered(channelId, htlcId);
+			}
+		);
+
 		this.channelManager.on(
 			'error',
 			(channelId: Buffer | null, message: string, code?: ChannelErrorCode) => {
@@ -6039,6 +8225,23 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		this.channelManager.on(
 			'channel:accepted',
 			(channel: Channel, peerPubkey: string) => {
+				// An asset channel is funded by the host, which assembles the
+				// funding transaction with its assets (fundAuxiliaryChannel).
+				if (channel.getFullState().auxiliaryState) {
+					try {
+						this.auxiliaryChannels?.onAccepted?.(channel, peerPubkey);
+					} catch {
+						// The host could not take the accepted channel on, so
+						// nobody will fund it. End the opening, which tells the
+						// peer and the host (channel:aborted), instead of leaving
+						// it half open.
+						this.channelManager.abortPendingOpen(
+							channel,
+							'Asset channel funding failed'
+						);
+					}
+					return;
+				}
 				if (!this.fundingProvider) return;
 				if (channel.getFullState().dualFundingSession) return;
 				this.handleAutoFunding(channel, peerPubkey);
@@ -6075,6 +8278,27 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			void this.armPreSpliceSpendWatches(channelId, channel.getFullState());
 		});
 
+		this.channelManager.on(
+			'watch:final-opening',
+			(id, txid, index, depth, script, valueSat, splice) => {
+				this.chainWatcher
+					?.watchFinalFundingOutput(
+						id,
+						txid,
+						index,
+						depth,
+						script,
+						valueSat,
+						splice
+					)
+					.catch((err: Error) => {
+						this.emitStructuredLog('chain', 'funding_watch_failed', {
+							txid,
+							error: err.message
+						});
+					});
+			}
+		);
 		this.channelManager.on('watch:funding', (fundingTxid: Buffer) => {
 			const txidHex = fundingTxid.toString('hex');
 			// Arming the watch is deliberately NOT gated. It emits no bytes,
@@ -7752,7 +9976,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 
 		const peerAddresses = this.loadPeerAddresses();
-		const channelPeers = new Set<string>();
+		const channelPeers = new Set(this.channelManager.finalOpeningPeers());
 
 		// Only reconnect peers that have channels needing reestablishment, or
 		// carrying a durable recovery-close disposition (5.6): those must
@@ -8000,7 +10224,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			? createTaprootFundingScript(
 					state.localBasepoints.fundingPubkey,
 					state.remoteBasepoints.fundingPubkey,
-					btcNetwork
+					btcNetwork,
+					state.fundingTaprootMerkleRoot
 			  )
 			: createFundingScript(
 					state.localBasepoints.fundingPubkey,
@@ -8254,7 +10479,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			if (row.state.state === ChannelState.DUAL_FUNDING_V2) {
 				row.state.state = this.v2RetainedAttemptState(row.state.v2InFlight);
 			}
-			const channel = new Channel(row.state);
+			const channel = new Channel(
+				row.state,
+				undefined,
+				this.auxiliaryChannels?.provider
+			);
 			// The startup write of the raised depth may not have landed.
 			channel.repairLegacyV2OpenerDepth();
 			const keyIndex = this.storage.loadChannelKeyIndex(idHex);
@@ -8526,11 +10755,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			const id = state.channelId ?? state.temporaryChannelId;
 			const channelId = id ? Buffer.from(id) : undefined;
 			const inflight = state.spliceInFlight;
+			// A held splice (issue #2248) is no longer re-sent on every block.
+			const held = channel.heldSpliceTxids().includes(txid);
 			if (inflight?.spliceTxid?.equals(internal)) {
 				return {
 					txid,
 					channelId,
-					retained: inflight.fullySigned === true && !!inflight.spliceTxHex
+					retained:
+						inflight.fullySigned === true && !!inflight.spliceTxHex && !held
 				};
 			}
 			if (
@@ -8538,7 +10770,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					(e) => e.txid.equals(internal) && !!e.txHex
 				)
 			) {
-				return { txid, channelId, retained: true };
+				return { txid, channelId, retained: !held };
 			}
 			if (state.fundingTxid?.equals(internal)) {
 				return {
@@ -8604,12 +10836,25 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		for (const channel of this.channelManager.listChannels()) {
 			const state = channel.getFullState();
 			const inflight = state.spliceInFlight;
+			// A held splice and every one after it can never be mined (issue
+			// #2248): neither sent nor its pledges renewed. Its authorization is
+			// kept, for the one offer a read finding neither the conflict nor
+			// the splice makes.
+			const held = new Set(channel.heldSpliceTxids());
+			const isHeld = (txid: Buffer): boolean =>
+				held.has(Buffer.from(txid).reverse().toString('hex'));
 			const owed: string[] = [];
 			if (inflight?.fullySigned && inflight.spliceTxHex) {
-				owed.push(inflight.spliceTxHex);
+				if (isHeld(inflight.spliceTxid)) stillOwed.add(inflight.spliceTxHex);
+				else owed.push(inflight.spliceTxHex);
 			}
 			for (const entry of state.unconfirmedSpliceTxs ?? []) {
-				if (entry.txHex && !owed.includes(entry.txHex)) owed.push(entry.txHex);
+				if (!entry.txHex) continue;
+				if (isHeld(entry.txid)) {
+					stillOwed.add(entry.txHex);
+					continue;
+				}
+				if (!owed.includes(entry.txHex)) owed.push(entry.txHex);
 			}
 			for (const hex of owed) stillOwed.add(hex);
 			if (owed.length === 0) continue;
@@ -8654,7 +10899,23 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 */
 	private broadcastPendingFundingTx(txidHex: string): void {
 		const entry = this.pendingFundingTxs.get(txidHex);
-		if (!entry || !this.fundingProvider) return;
+		// An asset channel's funding is built by the host, so a node with no
+		// funding provider can still owe its broadcast: the chain backend
+		// carries it, for that channel only.
+		const broadcaster =
+			this.fundingProvider ??
+			(entry &&
+			this.auxiliaryChannels &&
+			this.channelManager.listChannels().some((channel) => {
+				const state = channel.getFullState();
+				return (
+					state.auxiliaryState !== undefined &&
+					state.fundingTxid?.toString('hex') === txidHex
+				);
+			})
+				? this._chainBackend
+				: null);
+		if (!entry || !broadcaster) return;
 		// Covers all three routes that reach here: the funding:authorized emit,
 		// the per-block sweep and the startup sweep.
 		if (!this.owesFundingBroadcast(txidHex)) return;
@@ -8662,7 +10923,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// Covers all three routes that reach here: the watch:funding emit, the
 		// per-block sweep and the startup sweep.
 		if (!this.owesFundingBroadcast(txidHex)) return;
-		this.fundingProvider
+		broadcaster
 			.broadcastTransaction(txHex)
 			.then(() => {
 				// The parent exists on the network now: closes built on top of
@@ -8704,6 +10965,33 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					timestamp: Date.now()
 				});
 			});
+	}
+
+	/**
+	 * #2187 Step 6c1 (diff review NOTE-10 and recheck R-a): until the
+	 * provider has let adopted pledges be kept (its first block renewal that
+	 * found a listing, recheck R-1), so the renewal right behind that one
+	 * is among these; a read that throws is retried.
+	 */
+	private renewOwedSwapFundings(): void {
+		const opened =
+			(this.fundingProvider as { adoptedKeepable?: boolean } | null)
+				?.adoptedKeepable !== false;
+		try {
+			for (const record of this.swapLedger?.unresolved() ?? [])
+				if (
+					record.direction === 'reverse' &&
+					(record.state === 'FUNDING' ||
+						record.state === 'FUNDING_BROADCAST') &&
+					record.fundingTxHex
+				)
+					this.renewTransactionPledges(record.fundingTxHex);
+			this.swapFundingsRenewed = opened;
+		} catch (error) {
+			this.emitStructuredLog('chain', 'input_pledge_renewal_failed', {
+				error: (error as Error)?.message ?? String(error)
+			});
+		}
 	}
 
 	/**
@@ -8802,6 +11090,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * block and once at startup after channels are restored.
 	 */
 	private retryPendingFundingBroadcasts(): void {
+		this.giveSponsorRule();
+		this.fundingProvider?.renewFinalOpeningPledges?.().catch((error) => {
+			this.emitStructuredLog('chain', 'input_pledge_renewal_failed', {
+				error: (error as Error)?.message ?? String(error)
+			});
+		});
+		// #2187 Step 6c1 (diff review NOTE-10): the reverse swap fundings still
+		// owed are renewed right behind the first block renewal, as the owed
+		// fundings and splices are, so no coin of theirs adopted at a restart
+		// is kept for a fee bump.
+		if (!this.swapFundingsRenewed && this.profilePaymentsOn())
+			this.renewOwedSwapFundings();
+		this.blockRenewalRan = true;
 		// Self-heal the runtime index first. A disconnect purges a channel's
 		// barrier-held batch, and for a v2 open that suffix can be the
 		// TX_SIGNATURES release plus the funding broadcast: the fully signed
@@ -9044,6 +11345,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		network: string;
 		channels: IScbChannelEntry[];
 	} {
+		requireLegacyWallet(this.storage);
 		// One persisted address per peer (upserted on connect); map to 'host:port'.
 		const peerAddresses = new Map<string, string[]>();
 		if (this.storage) {
@@ -9067,6 +11369,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const seen = new Set<string>();
 		for (const channel of this.channelManager.listChannels()) {
 			const state = channel.getFullState();
+			assertLegacyCommitmentProfile(state);
 			if (!state.fundingTxid || !state.channelId) continue;
 			if (state.state === ChannelState.CLOSED) continue;
 			const idHex = state.channelId.toString('hex');
@@ -9118,6 +11421,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		recovering: string[];
 		skipped: Array<{ channelId: string; reason: string }>;
 	}> {
+		requireLegacyWallet(this.storage);
+		for (const entry of entries) assertLegacyCommitmentProfile(entry);
 		const recovering: string[] = [];
 		const skipped: Array<{ channelId: string; reason: string }> = [];
 
@@ -9145,6 +11450,29 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				});
 				continue;
 			}
+			// A backup carries nothing of an asset channel's asset state, so
+			// one is recovered only where the provider says it can restore it.
+			const assetRefusal = isOverlayChannel(
+				Buffer.from(entry.channelType, 'hex')
+			)
+				? auxiliaryRestoreRefusal(
+						[
+							{
+								channelId,
+								peerPubkey: entry.peerNodeId,
+								source: 'static-backup'
+							}
+						],
+						this.auxiliaryChannels
+				  )
+				: undefined;
+			if (assetRefusal) {
+				skipped.push({
+					channelId: entry.channelId,
+					reason: assetRefusal.message
+				});
+				continue;
+			}
 
 			// Key derivation and channel construction happen behind a per-entry
 			// boundary. Structural validation cannot promise that a configured
@@ -9158,7 +11486,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				const built = this.buildRecoveryChannelState(entry, channelId);
 				state = built.state;
 				perChannelKeys = built.perChannelKeys;
-				channel = new Channel(state);
+				channel = new Channel(
+					state,
+					undefined,
+					this.auxiliaryChannels?.provider
+				);
 				channel.channelKeyIndex = entry.channelKeyIndex;
 			} catch (err) {
 				const message = err instanceof Error ? err.message : String(err);
@@ -10213,6 +12545,66 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			return;
 		}
 		this._wiredChainWatcher = this.chainWatcher;
+		// A released conversion's chain port (#2151 Step 6b, section 1): the
+		// watcher is read at each call, so a replacement is the one used.
+		this.conversionChain = attachConversionChain(this.channelManager, {
+			watch: (id, candidate, input): void =>
+				this.chainWatcher?.watchSpliceInput(
+					Buffer.from(id, 'hex'),
+					candidate,
+					input
+				),
+			unwatch: (id, candidate): void =>
+				this.chainWatcher?.unwatchSpliceInputs(
+					Buffer.from(id, 'hex'),
+					candidate
+				),
+			verify: async (
+				unsigned,
+				conflictTxid,
+				sharedIndex
+			): Promise<ConversionConflictCheck> => {
+				if (!this.chainWatcher) throw new Error('No chain watcher');
+				return this.chainWatcher.verifySpliceInputConflict(
+					unsigned,
+					conflictTxid,
+					sharedIndex
+				);
+			},
+			log: (action, data): void =>
+				this.emitStructuredLog('splice', action, data),
+			// The giver's timeout lookup (#2151 Step 6c1, section 7, v1.1 item
+			// 1): an absence only from a history that lists the parent, so a
+			// backend that drops an entry's error to an empty history (as
+			// Electrum's batch read does) reads as a failed lookup.
+			find: async (candidate, parent, script): Promise<Buffer | null> => {
+				const backend = this._chainBackend;
+				if (!backend) throw new Error('No chain backend');
+				const history = await backend.getScriptHashHistory(
+					computeScriptHash(script)
+				);
+				if (history.some((h): boolean => h.txid === candidate))
+					return backend.getTransaction(candidate);
+				if (!history.some((h): boolean => h.txid === parent))
+					throw new Error('The history does not list the parent');
+				return null;
+			},
+			// The prevouts of the inputs a host adds to its cancel (#2151 Step
+			// 6c1, v1.1 item 8).
+			fetch: async (txid): Promise<Buffer | null> => {
+				const backend = this._chainBackend;
+				if (!backend) throw new Error('No chain backend');
+				try {
+					return await backend.getTransaction(txid);
+				} catch (error) {
+					// The backend's unavailability is a failed fetch; any other
+					// answer is the server saying it has no such transaction,
+					// an absence (the invalid answer's prevouts reason).
+					if (error instanceof ChainBackendUnavailableError) throw error;
+					return null;
+				}
+			}
+		});
 
 		this.chainWatcher.on('block', (height: number) => {
 			this.currentBlockHeight = height;
@@ -10261,6 +12653,37 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// block, so this is a warning rather than a terminal outcome.
 		this.chainWatcher.on('broadcast:failure', (err: Error, txid?: string) => {
 			const about = this._describeBroadcastTxid(txid);
+			// A held splice reaches the watcher only as the one offer a read
+			// finding neither the conflict nor the splice makes (issue #2248),
+			// and that offer is never retried: given up again at once. Its
+			// refusal is logged every time and raised once per hold and
+			// conflict: the hold must not bring back an error repeating on
+			// every block, which is how #2248 was first reported.
+			const heldBy = about.channelId
+				? this.channelManager.getChannel(about.channelId)
+				: undefined;
+			if (
+				txid !== undefined &&
+				about.channelId &&
+				heldBy?.heldSpliceTxids().includes(txid)
+			) {
+				this.channelManager.voidHeldSpliceBroadcasts(about.channelId);
+				this.emitStructuredLog('splice', 'adopted_conflict_offer_refused', {
+					channelId: about.channelId.toString('hex'),
+					spliceTxid: txid,
+					error: err.message
+				});
+				const held = heldBy.fundingConflict();
+				const key = held
+					? `${about.channelId.toString('hex')}:${txid}:${held.conflict.txid}:${
+							held.conflict.at
+					  }`
+					: undefined;
+				if (key !== undefined) {
+					if (this._heldOfferRefusalsRaised.has(key)) return;
+					this._heldOfferRefusalsRaised.add(key);
+				}
+			}
 			this.emit('node:error', {
 				code: 'BROADCAST_FAILED',
 				...about,
@@ -10400,9 +12823,57 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			}
 		);
 		this.chainWatcher.on(
+			'funding:depth-lost',
+			(channelId: Buffer, txid?: string) => {
+				this.channelManager.forgetFinalFundingConfirmation(channelId, txid);
+			}
+		);
+		this.chainWatcher.on(
 			'funding:presplice-retired',
 			(channelId: Buffer, txid: string, outputIndex: number) => {
 				this.retirePreSpliceSpendWatch(channelId, txid, outputIndex);
+			}
+		);
+		// An adopted splice's input whose parent the server does not give,
+		// after its first report (issue #2248): logged, not raised again.
+		this.chainWatcher.on(
+			'splice:input-parent-missing',
+			(
+				channelId: Buffer,
+				spliceTxid: string,
+				inputIndex: number,
+				parentTxid: string,
+				error: string
+			) => {
+				this.emitStructuredLog('splice', 'adopted_input_parent_missing', {
+					channelId: channelId.toString('hex'),
+					spliceTxid,
+					inputIndex,
+					parentTxid,
+					error
+				});
+			}
+		);
+		// A competing spend of an adopted splice's input confirmed below the
+		// verdict's depth (issue #2248): the soft hold.
+		this.chainWatcher.on(
+			'splice:input-conflict-seen',
+			(
+				channelId: Buffer,
+				spliceTxid: string,
+				conflictTxid: string,
+				inputIndex: number,
+				height: number,
+				depth: number,
+				current: boolean
+			) => {
+				if (current === false) return;
+				this.softHoldAdoptedSplice(channelId, spliceTxid, {
+					txid: conflictTxid,
+					inputIndex,
+					height,
+					depth
+				});
 			}
 		);
 		// An input of a depth-locked splice was spent elsewhere, six deep, while
@@ -10415,14 +12886,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				spliceTxid: string,
 				conflictTxid: string,
 				inputIndex: number,
-				height: number
+				height: number,
+				current?: boolean
 			) => {
+				// `current` is passed on as it comes, undefined included, so an
+				// embedder's five-argument emit keeps today's meaning (#2151 Step
+				// 6c2, v1.4 item 7).
 				this.onSpliceInputConflict(
 					channelId,
 					spliceTxid,
 					conflictTxid,
 					inputIndex,
-					height
+					height,
+					current
 				);
 			}
 		);
@@ -10759,7 +13235,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const channel = this.channelManager.getChannel(channelId);
 		if (!channel) return;
 		const inflight = this.spliceInFlightForWatchedTxid(channel, txid);
-		if (!inflight || inflight.confirmed) return;
+		if (!inflight) {
+			this.onAdoptedSpliceSeenInBlock(channelId, txid);
+			return;
+		}
+		if (inflight.confirmed) return;
 		if (channel.markSpliceSeenOnChain(height)) {
 			this.persistChannel(channelId);
 			this.emitStructuredLog('chain', 'splice_seen_on_chain', {
@@ -10774,6 +13254,48 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (channel.getState() !== ChannelState.FORCE_CLOSED) return;
 		const spends = channel.getFullState().closeSpendsSpliceTxid;
 		if (spends?.equals(inflight.spliceTxid)) return;
+		void this.redriveSpliceAdoptedClose(channelId);
+	}
+
+	/**
+	 * An adopted zero-conf splice the funding watch reports in a block
+	 * (issue #2248): the chain shows it, so a hold on it or on an entry
+	 * before it lifts, as the per-block read's splice-confirmed does. Our
+	 * close on the funding one of them spent can never confirm now, and its
+	 * commitment at the adoption's number is unrevoked on the splice's
+	 * output too, so the close is re-driven there.
+	 */
+	private onAdoptedSpliceSeenInBlock(channelId: Buffer, txid: string): void {
+		const channel = this.channelManager.getChannel(channelId);
+		if (!channel) return;
+		const display = (b: Buffer): string =>
+			Buffer.from(b).reverse().toString('hex');
+		const state = channel.getFullState();
+		const entries = state.unconfirmedSpliceTxs ?? [];
+		const index = entries.findIndex((e) => display(e.txid) === txid);
+		if (index < 0) return;
+		for (const entry of entries.slice(0, index + 1)) {
+			if (entry.conflict) {
+				this.liftAdoptedSpliceConflict(
+					channelId,
+					display(entry.txid),
+					'splice-in-block'
+				);
+			}
+		}
+		const after = channel.getFullState();
+		const spends = after.closeSpendsFundingTxid;
+		if (after.state !== ChannelState.FORCE_CLOSED || !spends) return;
+		const spentByIt = entries
+			.slice(0, index + 1)
+			.some(
+				(_, i) =>
+					adoptedSplicePredecessor(state, i)?.txid.equals(spends) === true
+			);
+		if (!spentByIt || channel.isFundingConflictHeld()) return;
+		// Only a block releases the close on the earlier funding: until now
+		// every re-plan rebuilt it (Channel.releaseEarlierFundingClose).
+		channel.releaseEarlierFundingClose();
 		void this.redriveSpliceAdoptedClose(channelId);
 	}
 
@@ -10832,7 +13354,36 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		retired = channel.clearFundingMissingClock() || retired;
 		// A splice this node adopted before the chain took it (zero-conf,
 		// issue #756) is on the chain now: its broadcast obligation is met.
+		// A held one among them is lifted by it (issue #2248), and the input
+		// watches of each are moot.
+		const owedBefore = state.unconfirmedSpliceTxs ?? [];
+		const deadBefore = channel.heldSpliceTxids();
 		retired = channel.clearConfirmedSpliceBroadcasts(confirmedTxid) || retired;
+		const owedAfter = channel.getFullState().unconfirmedSpliceTxs ?? [];
+		for (const entry of owedBefore) {
+			if (owedAfter.some((e) => e.txid.equals(entry.txid))) continue;
+			const spliceTxid = Buffer.from(entry.txid).reverse().toString('hex');
+			this.chainWatcher?.unwatchSpliceInputs(channelId, spliceTxid);
+			if (entry.conflict) {
+				this.reportAdoptedSpliceConflictCleared(
+					channelId,
+					spliceTxid,
+					entry.conflict.txid,
+					'funding-confirmed'
+				);
+			}
+		}
+		this.rearmLiftedSpliceClose(channelId, deadBefore);
+		// What a reestablish under the lifted hold skipped goes now, on a live
+		// connection, not at the next reconnect; out of this handler, once
+		// the confirmation is written.
+		if (deadBefore.length > 0 && !channel.isFundingConflictHeld()) {
+			setImmediate(() => {
+				if (!this._destroyed) {
+					this.channelManager.resumeAfterFundingConflictLift(channelId);
+				}
+			});
+		}
 		if (state.fundingTxid) {
 			retired = channel.clearRetainedFundingPayload() || retired;
 			this.deletePendingFundingTx(state.fundingTxid.toString('hex'));
@@ -10925,6 +13476,71 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 	}
 
+	/**
+	 * `act` once the constructor's start of the chain watcher has armed the
+	 * restored channels' funding watches (restoredFundingsRead), or after
+	 * RESTORED_FUNDINGS_READ_WAIT_MS, whichever comes first. At once without
+	 * a chain watcher, and not at all once the node is destroyed.
+	 */
+	private afterRestoredFundingsRead(act: () => void): void {
+		const armed = this.restoredFundingsRead;
+		if (!armed) {
+			act();
+			return;
+		}
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const waited = new Promise<void>((resolve) => {
+			timer = setTimeout(resolve, RESTORED_FUNDINGS_READ_WAIT_MS);
+			timer.unref?.();
+		});
+		void Promise.race([armed, waited]).then((): void => {
+			clearTimeout(timer);
+			if (this._destroyed) return;
+			try {
+				act();
+			} catch (err) {
+				this.emitStructuredLog('channel', 'commitment_cpfp_rearm_failed', {
+					error: err instanceof Error ? err.message : String(err)
+				});
+			}
+		});
+	}
+
+	/**
+	 * afterRestoredFundingsRead for a caller that has to answer (issue
+	 * #2248, d): `'read'` once the restored funding watches have read, at
+	 * once without a chain watcher; `'unread'` when the chain watcher's start
+	 * in this run failed, so nothing was or will be read; `'timedOut'` when
+	 * the same wait ran out before the reads settled; `'stopped'` when the
+	 * node is destroyed first.
+	 */
+	private awaitRestoredFundingsRead(): Promise<
+		'read' | 'unread' | 'timedOut' | 'stopped'
+	> {
+		if (this._destroyed) return Promise.resolve('stopped');
+		const armed = this.restoredFundingsRead;
+		// Registered before the wait's own race, so it is set first when the
+		// reads settle.
+		let settled = !armed;
+		void armed?.then(() => {
+			settled = true;
+		});
+		return new Promise((resolve) => {
+			const stop = (): void => resolve('stopped');
+			this._restoredReadStops.add(stop);
+			this.afterRestoredFundingsRead(() => {
+				this._restoredReadStops.delete(stop);
+				resolve(
+					this._chainWatcherStartFailed
+						? 'unread'
+						: settled
+						? 'read'
+						: 'timedOut'
+				);
+			});
+		});
+	}
+
 	async startChainWatcher(): Promise<void> {
 		const generation = ++this.chainStartupGeneration;
 		// Bring up the watchtower client alongside on-chain monitoring: restore the
@@ -10939,6 +13555,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 		if (this.chainWatcher) {
 			this.wireChainWatcherEvents();
+			// #2187 Step 6b (2.7): only with the switch and a kept selection,
+			// so any other start keeps its timing.
+			const kept =
+				this.profilePaymentsOn() && this.fundingProvider
+					? this.profileClaimSelections()
+					: [];
+			if (kept.length) {
+				await this.renewProfileClaimCoins(kept);
+				if (!this.isCurrentChainStartup(generation)) return;
+			}
 			await this.chainWatcher.start();
 			if (!this.isCurrentChainStartup(generation)) return;
 			// Re-watch funding outputs for all restored channels.
@@ -10968,6 +13594,21 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// eviction while we were down). Retries again on every new block.
 			// Channels are restored by now, so the payload that rode their
 			// frames can seed the runtime index before the sweep asks about it.
+			// The manager reports each final opening's own throw; this guard is
+			// for a listing read that fails, which must not skip the rest.
+			try {
+				this.channelManager.restoreFinalOpeningBroadcasts();
+			} catch (err) {
+				this.emit('node:error', {
+					code: 'CHAIN_RESTORE_WATCH_FAILED',
+					message: `Failed to restore final opening watches: ${
+						(err as Error).message
+					}`,
+					timestamp: Date.now()
+				});
+			}
+			// An error listener may have destroyed the node.
+			if (!this.isCurrentChainStartup(generation)) return;
 			this.restorePendingFundingFromChannels();
 			this.retryPendingFundingBroadcasts();
 			this.retryPendingSpliceBroadcasts();
@@ -10999,6 +13640,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// passes the one its whole sequence began in.
 		generation: number = this.chainStartupGeneration
 	): Promise<void> {
+		try {
+			await this.restoreChainWatchesInner(generation);
+		} finally {
+			// A reestablish held for a first read the restore never started
+			// (issue #2248) goes as it always has.
+			this.releaseAdoptedFirstReadHolds();
+		}
+	}
+
+	private async restoreChainWatchesInner(generation: number): Promise<void> {
 		if (!this.chainWatcher || !this.isCurrentChainStartup(generation)) return;
 
 		const networkMap: Record<string, bitcoin.Network> = {
@@ -11053,6 +13704,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				if (
 					state.lastCooperativeCloseTxHex &&
 					this._chainBackend &&
+					// A mutual close of a channel held on an adopted splice that
+					// can never confirm spends its dead output (issue #2248):
+					// nothing is published on it, a restart included.
+					!heldSpliceEntry(state) &&
 					// A direct backend broadcast is not covered by the watcher's own
 					// lifecycle gate, so it needs the node's.
 					this.isCurrentChainStartup(generation)
@@ -11145,7 +13800,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				? createTaprootFundingScript(
 						state.localBasepoints.fundingPubkey,
 						state.remoteBasepoints.fundingPubkey,
-						btcNetwork
+						btcNetwork,
+						state.fundingTaprootMerkleRoot
 				  ).p2trOutput
 				: createFundingScript(
 						state.localBasepoints.fundingPubkey,
@@ -11178,6 +13834,24 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						}`,
 						timestamp: Date.now()
 					});
+				}
+			}
+
+			// Adopted zero-conf splices the chain has not taken (issue #2248),
+			// for every row that reaches its funding watch, a force closed one
+			// included: their inputs watched, and read once before the
+			// channel's reestablish, which waits on that read.
+			if (state.unconfirmedSpliceTxs?.length) {
+				const id = state.channelId || state.temporaryChannelId;
+				this.armAdoptedSpliceInputWatches(id, state);
+				this._adoptedFirstReadPending.delete(id.toString('hex'));
+				void this.readAdoptedSpliceInputsFirst(id, true);
+				// A hold read from the row on a close of ours on the dead
+				// output: re-driven once the restored watches have read, so a
+				// spend of the earlier funding made while the node was down is
+				// on record before the gate asks.
+				if (heldSpliceEntry(state)) {
+					this.afterRestoredFundingsRead(() => this.redriveHeldSpliceClose(id));
 				}
 			}
 
@@ -11468,6 +14142,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				await this.armPreSpliceSpendWatches(channelId, state);
 				// The inputs this node does not vouch for (issue #760).
 				this.armSpliceInputWatches(channelId, state);
+				// And those of the adopted zero-conf splices before it (issue
+				// #2248), from the entries as they stand now.
+				this.armAdoptedFromCurrentState(channelId);
 				return;
 			}
 
@@ -11477,7 +14154,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				? createTaprootFundingScript(
 						state.localBasepoints.fundingPubkey,
 						state.remoteBasepoints.fundingPubkey,
-						btcNetwork
+						btcNetwork,
+						state.fundingTaprootMerkleRoot
 				  ).p2trOutput
 				: createFundingScript(
 						state.localBasepoints.fundingPubkey,
@@ -11505,6 +14183,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				undefined,
 				candidates
 			);
+			// A zero-conf splice adopted in the batch that asked for this watch
+			// lands here (issue #2248): its entry is the funding's now.
+			this.armAdoptedFromCurrentState(channelId);
 			return;
 		}
 	}
@@ -11812,6 +14493,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 	destroy(): void {
 		this._destroyed = true;
+		// An import waiting on the restored reads answers that the node stopped.
+		for (const stop of this._restoredReadStops ?? []) stop();
+		this._restoredReadStops?.clear();
+		this.profileAwaitingRestore.clear();
+		this.channelManager.stopAssetOpenings();
 		this.compositeSplices?.detach();
 		// A restore of the stored map ends here, before its storage closes.
 		if (this.graphRestore) this.cancelGraphRestore(this.graphRestore);
@@ -11947,6 +14633,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		this.paymentSecrets.clear();
 		this.invoices.clear();
 		this.scidToChannelId.clear();
+		this.finalScidToChannelId.clear();
+		this.finalPeerPolicies.clear();
 		this.htlcPaymentMap.clear();
 		this.forwardedHtlcs.clear();
 		this.retriesAwaitingRemoval.clear();
@@ -11957,6 +14645,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		this.paymentRetryContexts.clear();
 		this.receivedHtlcSharedSecrets.clear();
 		this.outboundMppPayments.clear();
+		this.assetPartSends.clear();
 		this._stuckChannelTracker.clear();
 		this.rateLimiter.clear();
 		this.removeAllListeners();
@@ -12024,6 +14713,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (interval <= 0) return;
 		this.cleanupTimer = setInterval(() => {
 			this.pruneCompletedPayments();
+			this.retryAuxiliaryOwed();
 		}, interval);
 		if (this.cleanupTimer.unref) {
 			this.cleanupTimer.unref?.(); // won't block process exit
@@ -12207,6 +14897,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * advertises it), the peer's from the init it sent on connect. A peer we
 	 * hold no init for counts as not negotiated.
 	 */
+	/**
+	 * The features a connected peer advertised in its init, or undefined
+	 * when there is no init to read: the peer is not connected, or this
+	 * node runs without its own networking.
+	 */
+	private peerInitFeatures(peerPubkey: string): FeatureFlags | undefined {
+		return this.peerManager?.getPeer(peerPubkey)?.getRemoteInit()?.features;
+	}
+
 	private peerNegotiatedDualFund(peerPubkey: string): boolean {
 		if (!this.localFeatures.hasFeature(Feature.DUAL_FUND)) return false;
 		const init = this.peerManager?.getPeer(peerPubkey)?.getRemoteInit();
@@ -12513,6 +15212,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		peerPubkey: string,
 		params: {
 			fundingSatoshis: bigint;
+			/** Request the private, positive-depth regtest final Taproot opening profile. */
+			finalTaproot?: boolean;
+			/** Open the private two-contributor asset profile with the configured provider. */
+			dualFundedAssets?: boolean;
 			fundingFeeratePerkw?: number;
 			commitmentFeeratePerkw?: number;
 			locktime?: number;
@@ -12577,9 +15280,88 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			};
 		}
 	): Channel {
+		if (
+			params.finalTaproot !== undefined &&
+			typeof params.finalTaproot !== 'boolean'
+		)
+			throw new InvalidChannelOpenError('finalTaproot must be a boolean');
 		const pubkeyErr = validateHexPubkey(peerPubkey, 'peerPubkey');
 		if (pubkeyErr) throw new InvalidChannelOpenError(pubkeyErr);
 		peerPubkey = normalizeHexPubkey(peerPubkey);
+		let channelType = params.channelType;
+		if (
+			params.dualFundedAssets !== undefined &&
+			typeof params.dualFundedAssets !== 'boolean'
+		)
+			throw new InvalidChannelOpenError('dualFundedAssets must be a boolean');
+		if (params.dualFundedAssets) {
+			if (
+				params.finalTaproot ||
+				(channelType && channelType.toString('hex') !== this.assetOpeningType)
+			)
+				throw new InvalidChannelOpenError(
+					'Conflicting asset opening channel type'
+				);
+			channelType = Buffer.from(this.assetOpeningType, 'hex');
+		} else if (isAssetOpeningType(channelType?.toString('hex'))) {
+			throw new InvalidChannelOpenError(
+				'Asset opening requires explicit opt-in'
+			);
+		}
+		if (params.finalTaproot && !channelType)
+			channelType = finalOpeningChannelType();
+		const final =
+			params.dualFundedAssets ||
+			params.finalTaproot ||
+			(Buffer.isBuffer(channelType) &&
+				FeatureFlags.fromBuffer(channelType).hasFeature(
+					Feature.OPTION_SIMPLE_TAPROOT
+				));
+		if (final) {
+			const conversionWallet = this.conversionWallet;
+			if (
+				!channelType ||
+				!(params.dualFundedAssets
+					? assetOpeningNegotiated(
+							this.localFeatures,
+							this.peerInitFeatures(peerPubkey),
+							channelType.toString('hex')
+					  )
+					: finalOpeningNegotiated(
+							this.localFeatures,
+							this.peerInitFeatures(peerPubkey),
+							channelType,
+							conversionWallet
+					  ))
+			)
+				throw new InvalidChannelOpenError(
+					params.dualFundedAssets
+						? 'Asset opening requires an enrolled original wallet and negotiated asset funding'
+						: conversionWallet
+						? 'Final Taproot opening of a conversion wallet requires the enrolled original and negotiated asset conversion (bit 463), channel type, shutdown anysegwit and dual funding'
+						: 'Final Taproot opening requires the enrolled original and negotiated channel type, simple close, shutdown anysegwit, dual funding and final Taproot'
+				);
+			const allowed = [
+				'dualFundedAssets',
+				'fundingSatoshis',
+				'fundingFeeratePerkw',
+				'commitmentFeeratePerkw',
+				'locktime',
+				'finalTaproot',
+				'channelType'
+			];
+			for (const [name, value] of Object.entries(params)) {
+				if (
+					value === undefined ||
+					allowed.includes(name) ||
+					(value === false && (name === 'trusted' || name === 'fundMax'))
+				)
+					continue;
+				throw new InvalidChannelOpenError(
+					'Unsupported final Taproot opening option: ' + name
+				);
+			}
+		}
 		const satsErr = validatePositiveBigint(
 			params.fundingSatoshis,
 			'fundingSatoshis'
@@ -12662,6 +15444,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const localConfig = config.localConfig || DEFAULT_CHANNEL_CONFIG;
 
 		const dualParams: import('../channel/dual-funding').IDualFundingParams = {
+			...(final ? { channelFlags: 0 } : {}),
 			fundingSatoshis: params.fundingSatoshis,
 			fundingFeeratePerkw:
 				params.fundingFeeratePerkw ?? localConfig.feeratePerKw,
@@ -12680,7 +15463,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			),
 			requestFunds: params.requestFunds,
 			maxLeaseRates: params.maxLeaseRates,
-			channelType: params.channelType,
+			channelType,
 			fundMax: params.fundMax,
 			// Txids case-normalized here so every downstream comparison
 			// (provider selection, directed-selection verification) sees the
@@ -12739,6 +15522,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	handleFundingConfirmed(channelId: Buffer, confirmedTxidHex?: TxidHex): void {
+		// The private final opening depends on live proof of the output and its
+		// depth. An external notification can wake the watcher to obtain it.
+		if (this.channelManager.finalOpeningInfo(channelId).length) {
+			this.chainWatcher?.recheckAllWatches();
+			return;
+		}
 		this.channelManager.handleFundingConfirmed(channelId, confirmedTxidHex);
 		const channel = this.channelManager.getChannel(channelId);
 		if (!channel) return;
@@ -13606,14 +16395,52 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		return out;
 	}
 
+	/**
+	 * A final channel is usable on this connection: enter the alias its peer
+	 * names it by, take the update that may have come before it, and send ours.
+	 */
+	private exchangeFinalPolicy(channelId: Buffer): void {
+		const local = this.registerFinalChannelScid(channelId);
+		if (local) this.adoptEarlyFinalPeerUpdate(channelId, local);
+		this.sendPrivateChannelPolicy(channelId);
+	}
+
 	private sendPrivateChannelPolicy(channelId: Buffer): void {
 		const channel = this.channelManager.getChannel(channelId);
-		if (channel && !channel.getFullState().announceChannel) {
+		// A final channel's peer learns our policy the same way (#2187 Step 1,
+		// section 7; #2238 for an asset channel).
+		if (
+			channel
+				? !channel.getFullState().announceChannel
+				: !!this.finalStatusOf(channelId.toString('hex')) ||
+				  this.profileOutChannel(channelId)
+		) {
 			// Private peers cannot learn our fees from public gossip. Send the
 			// signed policy when the channel first becomes usable and after each
 			// reconnect so their invoice hints use the fees we actually enforce.
 			this.regenerateChannelUpdateForPolicy(channelId);
 		}
+	}
+
+	/**
+	 * A final peer's direct update can arrive before our alias is entered:
+	 * the transport's queue takes the peer's channel_ready after the update's
+	 * intake ran. The early-update slot held it; it is adopted now (#2187
+	 * Step 1, section 7).
+	 */
+	private adoptEarlyFinalPeerUpdate(channelId: Buffer, local: Buffer): void {
+		const peer = this.channelManager.getPeerForChannel(channelId);
+		const held = peer ? this.earlyPeerUpdates.get(peer) : undefined;
+		const scidHex = local.toString('hex');
+		const payload = held?.get(scidHex);
+		if (!payload) return;
+		held!.delete(scidHex);
+		if (held!.size === 0) this.earlyPeerUpdates.delete(peer!);
+		this.adoptFinalPeerPolicy(
+			peer!,
+			decodeChannelUpdateMessage(payload),
+			payload
+		);
 	}
 
 	/** Take the peer's held private update once we assign the SCID it names. */
@@ -13670,6 +16497,93 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
+	 * #2187 Step 1, section 7: what our direct channel_update over a final
+	 * channel says: the peer's alias (the id the peer resolves), the peer's
+	 * HTLC minimum, the capacity, and the node's forwarding policy. An asset
+	 * channel of the private splice profile (#2238) says the CLTV delta a
+	 * forward with an asset leg is held to, which is never under
+	 * ASSET_FORWARD_MIN_CLTV_DELTA.
+	 */
+	private finalUpdateTerms(channelId: Buffer):
+		| {
+				scid: Buffer | undefined;
+				feeBaseMsat: number;
+				feeProportionalMillionths: number;
+				cltvExpiryDelta: number;
+				htlcMinimumMsat: bigint;
+				htlcMaximumMsat: bigint;
+		  }
+		| undefined {
+		const asset = this.profileOutChannel(channelId);
+		if (!asset && !this.finalStatusOf(channelId.toString('hex')))
+			return undefined;
+		// Either implies the opening, so its listing has one row.
+		const info = this.channelManager.finalOpeningInfo(channelId)[0]!;
+		const policy = this.getForwardingPolicyForChannel(channelId);
+		return {
+			scid: this.channelManager.finalAliases(channelId)[0]?.peer,
+			feeBaseMsat: policy.feeBaseMsat,
+			feeProportionalMillionths: policy.feeProportionalMillionths,
+			cltvExpiryDelta: asset
+				? Math.max(policy.cltvExpiryDelta, ASSET_FORWARD_MIN_CLTV_DELTA)
+				: policy.cltvExpiryDelta,
+			htlcMinimumMsat: this.channelManager.finalRemoteHtlcMinimum(channelId),
+			htlcMaximumMsat: info.fundingSatoshis * 1000n
+		};
+	}
+
+	/**
+	 * #2187 Step 1, section 7 and NIT 1: keep a final channel peer's direct
+	 * channel_update, named by our local alias, for our hints. It is
+	 * consumed, never queued as gossip; false leaves the intake as it was.
+	 */
+	private adoptFinalPeerPolicy(
+		pubkey: string,
+		msg: IChannelUpdateMessage,
+		payload: Buffer
+	): boolean {
+		const channelId = this.finalScidToChannelId.get(
+			msg.shortChannelId.toString('hex')
+		);
+		if (
+			!channelId ||
+			this.channelManager.getPeerForChannel(channelId) !== pubkey
+		)
+			return false;
+		if (
+			this.acceptableChainHashes.length > 0 &&
+			!this.acceptableChainHashes.some((h): boolean => h.equals(msg.chainHash))
+		)
+			return false;
+		// A far-future timestamp would pin the kept policy (issue #446).
+		if (gossipTimestampTooFarFuture(msg.timestamp)) return false;
+		const ourNodeId = this.ownNodeId();
+		const peerNodeId = Buffer.from(pubkey, 'hex');
+		const [nodeId1, nodeId2] =
+			Buffer.compare(ourNodeId, peerNodeId) < 0
+				? [ourNodeId, peerNodeId]
+				: [peerNodeId, ourNodeId];
+		const signer = (msg.channelFlags & 1) === 0 ? nodeId1 : nodeId2;
+		if (
+			!signer.equals(peerNodeId) ||
+			!verifyChannelUpdate(msg, payload, nodeId1, nodeId2)
+		)
+			return false;
+		const hex = channelId.toString('hex');
+		if (msg.timestamp <= (this.finalPeerPolicies.get(hex)?.timestamp ?? 0))
+			return false;
+		this.finalPeerPolicies.set(hex, {
+			peer: pubkey,
+			feeBaseMsat: msg.feeBaseMsat,
+			feeProportionalMillionths: msg.feeProportionalMillionths,
+			cltvExpiryDelta: msg.cltvExpiryDelta,
+			timestamp: msg.timestamp,
+			disabled: (msg.channelFlags & 0x02) !== 0
+		});
+		return true;
+	}
+
+	/**
 	 * Build and sign a channel_update for an UNANNOUNCED channel, addressed by
 	 * the SCID the peer routes to us with (see getPeerAddressableScid): the real
 	 * SCID once confirmed, or the alias the peer gave us, and never the real SCID
@@ -13689,19 +16603,24 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 	private buildDirectChannelUpdate(channelId: Buffer): Buffer | null {
 		const channel = this.channelManager.getChannel(channelId);
-		if (!channel) return null;
-		const state = channel.getFullState();
-		const scid = this.getPeerAddressableScid(state);
+		// #2187 Step 1, section 7: a final channel's terms.
+		const final = channel ? undefined : this.finalUpdateTerms(channelId);
+		if (!channel && !final) return null;
+		const scid = final
+			? final.scid
+			: this.getPeerAddressableScid(channel!.getFullState());
 		if (!scid) return null;
 		const peerHex = this.channelManager.getPeerForChannel(channelId);
 		if (!peerHex) return null;
-		const policy = this.getChannelPolicy(channelId);
+		const policy = final ?? this.getChannelPolicy(channelId);
 		if (!policy) return null;
 		try {
 			const ourNodeId = this.ownNodeId();
 			const peerNodeId = Buffer.from(peerHex, 'hex');
 			// BOLT 7: htlc_maximum_msat MUST NOT exceed the channel capacity.
-			const capacityMsat = state.fundingSatoshis * 1000n;
+			const capacityMsat = final
+				? final.htlcMaximumMsat
+				: channel!.getFullState().fundingSatoshis * 1000n;
 			const htlcMaxMsat =
 				policy.htlcMaximumMsat > capacityMsat
 					? capacityMsat
@@ -13795,10 +16714,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 		const prevReason = channel?.getFullState().closeReason;
 		const stamped = channel?.recordCloseReason(reason) ?? false;
+		// feeRatePerVbyte prices a commitment with an HTLC on it; one with none
+		// bids the live rate, since nothing on it has a deadline.
 		const result = this.channelManager.forceClose(
 			channelId,
 			destinationScript,
-			feeRatePerVbyte
+			feeRatePerVbyte,
+			undefined,
+			this.resolveNoDeadlineFeeRatePerVbyte()
 		);
 		if (!result.ok) {
 			// A refused close must not leave this attempt's label behind, but
@@ -13907,6 +16830,152 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
+	 * This side's cached signature over the peer's commitment, as the file
+	 * a held peer's import reads (issue #2248, d). Read only: nothing is
+	 * changed or written. The cache is replaced by every commitment_signed
+	 * this side sends, so take the export before this node signs again on
+	 * the channel: with the node offline, before it reconnects to the peer.
+	 */
+	exportEarlierSignature(
+		channelId: Buffer
+	):
+		| { ok: true; file: IEarlierSignatureExport }
+		| { ok: false; error: string; code?: 'CHANNEL_NOT_FOUND' } {
+		const cidErr = validateBuffer(channelId, 32, 'channelId');
+		if (cidErr) return { ok: false, error: cidErr };
+		const result = this.channelManager.exportEarlierSignature(channelId);
+		return (
+			result ?? {
+				ok: false,
+				error: `Channel not found: ${channelId.toString('hex')}`,
+				code: 'CHANNEL_NOT_FOUND'
+			}
+		);
+	}
+
+	/**
+	 * Import the peer's export onto a held row adopted before the earlier
+	 * funding's record was kept (issue #2248, d), so the exit on the earlier
+	 * funding opens. It waits for the restored funding watches to read, so
+	 * a spend of the earlier funding made while the node was down is on
+	 * record before the gate asks, and reads the earlier funding's value
+	 * from the chain; from there the checks, the write and its durable
+	 * commit run without a pause (ChannelManager.importEarlierSignature). A
+	 * row already force closed on the dead splice is then re-driven onto the
+	 * earlier funding. `operator` holds the operator's own values, never the
+	 * file's.
+	 */
+	async importEarlierSignature(
+		channelId: Buffer,
+		file: unknown,
+		operator?: IEarlierSignatureOperatorValues
+	): Promise<
+		| {
+				ok: true;
+				imported: true;
+				exit: 'earlier-funding-close';
+				localCommitmentNumber: bigint;
+				redriven: boolean;
+		  }
+		| {
+				ok: false;
+				error: string;
+				code?: 'CHANNEL_NOT_FOUND' | 'FUNDINGS_UNREAD';
+		  }
+	> {
+		const cidErr = validateBuffer(channelId, 32, 'channelId');
+		if (cidErr) return { ok: false, error: cidErr };
+		const idHex = channelId.toString('hex');
+		const stopped = {
+			ok: false as const,
+			error: `${EARLIER_SIGNATURE_IMPORT_REFUSED}the node stopped before its funding watches read`
+		};
+		const read = await this.awaitRestoredFundingsRead();
+		if (read === 'stopped') return stopped;
+		if (read === 'unread') {
+			return {
+				ok: false,
+				error: `${EARLIER_SIGNATURE_IMPORT_REFUSED}the chain watcher did not start in this run, so no funding watch was read; restart the node once Electrum answers`,
+				code: 'FUNDINGS_UNREAD'
+			};
+		}
+		// The wait ran out with the restored reads still pending: a spend of
+		// the earlier funding made while the node was down may be unrecorded.
+		if (read === 'timedOut') {
+			return {
+				ok: false,
+				error: `${EARLIER_SIGNATURE_IMPORT_REFUSED}the restored funding watches were not read within ${Math.round(
+					RESTORED_FUNDINGS_READ_WAIT_MS / 1000
+				)} s; try again once the chain watcher has read them`,
+				code: 'FUNDINGS_UNREAD'
+			};
+		}
+		const chainFundingSatoshis =
+			await this.earlierFundingChainSatoshis(channelId);
+		if (this._destroyed) return stopped;
+		// From here nothing awaits: the checks, the write, the commit and a
+		// restore of a write that did not commit run in one turn.
+		const result = this.channelManager.importEarlierSignature(
+			channelId,
+			file,
+			operator,
+			{
+				chainFundingSatoshis,
+				commit: () => this.persistChannelCommitted(channelId)
+			}
+		);
+		if (!result) {
+			return {
+				ok: false,
+				error: `Channel not found: ${idHex}`,
+				code: 'CHANNEL_NOT_FOUND'
+			};
+		}
+		if (!result.ok) return result;
+		// A close of ours already on the dead splice moves onto the earlier
+		// funding, as when the hold is recorded.
+		const redriven = this.redriveHeldSpliceClose(channelId);
+		this.emitStructuredLog('channel', 'earlier_signature_imported', {
+			channelId: idHex,
+			localCommitmentNumber: result.localCommitmentNumber.toString(),
+			valueSource: result.valueSource,
+			splitSource: result.splitSource,
+			feeratePerKw: result.feeratePerKw
+		});
+		return {
+			ok: true,
+			imported: true,
+			exit: 'earlier-funding-close',
+			localCommitmentNumber: result.localCommitmentNumber,
+			redriven
+		};
+	}
+
+	/**
+	 * The chain's value of the funding entry 0 of a held row spent (issue
+	 * #2248, d): the output of the leg's transaction at the leg's index, as
+	 * the backend gives it. Null without a leg, a backend, or that output;
+	 * the import pins whatever it gets to our own signature on the splice.
+	 */
+	private async earlierFundingChainSatoshis(
+		channelId: Buffer
+	): Promise<bigint | null> {
+		const state = this.channelManager.getChannel(channelId)?.getFullState();
+		const leg = state ? earlierFundingLeg(state) : null;
+		if (!leg || !this._chainBackend) return null;
+		try {
+			const tx = bitcoin.Transaction.fromBuffer(
+				await this._chainBackend.getTransaction(leg.txid)
+			);
+			if (tx.getId() !== leg.txid) return null;
+			const out = tx.outs[leg.outputIndex];
+			return out ? BigInt(out.value) : null;
+		} catch {
+			return null;
+		}
+	}
+
+	/**
 	 * Manually rebroadcast the recorded close transaction of a channel whose
 	 * close may not have reached the network: the latest commitment of a
 	 * FORCE_CLOSED channel (rebuilt byte-identically from current state), or
@@ -13952,7 +17021,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (state === ChannelState.FORCE_CLOSED) {
 			const rebuilt = this.channelManager.rebuildForceCloseCommitment(
 				channelId,
-				this.resolveForceCloseFeeRatePerVbyte()
+				this.resolveForceCloseFeeRatePerVbyte(),
+				this.resolveNoDeadlineFeeRatePerVbyte()
 			);
 			if (!rebuilt.ok || !rebuilt.tx) {
 				return { ok: false, error: rebuilt.error };
@@ -13963,6 +17033,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 
 		if (state === ChannelState.CLOSED) {
+			// A mutual close of a held channel spends its dead output (issue
+			// #2248): nothing is published on it.
+			const heldReason = fundingConflictReason(channel.getFullState());
+			if (heldReason) {
+				return {
+					ok: false,
+					error: `Cannot rebroadcast the close: ${heldReason}, so no close of it can be mined`
+				};
+			}
 			const closeHex = channel.getFullState().lastCooperativeCloseTxHex;
 			if (!closeHex) {
 				return {
@@ -13986,6 +17065,158 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 
 		return { ok: false, error: `Channel is not closed (state ${state})` };
+	}
+
+	/**
+	 * Start converting a generation 6 channel to its other type under the
+	 * host's agreement `reference` (#2151 E1, A1.3): the manager's start,
+	 * with nothing to broadcast. It resolves once the terms are sent; a
+	 * refusal throws its text.
+	 */
+	startConversion(
+		channelId: Buffer,
+		request: { reference: Buffer }
+	): Promise<IConversionStartResult> {
+		return this.channelManager.startConversion(channelId, request);
+	}
+
+	/**
+	 * Cancel the channel's released asset conversion (#2151 Step 6c1,
+	 * section 4): the manager checks, records and broadcasts it, then the
+	 * node sends the recorded cancel once more, awaited, for `broadcastOk`.
+	 * The second send is benign: a duplicate rejection counts as sent, and
+	 * the per-block rebroadcast covers a failure. `broadcastError` carries
+	 * the backend's reason. A refusal throws its text.
+	 */
+	async cancelConversion(
+		channelId: Buffer,
+		options: { feeratePerKw?: number } = {}
+	): Promise<IConversionCancelResult> {
+		const result = await this.channelManager.cancelConversion(
+			channelId,
+			options
+		);
+		let broadcastOk = false;
+		let broadcastError: string | undefined;
+		try {
+			const raw = this.recordedConversionCancel(
+				result.channelId,
+				result.cancelTxid
+			);
+			if (this.chainWatcher) await this.chainWatcher.broadcastTransaction(raw);
+			else if (this._chainBackend)
+				await this._chainBackend.broadcastTransaction(raw.toString('hex'));
+			else throw new Error('No chain backend');
+			broadcastOk = true;
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			// Only the known duplicate rejections count as sent (#921).
+			broadcastOk = isDuplicateBroadcastRejection(msg);
+			if (!broadcastOk) broadcastError = msg;
+		}
+		return {
+			...result,
+			broadcastOk,
+			...(broadcastError !== undefined && { broadcastError })
+		};
+	}
+
+	/**
+	 * Raise the fee of the channel's released asset conversion with a child
+	 * of this side's own candidate output (#2151 Step 6d, section 5): the
+	 * manager checks, records and sends both, then the node sends our
+	 * candidate, read back from disk, and the recorded child once more,
+	 * awaited, for `broadcastOk`. A duplicate rejection counts as sent
+	 * (#921). `broadcastOk` and `broadcastError` are the child's, unless the
+	 * candidate's send failed: then `broadcastOk` is false and
+	 * `broadcastError` is "candidate: " and its reason (S5), and the child is
+	 * still sent. A refusal throws its text.
+	 */
+	async bumpConversion(
+		channelId: Buffer,
+		options: { feeratePerKw?: number } = {}
+	): Promise<IConversionBumpResult> {
+		const result = await this.channelManager.bumpConversion(channelId, options);
+		const send = async (raw: Buffer): Promise<string | undefined> => {
+			try {
+				if (this.chainWatcher)
+					await this.chainWatcher.broadcastTransaction(raw);
+				else if (this._chainBackend)
+					await this._chainBackend.broadcastTransaction(raw.toString('hex'));
+				else throw new Error('No chain backend');
+				return undefined;
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				// Only the known duplicate rejections count as sent (#921).
+				return isDuplicateBroadcastRejection(msg) ? undefined : msg;
+			}
+		};
+		let candidateError: string | undefined;
+		let childError: string | undefined;
+		try {
+			const sent = this.recordedConversionBump(
+				result.channelId,
+				result.candidateTxid,
+				result.childTxid
+			);
+			candidateError = await send(sent.candidate);
+			childError = await send(sent.child);
+		} catch (err) {
+			childError = err instanceof Error ? err.message : String(err);
+		}
+		const broadcastError =
+			candidateError !== undefined
+				? 'candidate: ' + candidateError
+				: childError;
+		return {
+			...result,
+			broadcastOk: broadcastError === undefined,
+			...(broadcastError !== undefined && { broadcastError })
+		};
+	}
+
+	/**
+	 * Our candidate as this side holds it signed (the taker's release, the
+	 * giver's funded row) and the recorded child whose txid is `childTxid`,
+	 * read back from disk: what is sent is what is recorded (#2151 Step 6d,
+	 * section 5).
+	 */
+	private recordedConversionBump(
+		id: string,
+		candidateTxid: string,
+		childTxid: string
+	): { candidate: Buffer; child: Buffer } {
+		const storage = this.storage as unknown as SqliteStorage | null;
+		const readers = storage ? finalBranchReaders(storage) : undefined;
+		if (!storage || !readers) throw new Error('The bump is not recorded');
+		for (const r of storage.releasedFinalConversions(id)) {
+			if (r.candidate !== candidateTxid) continue;
+			const row = readers.conversionBumped(id, r.digest);
+			const raw = r.funding.role === 'taker' ? r.funding.transaction : r.funded;
+			if (
+				row &&
+				raw &&
+				bitcoin.Transaction.fromHex(row.transaction).getId() === childTxid
+			)
+				return {
+					candidate: Buffer.from(raw, 'hex'),
+					child: Buffer.from(row.transaction, 'hex')
+				};
+		}
+		throw new Error('The bump is not recorded');
+	}
+
+	/** The recorded cancel whose txid is `txid`, read back from the row: what is sent is what is recorded. */
+	private recordedConversionCancel(id: string, txid: string): Buffer {
+		const storage = this.storage as unknown as SqliteStorage | null;
+		const readers = storage ? finalBranchReaders(storage) : undefined;
+		if (!storage || !readers) throw new Error('The cancel is not recorded');
+		for (const r of storage.releasedFinalConversions(id)) {
+			const row = readers.conversionCancelled(id, r.digest);
+			if (row && bitcoin.Transaction.fromHex(row.transaction).getId() === txid)
+				return Buffer.from(row.transaction, 'hex');
+		}
+		throw new Error('The cancel is not recorded');
 	}
 
 	/**
@@ -14082,7 +17313,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		try {
 			const rebuilt = this.channelManager.rebuildForceCloseCommitment(
 				channelId,
-				this.resolveForceCloseFeeRatePerVbyte()
+				this.resolveForceCloseFeeRatePerVbyte(),
+				this.resolveNoDeadlineFeeRatePerVbyte()
 			);
 			if (!rebuilt.ok || !rebuilt.tx) {
 				// A monitor-state refusal can be STALE: the splice that just
@@ -14275,6 +17507,22 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		};
 	}
 
+	/** Cross-sign one set of locally authorized changes against every live funding output. */
+	startAssetSpliceUpdate(
+		channelId: Buffer,
+		changes: readonly AssetUpdateChange[]
+	): Promise<void> {
+		return this.channelManager.startAssetSpliceUpdate(channelId, changes);
+	}
+
+	/** Start a private regtest splice after both peers have enrolled asset funding wallets. */
+	startAssetSplice(
+		channelId: Buffer,
+		options: IStartAssetSplice
+	): Promise<void> {
+		return this.channelManager.startAssetSplice(channelId, options);
+	}
+
 	/**
 	 * Splice-in: add funds to an existing channel.
 	 * The channel must first be quiesced. This method handles quiescence
@@ -14317,6 +17565,101 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// set them on the channel, then initiate. Sourcing is async, so this mirrors
 		// the auto-funding pattern: return optimistically and surface failures via
 		// the node:error event.
+		const final = this.channelManager.finalUpdateStatus(
+			channelId.toString('hex')
+		);
+		if (final) {
+			const id = channelId.toString('hex'),
+				provider = this.fundingProvider;
+			if (!provider?.selectSpliceInputs || !provider.resolveFinalSpliceInputs)
+				return {
+					ok: false,
+					error: 'Missing splice wallet',
+					code: SpliceRefusalCode.FUNDING_PROVIDER_REQUIRED
+				};
+			const busy = this._spliceSelectionBusy(channelId);
+			if (busy) return busy;
+			if (!this.channelManager.finalOpeningInfo(channelId)[0]?.htlcUsable)
+				return {
+					ok: false,
+					error: 'Channel is busy',
+					code: SpliceRefusalCode.SPLICE_BUSY
+				};
+			const dust = this.channelManager.finalSpliceDust(id);
+			if (amountSats < dust)
+				return {
+					ok: false,
+					error: 'Splice amount below negotiated dust limit',
+					code: SpliceRefusalCode.INVALID_PARAMS
+				};
+			this._spliceInSelections.add(id);
+			void Promise.resolve()
+				.then(() =>
+					provider.selectSpliceInputs!(
+						amountSats,
+						fundingFeeratePerkw,
+						fundingUtxos,
+						true
+					)
+				)
+				.then(({ inputs, changeScript }) => {
+					try {
+						const err =
+							fundingUtxos && verifyDirectedSelection(inputs, fundingUtxos);
+						if (err) throw new Error(err);
+						if (inputs.some((i) => i.external))
+							throw new Error(
+								'Selected splice wallet input requires an external witness'
+							);
+						const total = inputs.reduce((v, i) => v + i.value, 0n);
+						const fee = spliceFeeSats(
+							estimateSpliceTxWeight({
+								taprootSharedInput: true,
+								walletInputCount: inputs.length,
+								changeScriptLen: changeScript.length
+							}),
+							fundingFeeratePerkw
+						);
+						const change = total - amountSats - fee;
+						if (change < 0n)
+							throw new Error('Selected inputs cannot fund splice and fee');
+						this.channelManager.startFinalSplice(channelId, {
+							localDelta: String(amountSats),
+							feeBudget: String(change < dust ? fee + change : fee),
+							feerate: fundingFeeratePerkw,
+							locktime: this.getCurrentBlockHeight(),
+							inputs: inputs.map((i) => ({
+								prevTxHex: i.prevTx.toString('hex'),
+								vout: i.prevOutputIndex,
+								sequence: i.sequence
+							})),
+							outputs:
+								change >= dust
+									? [
+											{
+												script: changeScript.toString('hex'),
+												value: String(change)
+											}
+									  ]
+									: []
+						});
+					} catch (err) {
+						// The wallet retains every outpoint already bound to a durable opening or splice.
+						this.releaseSelectionPledges(inputs);
+						throw err;
+					}
+				})
+				.catch((err) =>
+					this.emit('node:error', {
+						code: 'SPLICE_IN_FAILED',
+						channelId,
+						message: (err as Error).message,
+						timestamp: Date.now()
+					})
+				)
+				.finally(() => this._spliceInSelections.delete(id));
+			return { ok: true };
+		}
 		const channel = this.channelManager.getChannel(channelId);
 		if (!channel) {
 			return {
@@ -14353,11 +17696,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// Returned, never emitted: what the channel is busy with is usually
 			// another request of ours, and SPLICE_IN_FAILED is scoped by channel
 			// alone, so an emission here would reject the spliceInAndWait
-			// belonging to that surviving request (issue #655).
+			// belonging to that surviving request (issue #655). The full hold
+			// (issue #2248) is no busy state: only the chain lifts it.
 			return {
 				ok: false,
 				error: busyReason,
-				code: SpliceRefusalCode.SPLICE_BUSY
+				code: channel.isFundingConflictHeld()
+					? SpliceRefusalCode.SPLICE_REFUSED
+					: SpliceRefusalCode.SPLICE_BUSY
 			};
 		}
 		const selectionBusy = this._spliceSelectionBusy(channelId);
@@ -14393,13 +17739,26 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					});
 					return;
 				}
-				channel.setSpliceInInputs(inputs, changeScript);
+				// Pledged: the channel hands the coins back if the splice dies
+				// before our tx_signatures leave (issue #2227). Only when the
+				// provider can release them, so a provider without
+				// releaseInputPledges never leaves a stash that nothing drains.
+				channel.setSpliceInInputs(inputs, changeScript, {
+					pledged:
+						typeof this.fundingProvider?.releaseInputPledges === 'function'
+				});
 				const result = this.channelManager.initiateSplice(
 					channelId,
 					amountSats,
 					fundingFeeratePerkw
 				);
 				if (!result.ok) {
+					// Refused before any wire message: nothing will spend the
+					// selection. External inputs stay with their owner.
+					channel.dropRefusedSpliceInInputs(inputs);
+					this.releaseSelectionPledges(
+						inputs.filter((input): boolean => !input.external)
+					);
 					this.emit('node:error', {
 						code: 'SPLICE_IN_FAILED',
 						channelId,
@@ -14756,6 +18115,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		) {
 			throw new Error(`locktime must be a u32, got ${locktime}`);
 		}
+		if (this.channelManager.finalOpeningInfo(channelId).length)
+			return {
+				ok: false,
+				error: 'Fee replacement is unavailable for this final funding'
+			};
 		if (fundingSatoshis === undefined) {
 			const result = this.channelManager.initiateFundingRbf(
 				channelId,
@@ -14895,6 +18259,42 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			max: MAX_SPLICE_FEERATE_PERKW
 		});
 		if (feeErr) throw new InvalidSpliceError(feeErr);
+		const final = this.channelManager.finalUpdateStatus(
+			channelId.toString('hex')
+		);
+		if (final) {
+			if (direction === 'out') {
+				const dest = this._spliceOutDestination(destinationScript);
+				const fee = spliceFeeSats(
+					estimateSpliceTxWeight({
+						taprootSharedInput: true,
+						walletInputCount: 0,
+						destinationScriptLen: dest.length
+					}),
+					fundingFeeratePerkw
+				);
+				const spendable = final.spendableSpliceOutSats;
+				return {
+					direction,
+					feeSats: Number(fee),
+					spendableSats: Number(spendable),
+					maxAmountSats: Number(spendable > fee ? spendable - fee : 0n)
+				};
+			}
+			if (!this.fundingProvider?.quoteSpliceIn)
+				throw new ChannelFundingUnavailableError(
+					ChannelFundingUnavailableCode.FUNDING_PROVIDER_REQUIRED,
+					'Missing splice wallet quote'
+				);
+			const q = this.fundingProvider.quoteSpliceIn(fundingFeeratePerkw, true);
+			return {
+				direction,
+				feeSats: Number(q.feeSats),
+				maxAmountSats: Number(q.maxAmountSats),
+				spendableSats: Number(q.spendableSats),
+				inputCount: q.inputCount
+			};
+		}
 		const channel = this.channelManager.getChannel(channelId);
 		if (!channel) {
 			throw new ChannelFundingUnavailableError(
@@ -14902,6 +18302,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				`Channel not found: ${channelId.toString('hex')}`
 			);
 		}
+		// An asset channel is never spliced, so it is quoted no amount: its
+		// bitcoin only carries asset outputs and none of it could be taken
+		// out or added to.
+		const assetRefusal = auxiliaryUnsupported(
+			channel.getFullState(),
+			'a splice'
+		);
+		if (assetRefusal) throw new InvalidSpliceError(assetRefusal.message);
 
 		if (direction === 'out') {
 			const destination = this._spliceOutDestination(destinationScript);
@@ -15034,6 +18442,50 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (feeErr) throw new InvalidSpliceError(feeErr);
 		const destination = this._spliceOutDestination(destinationScript);
 
+		const id = channelId.toString('hex');
+		if (this.channelManager.finalUpdateStatus(id)) {
+			const quote = this.spliceQuote(
+				channelId,
+				'out',
+				fundingFeeratePerkw,
+				destination
+			);
+			const fee = BigInt(quote.feeSats);
+			if (
+				amountSats < this.channelManager.finalSpliceDust(id) ||
+				fee >= amountSats
+			)
+				return {
+					ok: false,
+					error: 'Splice withdrawal is below dust or fee',
+					code: SpliceRefusalCode.INVALID_PARAMS
+				};
+			if (amountSats > BigInt(quote.maxAmountSats))
+				return {
+					ok: false,
+					error: 'Insufficient spendable balance',
+					code: SpliceRefusalCode.INSUFFICIENT_BALANCE
+				};
+			try {
+				this.channelManager.startFinalSplice(channelId, {
+					localDelta: String(-amountSats - fee),
+					feeBudget: String(fee),
+					feerate: fundingFeeratePerkw,
+					locktime: this.getCurrentBlockHeight(),
+					inputs: [],
+					outputs: [
+						{ script: destination.toString('hex'), value: String(amountSats) }
+					]
+				});
+				return { ok: true };
+			} catch (err) {
+				return {
+					ok: false,
+					error: (err as Error).message,
+					code: SpliceRefusalCode.SPLICE_REFUSED
+				};
+			}
+		}
 		const channel = this.channelManager.getChannel(channelId);
 		if (!channel) {
 			return {
@@ -15337,12 +18789,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 	listChannels(): IChannelInfo[] {
 		const channels = this.channelManager.listChannels();
-		return channels.map((ch) => this.buildChannelInfo(ch));
+		return channels
+			.map((ch) => this.buildChannelInfo(ch))
+			.concat(this.channelManager.finalOpeningInfo());
 	}
 
 	getChannel(channelId: Buffer): IChannelInfo | undefined {
 		const channel = this.channelManager.getChannel(channelId);
-		if (!channel) return undefined;
+		if (!channel) return this.channelManager.finalOpeningInfo(channelId)[0];
 		return this.buildChannelInfo(channel);
 	}
 
@@ -15398,7 +18852,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// held one does not do is count as ACTIVE, and the advisor decides
 		// that from htlcUsable, which already answers false for it (issue
 		// #469).
-		const channels = this.listChannels();
+		//
+		// An asset channel is left out: its bitcoin only carries asset
+		// outputs, so it is neither liquidity to send or receive with nor a
+		// channel the advisor may recommend anything for.
+		const channels = this.listChannels().filter((ch) => !ch.auxiliary);
 		const snapshots: IChannelSnapshot[] = channels.map((ch) => {
 			const channelIdHex = ch.channelId.toString('hex');
 			const reestablishKey = `reestablish:${channelIdHex}`;
@@ -15456,28 +18914,32 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * sized toward 50/50. Pure planning -- nothing is executed.
 	 */
 	planRebalanceRecommendations(minImbalancePct?: number): IRebalancePlan[] {
-		const snapshots: IChannelSnapshot[] = this.listChannels().map((ch) => ({
-			channelId: ch.channelId.toString('hex'),
-			state: ch.state as string,
-			localBalanceMsat: ch.localBalanceMsat,
-			remoteBalanceMsat: ch.remoteBalanceMsat,
-			capacitySats: Number(ch.fundingSatoshis),
-			peerPubkey: ch.peerPubkey,
-			// A rebalance is two new HTLCs, so a channel that refuses them
-			// cannot be either leg. The planner reads this rather than the
-			// state, for the same reason the advisor does (issue #469).
-			htlcUsable: ch.htlcUsable,
-			...(ch.restoreRecencyUnproven === true
-				? { restoreRecencyUnproven: true }
-				: {}),
-			...(ch.reestablishRecencyUnproven === true
-				? { reestablishRecencyUnproven: true }
-				: {}),
-			...(ch.reestablishSecretMissing === true
-				? { reestablishSecretMissing: true }
-				: {}),
-			...(ch.restoreRevokedRisk === true ? { restoreRevokedRisk: true } : {})
-		}));
+		// An asset channel is never a leg of a rebalance: it carries no
+		// bitcoin payment.
+		const snapshots: IChannelSnapshot[] = this.listChannels()
+			.filter((ch) => !ch.auxiliary)
+			.map((ch) => ({
+				channelId: ch.channelId.toString('hex'),
+				state: ch.state as string,
+				localBalanceMsat: ch.localBalanceMsat,
+				remoteBalanceMsat: ch.remoteBalanceMsat,
+				capacitySats: Number(ch.fundingSatoshis),
+				peerPubkey: ch.peerPubkey,
+				// A rebalance is two new HTLCs, so a channel that refuses them
+				// cannot be either leg. The planner reads this rather than the
+				// state, for the same reason the advisor does (issue #469).
+				htlcUsable: ch.htlcUsable,
+				...(ch.restoreRecencyUnproven === true
+					? { restoreRecencyUnproven: true }
+					: {}),
+				...(ch.reestablishRecencyUnproven === true
+					? { reestablishRecencyUnproven: true }
+					: {}),
+				...(ch.reestablishSecretMissing === true
+					? { reestablishSecretMissing: true }
+					: {}),
+				...(ch.restoreRevokedRisk === true ? { restoreRevokedRisk: true } : {})
+			}));
 		const plans = planRebalances(snapshots, {
 			minImbalancePct:
 				minImbalancePct ?? this.autoRebalanceConfig.minImbalancePct
@@ -15552,6 +19014,21 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			throw new Error(
 				`to channel not found or not usable: ${toChannelId.toString('hex')}`
 			);
+		}
+		// A rebalance pays bitcoin out over one channel and back in over
+		// the other, and the bitcoin of an asset channel only carries its
+		// units: an asset channel is neither of the two.
+		for (const [leg, channel, id] of [
+			['from', fromChannel, fromChannelId],
+			['to', toChannel, toChannelId]
+		] as const) {
+			if (channel.getFullState().auxiliaryState) {
+				throw new AuxiliaryPaymentError(
+					'ASSET_PAYMENT_UNSUPPORTED',
+					id,
+					`An asset channel cannot be the ${leg} channel of a rebalance`
+				);
+			}
 		}
 
 		const amountMsat = amountSats * 1000n;
@@ -15955,6 +19432,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			const policy = this.getChannelPolicy(channelId);
 			if (!policy) continue;
 			const st = channel.getFullState();
+			// An asset channel forwards no bitcoin payment: no fee to tune.
+			if (st.auxiliaryState) continue;
 			const capacityMsat = st.fundingSatoshis * 1000n;
 			if (capacityMsat <= 0n) continue;
 			const forwards = this.listForwards({ since, until: now, channelId: hex });
@@ -16086,7 +19565,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				Buffer.from(t).reverse().toString('hex')
 			);
 		}
-		info.htlcUsable = channel.acceptsNewHtlcs();
+		// A channel held on an adopted splice that can never confirm (issue
+		// #2248) carries no new HTLC: its funding is not one the chain can
+		// take. The refusals themselves are the channel's (a later part).
+		const held = heldSpliceEntry(state);
+		info.htlcUsable = channel.acceptsNewHtlcs() && !held;
 		// The initial splice handshake is still NORMAL, but its quiescence
 		// gate already refuses outbound adds.
 		info.spendableOutboundMsat =
@@ -16136,6 +19619,41 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				revertedAt: r.revertedAt
 			}));
 		}
+		// Why the channel is held (issue #2248).
+		if (held) {
+			const display = (b: Buffer): string =>
+				Buffer.from(b).reverse().toString('hex');
+			const predecessor = adoptedSplicePredecessor(state, held.index);
+			const closeSpends = state.closeSpendsFundingTxid
+				? display(state.closeSpendsFundingTxid)
+				: undefined;
+			info.fundingConflict = {
+				spliceTxid: display(held.txid),
+				conflictTxid: held.conflict.txid,
+				inputIndex: held.conflict.inputIndex,
+				height: held.conflict.height,
+				...(predecessor
+					? {
+							previousFundingTxid: display(predecessor.txid),
+							previousFundingOutputIndex: predecessor.outputIndex
+					  }
+					: {}),
+				...(state.state === ChannelState.FORCE_CLOSED &&
+				closeSpends !== undefined &&
+				channel.heldSpliceTxids().includes(closeSpends)
+					? { closeOnSplice: true as const }
+					: {}),
+				exit: 'none'
+			};
+			// The one exit the gate can prove safe: our commitment on the
+			// earlier funding, which every close of the channel then takes.
+			const exit = this.channelManager.fundingConflictExit(channelId);
+			if (exit?.exit === 'earlier-funding-close') {
+				info.fundingConflict.exit = 'earlier-funding-close';
+			} else if (exit) {
+				info.fundingConflict.exitBlockedBy = exit.blockedBy;
+			}
+		}
 		if (state.shortChannelId)
 			info.shortChannelId = state.shortChannelId.toString('hex');
 		info.feeratePerKw = state.localConfig.feeratePerKw;
@@ -16166,6 +19684,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 		const closeStatus = this._buildCloseStatus(state, channelId);
 		if (closeStatus) info.closeStatus = closeStatus;
+		if (state.auxiliaryState !== undefined) info.auxiliary = true;
 		return info;
 	}
 
@@ -16330,6 +19849,27 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			() => this.storage!.saveScidMapping(scidHex, channelId),
 			'saveScidMapping'
 		);
+	}
+
+	/**
+	 * Enter a final channel's local alias in the index (#2187 Step 1,
+	 * section 1), and return it.
+	 */
+	private registerFinalChannelScid(channelId: Buffer): Buffer | undefined {
+		const local = this.channelManager.finalAliases(channelId)[0]?.local;
+		if (local) this.finalScidToChannelId.set(local.toString('hex'), channelId);
+		return local;
+	}
+
+	/**
+	 * The final channel an alias names, while it forwards: its current type
+	 * is plain on an update-capable original (#2187 Step 1, section 1).
+	 */
+	private finalForwardChannel(scidHex: string): Buffer | undefined {
+		const channelId = this.finalScidToChannelId.get(scidHex);
+		return channelId && this.finalStatusOf(channelId.toString('hex'))
+			? channelId
+			: undefined;
 	}
 
 	/**
@@ -16668,8 +20208,49 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			const hop = this.buildRoutingHintForChannel(channel);
 			if (hop) hints.push([hop]);
 		}
+		// #2187 Step 1, SHOULD 1: a node with no usable ordinary channel (a
+		// wallet behind its primary) hints its plain final channels; a node
+		// with one hints as before, and never a final channel.
+		if (hints.length === 0)
+			for (const hop of this.finalChannelHints().hints) hints.push([hop]);
 
 		return hints;
+	}
+
+	/**
+	 * #2187 Step 1, SHOULD 1 and NIT 1: the hint of each final channel usable
+	 * for one (not listed auxiliary, an update status, a hinted state, a kept
+	 * policy that is not disabled, and a peer alias), by the peer's kept
+	 * policy or else the node's forwarding defaults; and how many meet all
+	 * but the alias, which NO_ROUTING_HINTS counts.
+	 */
+	private finalChannelHints(): { hints: IRoutingHintHop[]; usable: number } {
+		const hints: IRoutingHintHop[] = [];
+		let usable = 0;
+		for (const info of this.channelManager.finalOpeningInfo()) {
+			const hex = info.channelId.toString('hex');
+			const kept = this.finalPeerPolicies.get(hex);
+			if (
+				info.auxiliary ||
+				!FINAL_HINT_STATES.has(info.state) ||
+				kept?.disabled ||
+				!this.finalStatusOf(hex)
+			)
+				continue;
+			usable++;
+			const peerAlias = this.channelManager.finalAliases(info.channelId)[0]
+				?.peer;
+			if (!peerAlias) continue;
+			hints.push({
+				pubkey: Buffer.from(info.peerPubkey, 'hex'),
+				shortChannelId: peerAlias,
+				feeBaseMsat: kept?.feeBaseMsat ?? this.forwardingFeeBaseMsat,
+				feeProportionalMillionths:
+					kept?.feeProportionalMillionths ?? this.forwardingFeePropMillionths,
+				cltvExpiryDelta: kept?.cltvExpiryDelta ?? this.forwardingCltvDelta
+			});
+		}
+		return { hints, usable };
 	}
 
 	/**
@@ -16677,8 +20258,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * circular rebalance -- uses to land the final hop on this channel), or null
 	 * when the channel is unusable or lacks an SCID/alias.
 	 */
-	private buildRoutingHintForChannel(channel: Channel, reservationHint = false): IRoutingHintHop | null {
+	private buildRoutingHintForChannel(
+		channel: Channel,
+		reservationHint = false
+	): IRoutingHintHop | null {
 		const state = channel.getFullState();
+		// An asset channel is no way in for an ordinary payment. Said here
+		// and not by each caller, so that nothing built on a hint (an
+		// invoice, a rebalance leg, the inbound a JIT payment is measured
+		// against) can take one for bitcoin liquidity.
+		if (state.auxiliaryState) return null;
 		// Look through a reconnect (SCID and peer info stay valid for hints),
 		// and admit a usable mid-splice channel: it receives fine, still under
 		// its pre-splice scid until the lock.
@@ -16815,6 +20404,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		for (const channel of this.channelManager.listChannels()) {
 			const state = channel.getFullState();
 			if (!channel.acceptsNewHtlcs(true)) continue;
+			// An asset channel is no blinded way in either.
+			if (state.auxiliaryState) continue;
 
 			const channelId = channel.getChannelId();
 			if (!channelId) continue;
@@ -17054,6 +20645,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			const st = channel.getFullState();
 			return (
 				st.announceChannel === true &&
+				// An asset channel is never announced, whatever its record
+				// says, so it is never the public channel that takes the
+				// private paths away.
+				!st.auxiliaryState &&
 				st.announcementSigsSent &&
 				st.announcementSigsReceived &&
 				!(
@@ -17106,6 +20701,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				} catch {
 					return; // malformed gossip — same silent drop as the handler's
 				}
+				// #2187 Step 1, section 7: a final channel peer's direct update.
+				if (this.adoptFinalPeerPolicy(pubkey, msg, payload)) break;
 				if (this.channelUpdateTargetsOurChannel(msg)) {
 					// While the stored map is restored in slices, the peer's
 					// policy is taken at once, since a private channel's route
@@ -17990,6 +21587,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (externalHash && this.paymentHashInUse(externalHash)) {
 			throw new Error('paymentHash is already in use by this node');
 		}
+		// Issue #2098, step 10: an asset invoice's terms and hints, checked
+		// after the checks any invoice gets and before a preimage, a secret
+		// or a hold mark is kept or any random byte is drawn.
+		const assetInvoice = this.assetInvoiceTerms(options);
 		const preimage = externalHash ? undefined : randomBytes(32);
 		const paymentHash = externalHash ?? sha256(preimage!);
 		const paymentSecret = randomBytes(32);
@@ -18008,9 +21609,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const routingHints = [
 			// An FFOR voucher invoice is payable only through S's hop with the
 			// epoch's fee terms (section 7.6); our own channel hints would name
-			// the same channel under S's ordinary policy.
-			...(options.fforVoucher ? [] : this.getPrivateChannelRoutingHints()),
-			...(options.extraRoutingHints ?? [])
+			// the same channel under S's ordinary policy. An asset invoice is
+			// paid only through the hints its host gives: a plain HTLC over one
+			// of our ordinary channels would be the host's to refuse.
+			...(options.fforVoucher || assetInvoice
+				? []
+				: this.getPrivateChannelRoutingHints()),
+			...(assetInvoice?.hints ?? options.extraRoutingHints ?? [])
 		];
 
 		// Warn if we have a NORMAL channel that could receive (has inbound) but
@@ -18018,9 +21623,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// (e.g. missing SCID/alias, or relying on gossip that hasn't propagated).
 		const allChannels = this.channelManager.listChannels();
 		if (routingHints.length === 0) {
-			const receivableNormal = allChannels.some((ch) =>
-				ch.acceptsNewHtlcs(true)
-			);
+			// An asset channel has no hint and is owed none.
+			// A usable plain final channel counts too (#2187 Step 1, SHOULD 1).
+			const receivableNormal =
+				allChannels.some(
+					(ch): boolean =>
+						ch.acceptsNewHtlcs(true) && !ch.getFullState().auxiliaryState
+				) || this.finalChannelHints().usable > 0;
 			if (receivableNormal) {
 				this.emit('node:error', {
 					code: 'NO_ROUTING_HINTS',
@@ -18053,7 +21662,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const invoiceFeatures = FeatureFlags.empty();
 		invoiceFeatures.setCompulsory(Feature.TLV_ONION); // bit 8
 		invoiceFeatures.setCompulsory(Feature.PAYMENT_SECRET); // bit 14
-		invoiceFeatures.setOptional(Feature.BASIC_MPP); // bit 17
+		// An asset invoice offers basic_mpp only where its parts can be
+		// collected (issue #2098, step 10).
+		if (!assetInvoice || this.assetInvoiceOffersParts(options, assetInvoice)) {
+			invoiceFeatures.setOptional(Feature.BASIC_MPP); // bit 17
+		}
 		if (useBlinded) {
 			invoiceFeatures.setOptional(Feature.ROUTE_BLINDING); // bit 25
 		}
@@ -18134,6 +21747,290 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		return { bolt11: invoiceStr, paymentHash, paymentSecret };
 	}
 
+	/**
+	 * Issue #2098, step 10: the terms of an asset invoice
+	 * (`ICreateInvoiceOptions.assetInvoice`), or undefined for any other
+	 * invoice. Every check runs before createInvoice keeps or draws
+	 * anything, and each refusal is an AuxiliaryInvoiceError naming the
+	 * option at fault. The host's hints are the invoice's whole way in, so
+	 * each hop is checked as the encoder writes it, and each hint must end
+	 * over an asset channel of the node: a plain HTLC over an ordinary
+	 * channel is the host's to refuse. `hints` are the host's, with the terms
+	 * the peer signed where it sent some (withPeerTerms).
+	 */
+	private assetInvoiceTerms(
+		options: ICreateInvoiceOptions
+	): { inParts: boolean; hints: IRoutingHintHop[][] } | undefined {
+		const field: unknown = options.assetInvoice;
+		if (field === undefined || field === null || field === false) {
+			return undefined;
+		}
+		const invalid = (option: string, message: string): AuxiliaryInvoiceError =>
+			new AuxiliaryInvoiceError('ASSET_INVOICE_INVALID', option, message);
+		const unsupported = (
+			option: string,
+			message: string
+		): AuxiliaryInvoiceError =>
+			new AuxiliaryInvoiceError('ASSET_INVOICE_UNSUPPORTED', option, message);
+		if (typeof field !== 'object' || Array.isArray(field)) {
+			throw invalid(
+				'assetInvoice',
+				'An asset invoice takes an object of terms'
+			);
+		}
+		const inParts: unknown = (field as { inParts?: unknown }).inParts;
+		if (inParts !== undefined && typeof inParts !== 'boolean') {
+			throw invalid('assetInvoice', 'inParts of an asset invoice is a boolean');
+		}
+		if (!this.auxiliaryChannels) {
+			throw unsupported(
+				'assetInvoice',
+				'An asset invoice is made only by a node with asset channels'
+			);
+		}
+		if (typeof this.auxiliaryChannels.valueIncomingHtlc !== 'function') {
+			throw unsupported(
+				'assetInvoice',
+				'An asset invoice is made only by a node whose host values the asset HTLCs that pay it (valueIncomingHtlc); without it each is failed back'
+			);
+		}
+		if (options.useBlindedPaths) {
+			throw unsupported(
+				'useBlindedPaths',
+				"An asset invoice carries no blinded path: one is built from the node's own channels, and a blinded asset part is refused"
+			);
+		}
+		if (options.asyncHold) {
+			throw unsupported(
+				'asyncHold',
+				'An asset invoice carries no blinded path, which asyncHold needs'
+			);
+		}
+		if (options.fforVoucher) {
+			throw unsupported('fforVoucher', 'A voucher invoice is no asset invoice');
+		}
+		if (options.jitFeeAllowance !== undefined) {
+			throw unsupported(
+				'jitFeeAllowance',
+				'An asset invoice takes no JIT fee allowance, which applies only to an ordinary HTLC'
+			);
+		}
+		const hints: unknown = options.extraRoutingHints;
+		if (!Array.isArray(hints) || hints.length === 0) {
+			throw invalid(
+				'extraRoutingHints',
+				'An asset invoice needs the routing hints its host gives: the node builds none for an asset channel'
+			);
+		}
+		if (hints.length > ASSET_INVOICE_MAX_HINTS) {
+			throw invalid(
+				'extraRoutingHints',
+				`An asset invoice takes at most ${ASSET_INVOICE_MAX_HINTS} routing hints`
+			);
+		}
+		const ownId = this.ownNodeId();
+		for (const hint of hints as unknown[]) {
+			if (
+				!Array.isArray(hint) ||
+				hint.length === 0 ||
+				hint.length > ASSET_INVOICE_HINT_MAX_HOPS
+			) {
+				throw invalid(
+					'extraRoutingHints',
+					`A routing hint of an asset invoice has 1 to ${ASSET_INVOICE_HINT_MAX_HOPS} hops`
+				);
+			}
+			for (const hop of hint as unknown[]) {
+				const fault = LightningNode.assetInvoiceHopFault(hop, ownId);
+				if (fault !== undefined) {
+					throw invalid(
+						'extraRoutingHints',
+						`A hop of a routing hint of an asset invoice ${fault}`
+					);
+				}
+			}
+			const last = (hint as IRoutingHintHop[])[hint.length - 1];
+			const peerHex = last.pubkey.toString('hex');
+			// #2187 Step 4b, section 10: a channel of the private splice
+			// profile counts, and then the final CLTV is above admission's.
+			const profile = this.profileChannelsTakingHtlcs(peerHex);
+			if (
+				this.assetChannelsTakingHtlcs(peerHex).length === 0 &&
+				profile.length === 0
+			) {
+				throw invalid(
+					'extraRoutingHints',
+					`A routing hint of an asset invoice ends at ${peerHex}, which has no asset channel with this node that takes HTLCs`
+				);
+			}
+			if (
+				profile.length > 0 &&
+				options.minFinalCltvExpiry !== undefined &&
+				options.minFinalCltvExpiry <= PROFILE_MIN_FINAL_CLTV
+			) {
+				throw invalid('minFinalCltvExpiry', PROFILE_RECEIVE_TEXTS.finalCltv);
+			}
+			const ordinary = this.channelManager
+				.getChannelsByScid(last.shortChannelId)
+				.find((channel) => !channel.getFullState().auxiliaryState);
+			if (ordinary) {
+				throw invalid(
+					'extraRoutingHints',
+					`A routing hint of an asset invoice ends over ${last.shortChannelId.toString(
+						'hex'
+					)}, an ordinary channel of this node (channel ${
+						ordinary.getChannelId()?.toString('hex') ?? 'with no id yet'
+					})`
+				);
+			}
+		}
+		return {
+			inParts: inParts !== false,
+			hints: (hints as IRoutingHintHop[][]).map((hint) =>
+				this.withPeerTerms(hint)
+			)
+		};
+	}
+
+	/**
+	 * Issue #2238: a hint of an asset invoice with the fee and CLTV delta of
+	 * the direct channel_update its last hop's peer sent over an asset channel
+	 * of the private splice profile, or as given when the peer sent none. The
+	 * peer's node holds a forward to that policy whatever its host quoted, so
+	 * the update's terms replace the host's, lower or higher. The short
+	 * channel id stays the host's, since a quote is recognised by it.
+	 */
+	private withPeerTerms(hint: IRoutingHintHop[]): IRoutingHintHop[] {
+		const last = hint[hint.length - 1];
+		// Over an overlay channel the host has that channel's own update.
+		if (this.channelManager.getChannelsByScid(last.shortChannelId).length > 0)
+			return hint;
+		const peerHex = last.pubkey.toString('hex');
+		const taking = this.profileChannelsTakingHtlcs(peerHex);
+		const named = taking.filter(
+			({ channelId }) =>
+				this.channelManager
+					.finalAliases(channelId)[0]
+					?.peer?.equals(last.shortChannelId)
+		);
+		const terms: IForwardingPolicyTerms[] = [];
+		for (const { channelId } of named.length > 0 ? named : taking) {
+			const kept = this.finalPeerPolicies.get(channelId.toString('hex'));
+			if (kept) terms.push(kept);
+		}
+		if (terms.length === 0) return hint;
+		// A quote's id does not say which of its channels the peer will take, so
+		// the hint covers each: terms too low are refused there.
+		if (named.length === 0 && this.assetChannelsTakingHtlcs(peerHex).length > 0)
+			terms.push(last);
+		const most = (field: keyof IForwardingPolicyTerms): number =>
+			Math.max(...terms.map((t) => t[field]));
+		return [
+			...hint.slice(0, -1),
+			{
+				pubkey: last.pubkey,
+				shortChannelId: last.shortChannelId,
+				feeBaseMsat: most('feeBaseMsat'),
+				feeProportionalMillionths: most('feeProportionalMillionths'),
+				// The kept update may be one from before a conversion to asset,
+				// which says the delta of a plain channel.
+				cltvExpiryDelta: Math.max(
+					most('cltvExpiryDelta'),
+					ASSET_FORWARD_MIN_CLTV_DELTA
+				)
+			}
+		];
+	}
+
+	/**
+	 * What is wrong with one hop of an asset invoice's routing hint, or
+	 * undefined: the fields the encoder writes as they are, with no check of
+	 * its own (issue #2098, step 10).
+	 */
+	private static assetInvoiceHopFault(
+		hop: unknown,
+		ownId: Buffer
+	): string | undefined {
+		if (typeof hop !== 'object' || hop === null) return 'is not a hop';
+		const h = hop as Partial<Record<keyof IRoutingHintHop, unknown>>;
+		const within = (value: unknown, most: number): boolean =>
+			Number.isInteger(value) &&
+			(value as number) >= 0 &&
+			(value as number) <= most;
+		if (!Buffer.isBuffer(h.pubkey) || !isValidPublicKey(h.pubkey)) {
+			return 'names no valid node id';
+		}
+		if (h.pubkey.equals(ownId)) return 'names this node';
+		if (!Buffer.isBuffer(h.shortChannelId) || h.shortChannelId.length !== 8) {
+			return 'names no 8-byte short channel id';
+		}
+		if (
+			!within(h.feeBaseMsat, 0xffffffff) ||
+			!within(h.feeProportionalMillionths, 0xffffffff)
+		) {
+			return 'has a fee outside 0 to 4294967295';
+		}
+		if (!within(h.cltvExpiryDelta, 0xffff)) {
+			return 'has a CLTV delta outside 0 to 65535';
+		}
+		return undefined;
+	}
+
+	/**
+	 * The asset channels with a peer that take HTLCs now or once the peer is
+	 * back, looking through a reestablish as the node's own hints do.
+	 */
+	private assetChannelsTakingHtlcs(peerHex: string): Channel[] {
+		return this.channelManager
+			.getChannelsByPeer(peerHex)
+			.filter(
+				(channel) =>
+					channel.getFullState().auxiliaryState !== undefined &&
+					channel.acceptsNewHtlcs(true)
+			);
+	}
+
+	/**
+	 * Issue #2098, step 10: whether an asset invoice offers basic_mpp, which
+	 * it does only where its parts can be collected. The node collects the
+	 * parts of an asset payment (receivesAssetParts); a hold invoice stays
+	 * paid by one asset HTLC; a set is one peer's, so every hint ends at that
+	 * peer, whose asset channels with the node can hold two HTLCs at once
+	 * toward it; and the host did not say that the peer forwards no parts
+	 * (`inParts: false`). Each channel holds the fewer of the HTLCs the node
+	 * accepts and those the peer accepts: a peer of this engine offers no
+	 * more asset HTLCs at once than its own maxHtlcs, which it announces as
+	 * its max_accepted_htlcs.
+	 */
+	private assetInvoiceOffersParts(
+		options: ICreateInvoiceOptions,
+		terms: { inParts: boolean }
+	): boolean {
+		if (!terms.inParts || options.hold || !this.receivesAssetParts()) {
+			return false;
+		}
+		const peers = new Set(
+			(options.extraRoutingHints ?? []).map((hint) =>
+				hint[hint.length - 1].pubkey.toString('hex')
+			)
+		);
+		if (peers.size !== 1) return false;
+		const [peerHex] = [...peers];
+		let heldAtOnce = 0;
+		for (const channel of this.assetChannelsTakingHtlcs(peerHex)) {
+			const state = channel.getFullState();
+			heldAtOnce += Math.min(
+				state.localConfig.maxAcceptedHtlcs,
+				state.remoteConfig.maxAcceptedHtlcs
+			);
+		}
+		// A channel of the private splice profile holds the fewer of the
+		// HTLCs either side accepts (#2187 Step 4b, section 10).
+		for (const { maxHtlcs } of this.profileChannelsTakingHtlcs(peerHex))
+			heldAtOnce += maxHtlcs;
+		return heldAtOnce >= 2;
+	}
+
 	// ─────────────── Payment Sending ───────────────
 
 	/**
@@ -18159,7 +22056,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private getLocalChannelEdges(): ILocalChannelEdge[] {
 		const edges: ILocalChannelEdge[] = [];
 		for (const channel of this.channelManager.listChannels()) {
-			if (!channel.acceptsNewHtlcs()) continue;
+			// An asset channel is no first hop for an ordinary payment.
+			if (!channel.acceptsNewHtlcs() || channel.getFullState().auxiliaryState) {
+				continue;
+			}
 			const channelId = channel.getChannelId();
 			if (!channelId) continue;
 			const peerHex = this.channelManager.getPeerForChannel(channelId);
@@ -18199,7 +22099,42 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				htlcMinimumMsat: st.remoteConfig.htlcMinimumMsat
 			});
 		}
+		for (const info of this.channelManager.finalOpeningInfo()) {
+			if (!info.htlcUsable || !info.shortChannelId) continue;
+			const limits = this.channelManager.finalRemoteHtlcMinimum(info.channelId);
+			edges.push({
+				shortChannelId: Buffer.from(info.shortChannelId, 'hex'),
+				peer: Buffer.from(info.peerPubkey, 'hex'),
+				outboundMsat: info.spendableOutboundMsat ?? 0n,
+				htlcMinimumMsat: limits
+			});
+		}
 		return edges;
+	}
+
+	private finalFirstHop(peer: string, scid: Buffer): IChannelInfo | undefined {
+		const hex = scid.toString('hex');
+		return this.channelManager
+			.finalOpeningInfo()
+			.find(
+				(info) =>
+					info.htlcUsable &&
+					info.peerPubkey === peer &&
+					info.shortChannelId === hex
+			);
+	}
+
+	/**
+	 * Decode a BOLT 11 invoice this node is asked to pay or to price. LND's
+	 * blinded payment path field (tag 20) is read only on a node with asset
+	 * channels configured (issue #2093). On every other node it stays the
+	 * unknown field it has always been, so no invoice reads differently
+	 * there.
+	 */
+	private decodeBolt11(invoiceStr: string): ReturnType<typeof decodeInvoice> {
+		return this.auxiliaryChannels
+			? decodeInvoice(invoiceStr, { lndBlindedPaths: true })
+			: decodeInvoice(invoiceStr);
 	}
 
 	private decodePayAllInvoice(
@@ -18207,7 +22142,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	): ReturnType<typeof decodeInvoice> {
 		let invoice: ReturnType<typeof decodeInvoice>;
 		try {
-			invoice = decodeInvoice(invoiceStr);
+			invoice = this.decodeBolt11(invoiceStr);
 		} catch {
 			throw new LightningPaymentError(
 				LightningErrorCode.INVALID_INVOICE,
@@ -18423,7 +22358,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// this call is not mistaken for the retry.
 		const redispatching = this.redispatchingRetryContext;
 		this.redispatchingRetryContext = undefined;
-		const invoice = decodeInvoice(invoiceStr);
+		const invoice = this.decodeBolt11(invoiceStr);
 		// The payee is found by node id alone, so an invoice for another chain
 		// would pay whichever node holds that key on ours.
 		if (invoice.network !== this.network) {
@@ -18512,7 +22447,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				).toISOString()}`,
 				createdAt: Date.now(),
 				completedAt: Date.now(),
-				...(metadata && { metadata: { ...metadata } })
+				...(metadata && {
+					metadata: { ...LightningNode.withoutPartKeys(metadata) }
+				})
 			};
 			const expiredHashHex = invoice.paymentHash.toString('hex');
 			if (
@@ -18896,10 +22833,172 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		totalMsat?: bigint,
 		metadata?: Record<string, string>,
 		payAll?: IPayAllBudget,
-		paymentMetadata?: Buffer
+		paymentMetadata?: Buffer,
+		options?: ISendToRouteOptions
 	): IPaymentInfo {
 		if (route.hops.length === 0) {
 			throw new Error('Route must have at least one hop');
+		}
+
+		// Issue #2098, step 9: the keys of an asset payment sent in parts are
+		// the node's to write, never a caller's.
+		metadata = LightningNode.withoutPartKeys(metadata);
+		// A host that sets sendInParts, on a build that runs it, sends every
+		// asset HTLC by its own path, in which a payment may be sent in parts.
+		// Every other send is as before.
+		if (options?.assetPayment && this.sendsAssetParts()) {
+			return this.sendAssetPaymentPart(
+				route,
+				paymentHash,
+				finalCltvExpiry,
+				paymentSecret,
+				totalMsat,
+				metadata,
+				payAll,
+				paymentMetadata,
+				options.assetPayment
+			);
+		}
+
+		// An asset payment leaves over the asset channel it names, and every
+		// attempt of one names it again: the node chooses no channel for it
+		// and retries nothing.
+		let assetPayment = options?.assetPayment;
+		// A channel of the private splice profile, from its view (#2187 Step
+		// 4a, section 7 step 1).
+		let profile: IAuxiliaryChannelInfo | undefined;
+		const priorAssetChannel = this.payments.get(paymentHash.toString('hex'))
+			?.metadata?._auxiliaryChannelId;
+		if (
+			priorAssetChannel &&
+			(!assetPayment ||
+				!Buffer.isBuffer(assetPayment.channelId) ||
+				priorAssetChannel !== assetPayment.channelId.toString('hex'))
+		) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_ROUTE_REQUIRED',
+				priorAssetChannel,
+				'Every attempt of an asset payment names its asset channel'
+			);
+		}
+		if (assetPayment) {
+			if (
+				!Buffer.isBuffer(assetPayment.channelId) ||
+				assetPayment.channelId.length !== 32
+			) {
+				throw new InvalidRequestError('Invalid asset payment channel id');
+			}
+			profile = this.channelManager.assetPaymentsChannelInfo(
+				assetPayment.channelId
+			);
+			const form = this.assetPaymentForm(assetPayment, !!profile);
+			if (payAll) {
+				throw new AuxiliaryPaymentError(
+					'ASSET_PAYMENT_UNSUPPORTED',
+					assetPayment.channelId,
+					'An asset payment cannot be a pay-all'
+				);
+			}
+			if (this.paymentRetryContexts.has(paymentHash.toString('hex'))) {
+				throw new AuxiliaryPaymentError(
+					'ASSET_PAYMENT_UNSUPPORTED',
+					assetPayment.channelId,
+					'An asset payment cannot join a payment the node retries on its own'
+				);
+			}
+			let records: Map<bigint, Buffer>;
+			try {
+				// A profile payment carries no custom records (#2187 Step 4a).
+				records = form
+					? new Map()
+					: copyCustomRecords(assetPayment.customRecords)!;
+			} catch (err) {
+				throw new AuxiliaryPaymentError(
+					'ASSET_PAYMENT_INVALID',
+					assetPayment.channelId,
+					err instanceof Error ? err.message : String(err)
+				);
+			}
+			assetPayment = {
+				...assetPayment,
+				channelId: Buffer.from(assetPayment.channelId),
+				customRecords: records,
+				...(form && {
+					allocations: form.allocations,
+					hostRecord: form.hostRecord
+				})
+			};
+			// Whoever runs this node may refuse asset payments altogether, or
+			// one at a time (a wallet whose spending limits cannot count an
+			// asset payment yet). Asked before anything is recorded or sent.
+			const gate = this.auxiliaryPaymentGate;
+			if (gate) {
+				let refusal: ReturnType<AuxiliaryPaymentGate>;
+				try {
+					refusal = gate({
+						paymentHash: Buffer.from(paymentHash),
+						channelId: Buffer.from(assetPayment.channelId),
+						amountMsat: route.hops[route.hops.length - 1].amountToForwardMsat,
+						wireAmountMsat: assetPayment.wireAmountMsat,
+						routeAmountMsat: route.hops[0].amountToForwardMsat
+					});
+				} catch (err) {
+					// A gate that cannot answer has not let the payment through.
+					refusal = err instanceof Error ? err.message : String(err);
+				}
+				if (refusal !== undefined) {
+					const said =
+						typeof refusal === 'object' && refusal !== null
+							? refusal
+							: { message: String(refusal), reason: undefined };
+					throw new AuxiliaryPaymentError(
+						'ASSET_PAYMENT_REFUSED',
+						assetPayment.channelId,
+						String(said.message ?? '') || 'The asset payment was refused',
+						typeof said.reason === 'string' ? said.reason : undefined
+					);
+				}
+			}
+			const assetChannelState = profile
+				? undefined
+				: this.channelManager
+						.getChannel(assetPayment.channelId)
+						?.getFullState();
+			// The node offers no more asset HTLCs at once than it accepts,
+			// whatever the peer would take: each one open is an output to
+			// spend in time, with a fee input of its own, if the channel goes
+			// to the chain. Counted as the channel counts them, and asked
+			// before anything is recorded or sent. On a channel of the private
+			// splice profile, its view's offered HTLCs, committed and pending
+			// (#2187 Step 4a, section 9).
+			const offeredNow = profile
+				? LightningNode.profileOffered(profile)
+				: assetChannelState
+				? countPendingHtlcs(assetChannelState, HtlcDirection.OFFERED)
+				: 0;
+			const offeredMost = auxiliaryMaxHtlcs(this.auxiliaryChannels?.maxHtlcs);
+			if (offeredNow >= offeredMost) {
+				throw new AuxiliaryPaymentError(
+					'ASSET_HTLC_LIMIT_REACHED',
+					assetPayment.channelId,
+					`This node has ${offeredNow} asset HTLCs of its own open on the channel and offers no more than ${offeredMost} at once: the payment can be sent once one of them has ended`
+				);
+			}
+			const undelivered = profile
+				? profile.undeliveredOutcomes ?? 0
+				: assetChannelState?.auxiliaryState?.resolvedHtlcs?.size ?? 0;
+			if (undelivered > ChannelManager.AUXILIARY_MAX_UNDELIVERED_OUTCOMES) {
+				throw new AuxiliaryPaymentError(
+					'ASSET_OUTCOMES_UNDELIVERED',
+					assetPayment.channelId,
+					`The channel holds ${undelivered} outcomes of asset HTLCs that its host has not taken (onHtlcResolved), and offers no further asset HTLC until it has`
+				);
+			}
+			metadata = {
+				...metadata,
+				_auxiliaryChannelId: assetPayment.channelId.toString('hex'),
+				_auxiliaryWireAmountMsat: assetPayment.wireAmountMsat.toString()
+			};
 		}
 
 		// The guarantee behind the senders' early refusal, and the only check
@@ -18914,6 +23013,17 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// part all the same.
 		const finalAmountMsat =
 			route.hops[route.hops.length - 1].amountToForwardMsat;
+		if (
+			assetPayment &&
+			totalMsat !== undefined &&
+			totalMsat !== finalAmountMsat
+		) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_UNSUPPORTED',
+				assetPayment.channelId,
+				'An asset payment is made by one HTLC and cannot be a part of a multi-part payment'
+			);
+		}
 		const priorPayAll = this.persistedPayAllBudget(paymentHash.toString('hex'));
 		if (
 			priorPayAll &&
@@ -18945,7 +23055,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			totalMsat !== undefined && totalMsat > finalAmountMsat
 				? 'mpp-part'
 				: 'outgoing-pending',
-			totalMsat
+			totalMsat,
+			assetPayment !== undefined
 		);
 
 		// BOLT 4 self-introduction (issue #550): a blinded path can name US as
@@ -18961,6 +23072,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// attribution and the height-skew retry read the hop that actually
 		// erred (issue #550 review).
 		const selfIntro = this.prepareSelfIntroSend(route);
+		if (selfIntro && assetPayment) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_UNSUPPORTED',
+				assetPayment.channelId,
+				'An asset payment cannot start a blinded path at this node'
+			);
+		}
 		const hops = selfIntro ? selfIntro.wireRoute.hops : route.hops;
 
 		// Route CLTV values are RELATIVE deltas (from pathfinding). Each hop's
@@ -18969,75 +23087,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// "cltv expiry too soon" (incorrect_or_unknown_payment_details).
 		const baseHeight = this.cltvBaseHeight(paymentHash);
 
-		// Convert route hops to onion hop payloads.
-		// For intermediate hops: the payload tells the hop what to FORWARD (next hop's
-		// amount/cltv), and which channel to use (next hop's SCID).
-		// For the final hop: the payload contains the payment amount/cltv directly.
-		const onionHops: { pubkey: Buffer; payload: IHopPayload }[] = hops.map(
-			(hop, idx) => {
-				const isFinal = idx === hops.length - 1;
-				const payload: IHopPayload = isFinal
-					? {
-							amountToForwardMsat: hop.amountToForwardMsat,
-							outgoingCltvValue: hop.outgoingCltvValue + baseHeight
-					  }
-					: {
-							amountToForwardMsat: hops[idx + 1].amountToForwardMsat,
-							outgoingCltvValue: hops[idx + 1].outgoingCltvValue + baseHeight,
-							shortChannelId: hops[idx + 1].shortChannelId
-					  };
-				if (isFinal && paymentSecret) {
-					payload.paymentSecret = paymentSecret;
-					payload.totalMsat = totalMsat ?? hop.amountToForwardMsat;
-					if (paymentMetadata) payload.paymentMetadata = paymentMetadata;
-				}
-				// Route blinding (BOLT 4): the introduction node and each blinded
-				// hop read their own encrypted_recipient_data (TLV 10) to learn the
-				// real next node/scid; the introduction node also receives the
-				// blinding_point (TLV 12). These belong to THIS hop, not the next.
-				if (hop.encryptedRecipientData) {
-					payload.encryptedRecipientData = hop.encryptedRecipientData;
-					// BOLT 4: a blinded hop MUST NOT carry a cleartext short_channel_id
-					// — its onward channel lives in encrypted_recipient_data. Leaving a
-					// (zero) SCID makes LND reject the payload as invalid_onion_blinding.
-					delete payload.shortChannelId;
-					// A blinded INTERMEDIATE hop also omits amt_to_forward/outgoing_cltv
-					// (derived from encrypted payment_relay). The final hop keeps them
-					// and MUST carry total_amount_msat (TLV 18) — the blinded path's
-					// path_id authenticates the payment there, not payment_data, and
-					// CLN fails a blinded final payload without it as
-					// invalid_onion_payload.
-					if (!isFinal) {
-						payload.omitForwardAmounts = true;
-					} else {
-						payload.totalAmountMsat = totalMsat ?? hop.amountToForwardMsat;
-					}
-				}
-				if (hop.blindingPoint) {
-					payload.blindingPoint = hop.blindingPoint;
-				}
-				return { pubkey: hop.pubkey, payload };
-			}
-		);
-		this.assertOnionFits(
-			onionHops.map((h) => h.payload),
+		const { onionBuf, sharedSecrets } = this.buildRouteOnion(
+			hops,
+			paymentHash,
+			baseHeight,
+			paymentSecret,
+			totalMsat,
 			paymentMetadata
 		);
-
-		// Generate session key and compute shared secrets for failure decryption
-		const sessionKey = randomBytes(32);
-		const hopPubkeys = hops.map((h) => h.pubkey);
-		const shared = computeSharedSecrets(sessionKey, hopPubkeys);
-		const { sharedSecrets } = shared;
-
-		// Construct and encode onion packet
-		const onionPacket = constructOnionPacket(
-			sessionKey,
-			onionHops,
-			paymentHash,
-			shared
-		);
-		const onionBuf = encodeOnionPacket(onionPacket);
 
 		// Find outgoing channel to first hop. When the route's first-hop SCID
 		// names one of OUR channels to that peer (e.g. a circular rebalance that
@@ -19047,26 +23104,71 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// the first remaining hop's pubkey is a BLINDED id, which no peer
 		// lookup can resolve.
 		const firstHopPubkey = hops[0].pubkey.toString('hex');
-		const outChannel =
-			selfIntro?.outChannel ??
-			this.findLocalChannelByScid(hops[0].shortChannelId, firstHopPubkey) ??
-			(payAll
+		const final =
+			!assetPayment && !selfIntro && !payAll
+				? this.finalFirstHop(firstHopPubkey, hops[0].shortChannelId)
+				: undefined;
+		// A channel of the private splice profile has no `Channel` (#2187
+		// Step 4a, section 7 step 6).
+		const outChannel = final
+			? undefined
+			: assetPayment
+			? profile
 				? undefined
-				: this.findChannelForPeer(firstHopPubkey, hops[0].amountToForwardMsat));
-		if (!outChannel) {
+				: this.channelManager.getChannel(assetPayment.channelId)
+			: selfIntro?.outChannel ??
+			  this.findLocalChannelByScid(hops[0].shortChannelId, firstHopPubkey) ??
+			  (payAll
+					? undefined
+					: this.findChannelForPeer(
+							firstHopPubkey,
+							hops[0].amountToForwardMsat
+					  ));
+		if (assetPayment) {
+			if (
+				profile
+					? profile.peerPubkey !== firstHopPubkey
+					: !outChannel?.getFullState().auxiliaryState ||
+					  this.channelManager.getPeerForChannel(assetPayment.channelId) !==
+							firstHopPubkey
+			) {
+				throw new AuxiliaryPaymentError(
+					'ASSET_PAYMENT_CHANNEL_MISMATCH',
+					assetPayment.channelId,
+					"The asset payment's channel is not an asset channel to the route's first hop"
+				);
+			}
+		} else if (outChannel?.getFullState().auxiliaryState) {
+			// The choosers above leave asset channels out. A blinded path that
+			// names one of ours as its way on is the case that reaches here.
+			throw new AuxiliaryPaymentError(
+				'ASSET_CHANNEL_NEEDS_ASSET_PAYMENT',
+				outChannel.getChannelId()!,
+				'An asset channel carries only asset payments'
+			);
+		}
+		if (!outChannel && !final && !profile) {
 			throw new LightningPaymentError(
 				LightningErrorCode.NO_CHANNEL_TO_HOP,
 				`No channel to first hop ${firstHopPubkey}`
 			);
 		}
 
-		const channelId = outChannel.getChannelId()!;
+		const channelId =
+			final?.channelId ??
+			(profile ? profile.channelId : outChannel!.getChannelId()!);
 		const cltvExpiry =
 			(selfIntro?.wireCltvRel ?? hops[0].outgoingCltvValue) + baseHeight;
-		const amount = selfIntro?.wireAmountMsat ?? hops[0].amountToForwardMsat;
+		// The HTLC of an asset payment carries its units in custom records and
+		// only a carrier amount of bitcoin. The route and the onion keep what
+		// the payment is worth.
+		const amount =
+			assetPayment?.wireAmountMsat ??
+			selfIntro?.wireAmountMsat ??
+			hops[0].amountToForwardMsat;
 		if (
 			payAll &&
-			outChannel.validateOutgoingHtlc(amount, cltvExpiry).length > 0
+			outChannel!.validateOutgoingHtlc(amount, cltvExpiry).length > 0
 		) {
 			throw new LightningPaymentError(
 				LightningErrorCode.PAY_ALL_REVIEW_EXPIRED,
@@ -19118,8 +23220,57 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			createdAt: Date.now(),
 			...(metadata && { metadata: { ...metadata } })
 		};
-		const htlcId = outChannel.getFullState().localHtlcCounter;
+		// A channel of the private splice profile gives the id its view read
+		// (#2187 Step 4a, section 7 step 7).
+		const htlcId = profile
+			? profile.nextLocalHtlcId
+			: final
+			? this.channelManager.finalUpdateStatus(channelId.toString('hex'))!
+					.nextLocalHtlcId
+			: outChannel!.getFullState().localHtlcCounter;
+		if (
+			assetPayment?.expectedHtlcId !== undefined &&
+			assetPayment.expectedHtlcId !== htlcId
+		) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_CIRCUIT_CHANGED',
+				channelId,
+				`The asset payment was prepared for HTLC ${assetPayment.expectedHtlcId} and the channel's next is ${htlcId}`
+			);
+		}
 		const htlcKey = `${channelId.toString('hex')}:offered-${htlcId}`;
+		// #2187 Step 1, MUST 3: a forward's link held at a final channel's next
+		// id would take this payment's fulfil; nothing is sent until the block
+		// pass drops it.
+		if (final && this.forwardedHtlcs.has(htlcKey))
+			throw new Error(FINAL_FORWARD_TEXTS.idLinked);
+		// #2187 Step 4a (section 7 step 8 with v1.1 SHOULD-3 and NIT-1): a
+		// profile id is reused after a close, so a link, a mapping or a
+		// never-sent report owed at it holds it.
+		if (profile && this.assetPartIdHeld(htlcKey))
+			throw new AuxiliaryPaymentError(
+				'ASSET_HTLC_NOT_ADMITTED',
+				channelId,
+				FINAL_FORWARD_TEXTS.idLinked
+			);
+		if (assetPayment) {
+			// What each HTLC of an asset payment is worth is kept beside the
+			// payment: the HTLC's own amount is only its carrier, so the parts
+			// out for the hash cannot be summed from the channels.
+			const parts = this.auxiliaryPartAmounts(
+				this.payments.get(paymentHash.toString('hex'))
+			);
+			parts[htlcKey] = finalAmountMsat.toString();
+			metadata = { ...metadata, _auxiliaryPartAmounts: JSON.stringify(parts) };
+			payment.metadata = { ...metadata };
+			// The record says that asset HTLCs carry it, and what it is worth
+			// to the payee: amountMsat stays the bitcoin of its carriers.
+			payment.auxiliary = true;
+			payment.auxiliaryValueMsat = Object.values(parts).reduce(
+				(sum, value) => sum + BigInt(value),
+				0n
+			);
+		}
 		// The labelled row has to fit a frame with the route it now carries,
 		// both beside its HTLC mapping and as settlement will journal it.
 		if (
@@ -19168,13 +23319,21 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				mutations,
 				RecoveryCriticality.SafetyCritical
 			);
-			if (payAll && !committed) {
-				// No HTLC may leave without the frozen contract. The failed
+			if ((final || payAll || assetPayment) && !committed) {
+				// No HTLC may leave without the frozen contract, and no asset
+				// HTLC without the record that says what it is worth. The failed
 				// transition is atomic; undo its provisional memory entries too.
 				this.htlcPaymentMap.delete(htlcKey);
 				if (priorPayment)
 					this.payments.set(paymentHash.toString('hex'), priorPayment);
 				else this.payments.delete(paymentHash.toString('hex'));
+				if (assetPayment) {
+					throw new AuxiliaryPaymentError(
+						'ASSET_PAYMENT_NOT_RECORDED',
+						channelId,
+						'Could not persist the asset payment and its HTLC mapping; nothing was sent'
+					);
+				}
 				throw new Error(
 					'Could not persist pay-all budget and HTLC mapping; nothing was sent'
 				);
@@ -19182,18 +23341,62 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 
 		// Add HTLC to channel (may trigger synchronous fulfillment via loopback)
-		const result = this.channelManager.addHtlc(
-			channelId,
-			amount,
-			paymentHash,
-			cltvExpiry,
-			onionBuf,
-			// Self-introduction send (issue #550): the peer inside the blinded
-			// segment derives its key from this point, delivered on
-			// update_add_htlc exactly as a relaying forward delivers it.
-			selfIntro?.blindingPoint
-		);
+		const result = profile
+			? this.addProfileHtlc(
+					channelId,
+					amount,
+					paymentHash,
+					cltvExpiry,
+					onionBuf,
+					assetPayment!,
+					htlcId
+			  )
+			: assetPayment
+			? this.channelManager.addHtlc(
+					channelId,
+					amount,
+					paymentHash,
+					cltvExpiry,
+					onionBuf,
+					undefined,
+					undefined,
+					{
+						customRecords: assetPayment.customRecords,
+						expectedHtlcId: htlcId
+					}
+			  )
+			: this.channelManager.addHtlc(
+					channelId,
+					amount,
+					paymentHash,
+					cltvExpiry,
+					onionBuf,
+					// Self-introduction send (issue #550): the peer inside the
+					// blinded segment derives its key from this point, delivered
+					// on update_add_htlc exactly as a relaying forward delivers
+					// it.
+					selfIntro?.blindingPoint
+			  );
 		if (!result.ok) {
+			if (assetPayment && result.admissionRejected) {
+				// Nothing entered the channel: what the host reserved for this
+				// HTLC id is free again, and the channel will give the id to
+				// another HTLC. The part leaves the record here, in the write
+				// that drops its mapping below, so the payment never lists an
+				// HTLC that never left under an id that is another's.
+				const refusedMetadata: Record<string, string> = {
+					...payment.metadata
+				};
+				const parts = this.auxiliaryPartAmounts(payment);
+				delete parts[htlcKey];
+				if (Object.keys(parts).length > 0) {
+					refusedMetadata._auxiliaryPartAmounts = JSON.stringify(parts);
+				} else {
+					delete refusedMetadata._auxiliaryPartAmounts;
+				}
+				refusedMetadata._auxiliaryAdmissionRejected = 'true';
+				payment.metadata = refusedMetadata;
+			}
 			payment.status = PaymentStatus.FAILED;
 			payment.completedAt = Date.now();
 			// The HTLC never left this node, so there is no onion failure to
@@ -19219,6 +23422,1133 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 
 		return payment;
+	}
+
+	/**
+	 * Issue #2098, step 9: whether an asset HTLC is sent by the path in which
+	 * a payment may go out in parts: the host sets `sendInParts` and the
+	 * build's switch is on. Read for a new HTLC only; whatever follows a send
+	 * reads the payment's record.
+	 */
+	private sendsAssetParts(): boolean {
+		return (
+			this.auxiliaryChannels?.sendInParts === true && auxiliaryPartsSent.enabled
+		);
+	}
+
+	/**
+	 * The engine's keys of an asset payment's record that its caller neither
+	 * sets nor clears: those of a payment sent in parts on every record, and
+	 * the others on a record of a payment sent in parts.
+	 */
+	private static readonly ASSET_PART_KEYS = [
+		'_auxiliaryPartsSent',
+		'_auxiliaryPeer',
+		'_auxiliaryPartsTotalMsat'
+	] as const;
+	private static readonly ASSET_SEND_KEYS = [
+		'_auxiliaryPartAmounts',
+		'_auxiliaryChannelId',
+		'_auxiliaryWireAmountMsat',
+		'_auxiliaryNeverSent',
+		'_auxiliaryAdmissionRejected'
+	] as const;
+
+	/**
+	 * Issue #2098, step 9: a caller's metadata without the keys of an asset
+	 * payment sent in parts, which only the node writes. The caller's object
+	 * itself when it has none of them.
+	 */
+	private static withoutPartKeys(
+		metadata?: Record<string, string>
+	): Record<string, string> | undefined {
+		if (
+			!metadata ||
+			!LightningNode.ASSET_PART_KEYS.some((key) => key in metadata)
+		) {
+			return metadata;
+		}
+		const kept = { ...metadata };
+		for (const key of LightningNode.ASSET_PART_KEYS) delete kept[key];
+		return kept;
+	}
+
+	/**
+	 * Issue #2098, step 9: each HTLC of an asset payment sent in parts, by
+	 * `<channel hex>:offered-<id>` as `_auxiliaryPartAmounts` keys it, with
+	 * what its route asked its first hop to carry, its carrier, the set it
+	 * was sent in, and whether it has failed. Undefined for a record that
+	 * has none, and for one that cannot be read: such a record is handled as
+	 * a payment of one HTLC is.
+	 */
+	private auxiliaryPartsSent(
+		payment?: IPaymentInfo
+	): Record<string, IAuxiliaryPartSent> | undefined {
+		// Only the record of an asset payment this node sent holds its parts:
+		// the key on any other record says nothing.
+		if (
+			!payment ||
+			payment.direction !== PaymentDirection.OUTGOING ||
+			payment.auxiliary !== true
+		) {
+			return undefined;
+		}
+		const raw = payment.metadata?._auxiliaryPartsSent;
+		if (!raw) return undefined;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(raw);
+		} catch {
+			return undefined;
+		}
+		if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+			return undefined;
+		}
+		const parts: Record<string, IAuxiliaryPartSent> = {};
+		for (const [key, entry] of Object.entries(parsed)) {
+			if (
+				!/^[0-9a-f]{64}:offered-(0|[1-9][0-9]*)$/.test(key) ||
+				!entry ||
+				typeof entry !== 'object'
+			) {
+				return undefined;
+			}
+			const { route, wire, set, failed } = entry as Record<string, unknown>;
+			if (
+				typeof route !== 'string' ||
+				!/^[1-9][0-9]*$/.test(route) ||
+				BigInt(route) > U64_MAX ||
+				typeof wire !== 'string' ||
+				!/^[1-9][0-9]*$/.test(wire) ||
+				BigInt(wire) > U64_MAX ||
+				typeof set !== 'number' ||
+				!Number.isSafeInteger(set) ||
+				set < 1 ||
+				(failed !== undefined && failed !== true)
+			) {
+				return undefined;
+			}
+			parts[key] = { route, wire, set, ...(failed ? { failed: true } : {}) };
+		}
+		return parts;
+	}
+
+	/** auxiliaryPartAmounts, undefined where it would throw. */
+	private readAuxiliaryPartAmounts(
+		payment?: IPaymentInfo
+	): Record<string, string> | undefined {
+		try {
+			return this.auxiliaryPartAmounts(payment);
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * Issue #2098, step 9: what the record of an asset payment sent in parts
+	 * says it carried and was worth, over the parts of its latest set that
+	 * have not failed, or over every part of that set once all have:
+	 * `amountMsat` their carriers, `auxiliaryValueMsat` their values. A
+	 * COMPLETED record keeps the figures it completed with, and is never put
+	 * to this.
+	 */
+	private applyAssetPartsFigures(payment: IPaymentInfo): void {
+		const sent = this.auxiliaryPartsSent(payment);
+		const values = this.readAuxiliaryPartAmounts(payment);
+		if (!sent || !values) return;
+		const entries = Object.entries(sent);
+		if (entries.length === 0) return;
+		const latest = Math.max(...entries.map(([, part]) => part.set));
+		const inSet = entries.filter(([, part]) => part.set === latest);
+		const live = inSet.filter(([, part]) => !part.failed);
+		const counted = live.length > 0 ? live : inSet;
+		let carriers = 0n;
+		let worth = 0n;
+		for (const [key, part] of counted) {
+			carriers += BigInt(part.wire);
+			worth += BigInt(values[key] ?? '0');
+		}
+		payment.amountMsat = carriers;
+		payment.auxiliaryValueMsat = worth;
+	}
+
+	/**
+	 * Issue #2098, step 9: mark a part of an asset payment sent in parts as
+	 * failed in the record's `_auxiliaryPartsSent`, and, on a record that
+	 * has not completed, take it out of the figures. True when the record
+	 * changed; false for an HTLC the record does not list as such a part,
+	 * for one already marked, and for a record that cannot be read.
+	 */
+	private markAssetPartFailed(payment: IPaymentInfo, key: string): boolean {
+		const sent = this.auxiliaryPartsSent(payment);
+		const part = sent?.[key];
+		if (!sent || !part || part.failed) return false;
+		sent[key] = { ...part, failed: true };
+		payment.metadata = {
+			...payment.metadata,
+			_auxiliaryPartsSent: JSON.stringify(sent)
+		};
+		if (payment.status !== PaymentStatus.COMPLETED) {
+			this.applyAssetPartsFigures(payment);
+		}
+		return true;
+	}
+
+	/**
+	 * Issue #2098, step 9: a part of an asset payment sent in parts that the
+	 * chain ended without paying (taken back by this node's timeout, or on
+	 * no output of the commitment that confirmed) is marked failed, once.
+	 * On a payment not yet complete its figures leave it out; one that has
+	 * completed keeps its figures, and the part is logged
+	 * asset_part_ended_after_payment. True when the part was marked now.
+	 */
+	private endAssetPartOnChain(
+		paymentHash: Buffer,
+		channelId: Buffer,
+		htlcId: bigint
+	): boolean {
+		const hashHex = paymentHash.toString('hex');
+		const key = `${channelId.toString('hex')}:offered-${htlcId}`;
+		const payment = this.payments.get(hashHex);
+		if (!payment || !this.isAssetPartOf(payment, key)) return false;
+		if (!this.assetPartFailedOnChain(channelId, htlcId, paymentHash))
+			return false;
+		const completed =
+			payment.status === PaymentStatus.COMPLETED || this.preimages.has(hashHex);
+		if (!this.markAssetPartFailed(payment, key)) return false;
+		this.assetPartSends.delete(key);
+		this.persistPayment(paymentHash);
+		if (completed) {
+			this.emitStructuredLog('payment', 'asset_part_ended_after_payment', {
+				paymentHash: hashHex,
+				part: key,
+				onChain: true
+			});
+		}
+		return true;
+	}
+
+	/**
+	 * Whether the chain ended an offered asset part failed: the overlay's
+	 * read, or with the switch on a channel of the private splice profile's
+	 * timeout (#2187 Step 6a, section 5 with v1.1 NIT-6). A read that throws
+	 * is not failed.
+	 */
+	private assetPartFailedOnChain(
+		channelId: Buffer,
+		htlcId: bigint,
+		paymentHash: Buffer
+	): boolean {
+		if (this.profilePaymentsOn() && this.profileOutChannel(channelId)) {
+			try {
+				return (
+					this.channelManager.assetPaymentsOfferedEnd(
+						channelId,
+						htlcId,
+						paymentHash
+					)?.end === 'timed-out'
+				);
+			} catch {
+				return false;
+			}
+		}
+		return (
+			this.channelManager.auxiliaryHtlcChainEnding(
+				channelId,
+				HtlcDirection.OFFERED,
+				htlcId
+			) === 'failed'
+		);
+	}
+
+	/**
+	 * Issue #2098, step 9: a payment sent in parts that completes says no
+	 * failure: one a part that was replaced left on the record is not the
+	 * payment's.
+	 */
+	private clearAssetPartsFailure(payment: IPaymentInfo): void {
+		if (this.auxiliaryPartsSent(payment) === undefined) return;
+		delete payment.failureCode;
+		delete payment.failureSourceIndex;
+		delete payment.failureReason;
+	}
+
+	/**
+	 * Issue #2098, step 9: whether an HTLC of the payment other than `key`
+	 * can still settle, or the payment is unresolved.
+	 */
+	private assetPartOutBeside(paymentHash: Buffer, key: string): boolean {
+		const view = this.getOutgoingHtlcs(paymentHash);
+		return (
+			view.unresolved !== undefined ||
+			view.htlcs.some(
+				(entry) =>
+					LightningNode.htlcViewInFlight(entry) &&
+					`${entry.channelId.toString('hex')}:offered-${entry.htlcId}` !== key
+			)
+		);
+	}
+
+	/**
+	 * Issue #2098, step 9: whether the record lists `key` as a part of an
+	 * asset payment sent in parts.
+	 */
+	private isAssetPartOf(
+		payment: IPaymentInfo | undefined,
+		key: string
+	): boolean {
+		return this.auxiliaryPartsSent(payment)?.[key] !== undefined;
+	}
+
+	/**
+	 * Issue #2098, step 9: the send of an asset HTLC for a host that sets
+	 * `sendInParts`, with the build's switch on. A payment may go out in
+	 * parts: each part is its own call, over an asset channel of the peer of
+	 * the payment's first HTLC, declaring the payment's total above what
+	 * the part is worth. A call that declares no total, or its own worth, is
+	 * a payment of one HTLC, a set of one.
+	 *
+	 * Every check comes before anything is recorded or sent, in this order:
+	 * the call's own; the record of the hash (not this node's own invoice,
+	 * not given up while a part is still out, not paid); no mixing with
+	 * HTLCs that carry no units; the peer; the total; the values of the
+	 * parts out and this one, at most the total; the node's bound on its
+	 * asset HTLCs; the route; the channel's own check of the carrier; and
+	 * last the gate, given the total and the id the HTLC will take.
+	 *
+	 * The part is then recorded, with its value, its first hop and its
+	 * carrier, in one write with its HTLC mapping, before it is added. The
+	 * record of the payment is kept while a part of it is out, so its parts
+	 * join one record. A part the channel refuses at the add leaves the
+	 * record again and is thrown as ASSET_HTLC_NOT_ADMITTED.
+	 */
+	private sendAssetPaymentPart(
+		route: {
+			hops: Array<{
+				pubkey: Buffer;
+				shortChannelId: Buffer;
+				amountToForwardMsat: bigint;
+				outgoingCltvValue: number;
+				encryptedRecipientData?: Buffer;
+				blindingPoint?: Buffer;
+			}>;
+		},
+		paymentHash: Buffer,
+		finalCltvExpiry: number,
+		paymentSecret: Buffer | undefined,
+		totalMsat: bigint | undefined,
+		metadata: Record<string, string> | undefined,
+		payAll: IPayAllBudget | undefined,
+		paymentMetadata: Buffer | undefined,
+		given: NonNullable<ISendToRouteOptions['assetPayment']>
+	): IPaymentInfo {
+		const hashHex = paymentHash.toString('hex');
+		// The call's own checks, as for any asset payment.
+		if (!Buffer.isBuffer(given.channelId) || given.channelId.length !== 32) {
+			throw new InvalidRequestError('Invalid asset payment channel id');
+		}
+		// A channel of the private splice profile, from its view, before the
+		// form (#2187 Step 4a, section 8 step 1).
+		const profile = this.channelManager.assetPaymentsChannelInfo(
+			given.channelId
+		);
+		const form = this.assetPaymentForm(given, !!profile);
+		if (payAll) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_UNSUPPORTED',
+				given.channelId,
+				'An asset payment cannot be a pay-all'
+			);
+		}
+		if (this.paymentRetryContexts.has(hashHex)) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_UNSUPPORTED',
+				given.channelId,
+				'An asset payment cannot join a payment the node retries on its own'
+			);
+		}
+		if (this.persistedPayAllBudget(hashHex)) {
+			throw new LightningPaymentError(
+				LightningErrorCode.PAY_ALL_BUDGET_MISMATCH,
+				'Retry this payment through pay-all with its persisted budget'
+			);
+		}
+		let records: Map<bigint, Buffer> | undefined;
+		try {
+			// An overlay channel's only (#2187 Step 4a, section 8 step 1).
+			records = form ? undefined : copyCustomRecords(given.customRecords)!;
+		} catch (err) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_INVALID',
+				given.channelId,
+				err instanceof Error ? err.message : String(err)
+			);
+		}
+		const channelId = Buffer.from(given.channelId);
+		const channelHex = channelId.toString('hex');
+		const wireAmountMsat = given.wireAmountMsat;
+		const hops = route.hops;
+		const value = hops[hops.length - 1].amountToForwardMsat;
+		const routeAmountMsat = hops[0].amountToForwardMsat;
+		const total = totalMsat ?? value;
+
+		// The record of the hash.
+		const prior = this.payments.get(hashHex);
+		const view = this.getOutgoingHtlcs(paymentHash);
+		const inFlight = LightningNode.viewHasHtlcInFlight(view);
+		if (prior?.direction === PaymentDirection.INCOMING) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_UNSUPPORTED',
+				channelId,
+				'An asset payment is not sent to an invoice of this node'
+			);
+		}
+		const priorAsset =
+			prior !== undefined &&
+			(prior.auxiliary === true ||
+				prior.metadata?._auxiliaryChannelId !== undefined);
+		if (priorAsset && prior.status === PaymentStatus.FAILED && inFlight) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_UNSUPPORTED',
+				channelId,
+				'The asset payment was given up while a part of it is still out: a part may be sent once none is'
+			);
+		}
+		// A paid hash, an unresolved one, or one completed in storage. Asked
+		// without a total: the values are bound below, exactly.
+		this.assertHashUnpaid(paymentHash, 'mpp-part');
+		const values = priorAsset ? this.readAuxiliaryPartAmounts(prior) : {};
+		const sentBefore = priorAsset ? this.auxiliaryPartsSent(prior) ?? {} : {};
+		if (
+			values === undefined ||
+			(priorAsset &&
+				prior.metadata?._auxiliaryPartsSent !== undefined &&
+				this.auxiliaryPartsSent(prior) === undefined)
+		) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_INVALID',
+				channelId,
+				"The payment's record of its parts cannot be read"
+			);
+		}
+
+		// No mixing: every HTLC of the payment carries units.
+		const ordinaryOut = view.htlcs.some(
+			(entry) =>
+				LightningNode.htlcViewInFlight(entry) &&
+				values[`${entry.channelId.toString('hex')}:offered-${entry.htlcId}`] ===
+					undefined
+		);
+		if (
+			ordinaryOut ||
+			(prior !== undefined &&
+				!priorAsset &&
+				(prior.status === PaymentStatus.PENDING || inFlight))
+		) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_UNSUPPORTED',
+				channelId,
+				'An asset payment cannot join a payment whose HTLCs carry no units'
+			);
+		}
+
+		// The peer: every HTLC of the payment leaves over an asset channel of
+		// the peer of its first.
+		const peer = this.channelManager.getPeerForChannel(channelId);
+		if (priorAsset) {
+			const first = prior.metadata?._auxiliaryChannelId;
+			const recorded =
+				prior.metadata?._auxiliaryPeer ??
+				(first
+					? this.channelManager.getPeerForChannel(Buffer.from(first, 'hex'))
+					: undefined);
+			if (!recorded || recorded !== peer) {
+				throw new AuxiliaryPaymentError(
+					'ASSET_PAYMENT_ROUTE_REQUIRED',
+					channelId,
+					'Every part of an asset payment leaves over an asset channel of the peer of its first'
+				);
+			}
+		}
+
+		// The total.
+		if (totalMsat !== undefined && totalMsat > value && !paymentSecret) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_INVALID',
+				channelId,
+				'A part of an asset payment needs the payment secret, which carries its total'
+			);
+		}
+		if (totalMsat !== undefined && totalMsat < value) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_INVALID',
+				channelId,
+				'The total of an asset payment is below what this HTLC is worth'
+			);
+		}
+		const recordedTotal = priorAsset
+			? prior.metadata?._auxiliaryPartsTotalMsat
+			: undefined;
+		if (
+			inFlight &&
+			(recordedTotal === undefined || recordedTotal !== total.toString())
+		) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_INVALID',
+				channelId,
+				'A part of an asset payment declares another total than the parts out'
+			);
+		}
+
+		// The values of the parts out and this one, at most the total.
+		const valuesOut = view.htlcs
+			.filter(LightningNode.htlcViewInFlight)
+			.reduce(
+				(sum, entry) =>
+					sum +
+					BigInt(
+						values[
+							`${entry.channelId.toString('hex')}:offered-${entry.htlcId}`
+						] ?? '0'
+					),
+				0n
+			);
+		if (valuesOut + value > total) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_INVALID',
+				channelId,
+				`The parts out and this one would be worth ${
+					valuesOut + value
+				} msat, more than the total of ${total} msat the payment declares`
+			);
+		}
+
+		// The node's bound on its own asset HTLCs, and the outcomes its host
+		// has not taken: on a channel of the private splice profile, from its
+		// view (#2187 Step 4a, section 8 step 2).
+		const outChannel = profile
+			? undefined
+			: this.channelManager.getChannel(channelId);
+		const state = outChannel?.getFullState();
+		const offeredNow = profile
+			? LightningNode.profileOffered(profile)
+			: state
+			? countPendingHtlcs(state, HtlcDirection.OFFERED)
+			: 0;
+		const offeredMost = auxiliaryMaxHtlcs(this.auxiliaryChannels?.maxHtlcs);
+		if (offeredNow >= offeredMost) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_HTLC_LIMIT_REACHED',
+				channelId,
+				`This node has ${offeredNow} asset HTLCs of its own open on the channel and offers no more than ${offeredMost} at once: the payment can be sent once one of them has ended`
+			);
+		}
+		const undelivered = profile
+			? profile.undeliveredOutcomes ?? 0
+			: state?.auxiliaryState?.resolvedHtlcs?.size ?? 0;
+		if (undelivered > ChannelManager.AUXILIARY_MAX_UNDELIVERED_OUTCOMES) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_OUTCOMES_UNDELIVERED',
+				channelId,
+				`The channel holds ${undelivered} outcomes of asset HTLCs that its host has not taken (onHtlcResolved), and offers no further asset HTLC until it has`
+			);
+		}
+
+		// The route: it starts at this node's peer, over this asset channel.
+		if (this.prepareSelfIntroSend(route)) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_UNSUPPORTED',
+				channelId,
+				'An asset payment cannot start a blinded path at this node'
+			);
+		}
+		const firstHopPubkey = hops[0].pubkey.toString('hex');
+		// On a channel of the private splice profile `peer` is its view's
+		// (#2187 Step 4a, section 8 step 3).
+		if (
+			peer !== firstHopPubkey ||
+			(!profile && (!outChannel || !state?.auxiliaryState))
+		) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_CHANNEL_MISMATCH',
+				channelId,
+				"The asset payment's channel is not an asset channel to the route's first hop"
+			);
+		}
+
+		// The channel's own check of the carrier, before anything is
+		// recorded: the peer's bound on HTLCs and on value in flight, the
+		// reserve and dust. A channel of the private splice profile checks
+		// it at admission, after the record (#2187 Step 4a, section 8 step 4).
+		const baseHeight = this.cltvBaseHeight(paymentHash);
+		const cltvExpiry = hops[0].outgoingCltvValue + baseHeight;
+		const refusals = outChannel
+			? outChannel.validateOutgoingHtlc(wireAmountMsat, cltvExpiry)
+			: [];
+		if (refusals.length > 0) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_HTLC_NOT_ADMITTED',
+				channelId,
+				`The channel does not take the HTLC now: ${refusals
+					.map((action) =>
+						action.type === ChannelActionType.ERROR
+							? (action as IErrorAction).message
+							: action.type
+					)
+					.join('; ')}`
+			);
+		}
+
+		const { onionBuf, sharedSecrets } = this.buildRouteOnion(
+			hops,
+			paymentHash,
+			baseHeight,
+			paymentSecret,
+			totalMsat,
+			paymentMetadata
+		);
+		this.assertWithinCltvCeiling(paymentHash, cltvExpiry);
+		const htlcId = profile ? profile.nextLocalHtlcId : state!.localHtlcCounter;
+		if (given.expectedHtlcId !== undefined && given.expectedHtlcId !== htlcId) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_CIRCUIT_CHANGED',
+				channelId,
+				`The asset payment was prepared for HTLC ${given.expectedHtlcId} and the channel's next is ${htlcId}`
+			);
+		}
+
+		// The part, recorded before it is sent: its value, its first hop, its
+		// carrier and its set, in the payment's record, which it joins while
+		// another part is out and otherwise starts afresh, carrying the
+		// engine's keys forward.
+		const htlcKey = `${channelHex}:offered-${htlcId}`;
+		// A held profile id refuses before the gate (#2187 Step 4a, section 8
+		// step 5 with v1.1 NIT-1).
+		if (profile && this.assetPartIdHeld(htlcKey))
+			throw new AuxiliaryPaymentError(
+				'ASSET_HTLC_NOT_ADMITTED',
+				channelId,
+				FINAL_FORWARD_TEXTS.idLinked
+			);
+		const joins =
+			priorAsset && prior.status === PaymentStatus.PENDING && inFlight;
+		const sets = Object.values(sentBefore).map((part) => part.set);
+		const latest = sets.length > 0 ? Math.max(...sets) : 0;
+		const sent: Record<string, IAuxiliaryPartSent> = {
+			...sentBefore,
+			[htlcKey]: {
+				route: routeAmountMsat.toString(),
+				wire: wireAmountMsat.toString(),
+				set: joins && latest > 0 ? latest : latest + 1
+			}
+		};
+		const labels: Record<string, string> = {};
+		for (const [key, label] of Object.entries(metadata ?? {})) {
+			if (
+				!(LightningNode.ASSET_PART_KEYS as readonly string[]).includes(key) &&
+				!(LightningNode.ASSET_SEND_KEYS as readonly string[]).includes(key)
+			) {
+				labels[key] = label;
+			}
+		}
+		const carried: Record<string, string> =
+			priorAsset && prior.metadata?._auxiliaryNeverSent
+				? { _auxiliaryNeverSent: prior.metadata._auxiliaryNeverSent }
+				: {};
+		const engineKeys: Record<string, string> = {
+			_auxiliaryChannelId: joins
+				? prior.metadata?._auxiliaryChannelId ?? channelHex
+				: channelHex,
+			_auxiliaryWireAmountMsat: joins
+				? prior.metadata?._auxiliaryWireAmountMsat ?? wireAmountMsat.toString()
+				: wireAmountMsat.toString(),
+			_auxiliaryPartAmounts: JSON.stringify({
+				...values,
+				[htlcKey]: value.toString()
+			}),
+			_auxiliaryPartsSent: JSON.stringify(sent),
+			_auxiliaryPartsTotalMsat: total.toString(),
+			_auxiliaryPeer: peer
+		};
+		// The record as it will stand once the part is written.
+		const candidate: IPaymentInfo = joins
+			? {
+					...prior,
+					metadata: { ...prior.metadata, ...labels, ...engineKeys }
+			  }
+			: {
+					paymentHash,
+					amountMsat: wireAmountMsat,
+					status: PaymentStatus.PENDING,
+					direction: PaymentDirection.OUTGOING,
+					cltvBaseHeight: baseHeight,
+					route: route as IPaymentInfo['route'],
+					sharedSecrets,
+					createdAt: Date.now(),
+					metadata: { ...labels, ...carried, ...engineKeys }
+			  };
+		if (candidate.metadata) {
+			delete candidate.metadata._auxiliaryAdmissionRejected;
+		}
+		candidate.auxiliary = true;
+		this.applyAssetPartsFigures(candidate);
+		if (
+			!this.paymentMetadataFits(
+				candidate.metadata!,
+				[
+					{
+						type: 'payment_state',
+						paymentHash: hashHex,
+						payment: candidate
+					},
+					{ type: 'htlc_payment_mapping', htlcKey, paymentHash: hashHex }
+				],
+				[this.settledPaymentMutation(candidate)]
+			)
+		) {
+			throw new InvalidRequestError(
+				'payment metadata is too large for the recovery guardians to accept'
+			);
+		}
+
+		// The gate, last: what it lets through is sent unless the channel
+		// refuses it at the add.
+		const gate = this.auxiliaryPaymentGate;
+		if (gate) {
+			let refusal: ReturnType<AuxiliaryPaymentGate>;
+			try {
+				refusal = gate({
+					paymentHash: Buffer.from(paymentHash),
+					channelId: Buffer.from(channelId),
+					amountMsat: value,
+					wireAmountMsat,
+					routeAmountMsat,
+					totalMsat: total,
+					htlcId
+				});
+			} catch (err) {
+				// A gate that cannot answer has not let the payment through.
+				refusal = err instanceof Error ? err.message : String(err);
+			}
+			if (refusal !== undefined) {
+				const said =
+					typeof refusal === 'object' && refusal !== null
+						? refusal
+						: { message: String(refusal), reason: undefined };
+				throw new AuxiliaryPaymentError(
+					'ASSET_PAYMENT_REFUSED',
+					channelId,
+					String(said.message ?? '') || 'The asset payment was refused',
+					typeof said.reason === 'string' ? said.reason : undefined
+				);
+			}
+		}
+
+		// A joining part's fields go into the record its earlier parts' sends
+		// returned, so that the object a caller holds stays the node's own.
+		const saved = joins
+			? {
+					metadata: prior.metadata,
+					amountMsat: prior.amountMsat,
+					auxiliaryValueMsat: prior.auxiliaryValueMsat,
+					auxiliary: prior.auxiliary
+			  }
+			: undefined;
+		const payment: IPaymentInfo = joins
+			? Object.assign(prior, {
+					metadata: candidate.metadata,
+					amountMsat: candidate.amountMsat,
+					auxiliaryValueMsat: candidate.auxiliaryValueMsat,
+					auxiliary: true as const
+			  })
+			: candidate;
+		this.payments.set(hashHex, payment);
+		this.htlcPaymentMap.set(htlcKey, hashHex);
+		const recorded = this.commitMutations(
+			'persist asset payment part + HTLC mapping',
+			[
+				{ type: 'payment_state', paymentHash: hashHex, payment },
+				{ type: 'htlc_payment_mapping', htlcKey, paymentHash: hashHex }
+			],
+			RecoveryCriticality.SafetyCritical
+		);
+		if (!recorded) {
+			this.htlcPaymentMap.delete(htlcKey);
+			if (saved && prior) {
+				prior.metadata = saved.metadata;
+				prior.amountMsat = saved.amountMsat;
+				if (saved.auxiliaryValueMsat === undefined) {
+					delete prior.auxiliaryValueMsat;
+				} else {
+					prior.auxiliaryValueMsat = saved.auxiliaryValueMsat;
+				}
+				if (saved.auxiliary === undefined) delete prior.auxiliary;
+				else prior.auxiliary = saved.auxiliary;
+			}
+			if (prior) this.payments.set(hashHex, prior);
+			else this.payments.delete(hashHex);
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_NOT_RECORDED',
+				channelId,
+				'Could not persist the asset payment and its HTLC mapping; nothing was sent'
+			);
+		}
+		// Its own route and secrets, for its failure. Before the add, since a
+		// fulfil or a failure can run inside it.
+		this.assetPartSends.set(htlcKey, {
+			route: route as IPaymentInfo['route'],
+			sharedSecrets
+		});
+
+		const result = form
+			? this.addProfileHtlc(
+					channelId,
+					wireAmountMsat,
+					paymentHash,
+					cltvExpiry,
+					onionBuf,
+					form,
+					htlcId
+			  )
+			: this.channelManager.addHtlc(
+					channelId,
+					wireAmountMsat,
+					paymentHash,
+					cltvExpiry,
+					onionBuf,
+					undefined,
+					undefined,
+					{ customRecords: records, expectedHtlcId: htlcId }
+			  );
+		if (!result.ok && result.admissionRejected) {
+			this.refuseAssetPart(paymentHash, channelId, htlcKey, result.error);
+		}
+		// An add that went through writes nothing more: the part is out, and
+		// whatever ended it inside the add has written its own end.
+		return payment;
+	}
+
+	/**
+	 * The form of an asset payment's HTLC (#2187 Step 4a, section 7 step 2
+	 * with v1.1 NIT-1), for both send paths. Over a channel of the private
+	 * splice profile: allocations, at most a 1,024-byte host record, a
+	 * carrier above zero and no custom records, answered as copies. Over any
+	 * other channel: neither allocations nor a host record (checked first),
+	 * then custom records and a carrier, as before; undefined.
+	 */
+	private assetPaymentForm(
+		given: IAuxiliaryPayment,
+		profile: boolean
+	): { allocations: IAssetUpdateAmount[]; hostRecord?: Buffer } | undefined {
+		const carrier =
+			typeof given.wireAmountMsat === 'bigint' &&
+			given.wireAmountMsat > 0n &&
+			given.wireAmountMsat <= U64_MAX;
+		if (profile) {
+			const form = carrier && LightningNode.profileForm(given);
+			if (!form)
+				throw new AuxiliaryPaymentError(
+					'ASSET_PAYMENT_INVALID',
+					given.channelId,
+					PROFILE_PAYMENT_TEXTS.form
+				);
+			return form;
+		}
+		if (given.allocations !== undefined || given.hostRecord !== undefined)
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_INVALID',
+				given.channelId,
+				PROFILE_PAYMENT_TEXTS.elsewhere
+			);
+		if (
+			!carrier ||
+			!(given.customRecords instanceof Map) ||
+			given.customRecords.size === 0
+		) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_INVALID',
+				given.channelId,
+				'An asset payment carries custom records and a bitcoin amount above zero'
+			);
+		}
+		return undefined;
+	}
+
+	/**
+	 * A profile payment's allocations and record, copied, or undefined when
+	 * they break section 7 step 2's bounds (#2187 Step 4a): 1 to 483
+	 * issuances, each a distinct 32-byte asset ID in lowercase hex with 1 to
+	 * 2^64 - 1 units; a record of at most 1,024 bytes; custom records absent
+	 * or empty.
+	 */
+	private static profileForm(
+		given: IAuxiliaryPayment
+	): { allocations: IAssetUpdateAmount[]; hostRecord?: Buffer } | undefined {
+		const { allocations, hostRecord, customRecords } = given;
+		if (
+			!Array.isArray(allocations) ||
+			allocations.length < 1 ||
+			allocations.length > PROFILE_MAX_ALLOCATIONS ||
+			(hostRecord !== undefined &&
+				(!Buffer.isBuffer(hostRecord) ||
+					hostRecord.length > PROFILE_MAX_HOST_RECORD)) ||
+			(customRecords !== undefined &&
+				(!(customRecords instanceof Map) || customRecords.size > 0))
+		)
+			return undefined;
+		const seen = new Set<string>();
+		const copied: IAssetUpdateAmount[] = [];
+		for (const a of allocations as readonly unknown[]) {
+			const { assetId, units } = (a ?? {}) as Partial<IAssetUpdateAmount>;
+			if (
+				typeof assetId !== 'string' ||
+				!/^[0-9a-f]{64}$/.test(assetId) ||
+				seen.has(assetId) ||
+				typeof units !== 'bigint' ||
+				units < 1n ||
+				units > U64_MAX
+			)
+				return undefined;
+			seen.add(assetId);
+			copied.push({ assetId, units });
+		}
+		return {
+			allocations: copied,
+			...(hostRecord?.length && { hostRecord: Buffer.from(hostRecord) })
+		};
+	}
+
+	/** A channel of the private splice profile's offered HTLCs, committed and pending, in its view (#2187 Step 4a, section 9). */
+	private static profileOffered(profile: IAuxiliaryChannelInfo): number {
+		return profile.htlcs.filter((h): boolean => h.direction === 'offered')
+			.length;
+	}
+
+	/**
+	 * Whether an HTLC key of a channel of the private splice profile is held
+	 * (#2187 Step 4a, section 7 step 8 with v1.1 SHOULD-3): a forward's
+	 * link, a payment's mapping, or a never-sent part the host has not been
+	 * told of. An id there is reused after a close, so each holds it. A
+	 * host with no onHtlcResolved is told nothing, so no report holds an id
+	 * for it (the diff review's NOTE-4).
+	 */
+	private assetPartIdHeld(htlcKey: string): boolean {
+		if (this.forwardedHtlcs.has(htlcKey) || this.htlcPaymentMap.has(htlcKey))
+			return true;
+		if (!this.auxiliaryChannels?.onHtlcResolved) return false;
+		for (const payment of this.payments.values())
+			if (
+				payment.metadata?._auxiliaryNeverSent &&
+				this.auxiliaryNeverSentParts(payment)[htlcKey] !== undefined
+			)
+				return true;
+		return false;
+	}
+
+	/**
+	 * The add of an HTLC over a channel of the private splice profile
+	 * (#2187 Step 4a, section 7 step 10 with v1.1 MUST-2): its allocations,
+	 * its record when non-empty, and the id its record and mapping were
+	 * written for. A throw answers a refusal: neither throw site of the
+	 * manager's branch follows an outbox write, and admission judges its own
+	 * append by a fresh read, so nothing was written.
+	 */
+	private addProfileHtlc(
+		channelId: Buffer,
+		amountMsat: bigint,
+		paymentHash: Buffer,
+		cltvExpiry: number,
+		onion: Buffer,
+		form: { allocations?: readonly IAssetUpdateAmount[]; hostRecord?: Buffer },
+		htlcId: bigint
+	): ChannelResult {
+		try {
+			return this.channelManager.addHtlc(
+				channelId,
+				amountMsat,
+				paymentHash,
+				cltvExpiry,
+				onion,
+				undefined,
+				undefined,
+				{
+					allocations: form.allocations,
+					expectedHtlcId: htlcId,
+					...(form.hostRecord?.length && { hostRecord: form.hostRecord })
+				}
+			);
+		} catch (err) {
+			return {
+				ok: false,
+				actions: [],
+				admissionRejected: true,
+				error: err instanceof Error ? err.message : String(err)
+			};
+		}
+	}
+
+	/**
+	 * Issue #2098, step 9: a part the channel refused at its add, after it
+	 * was recorded (its provider's own checks). Nothing of it entered the
+	 * channel. It leaves the record with its mapping in one write; the record
+	 * fails when no other part of the payment is out, with payment:failed,
+	 * and the send throws ASSET_HTLC_NOT_ADMITTED.
+	 */
+	private refuseAssetPart(
+		paymentHash: Buffer,
+		channelId: Buffer,
+		htlcKey: string,
+		reason: string | undefined
+	): never {
+		const hashHex = paymentHash.toString('hex');
+		this.assetPartSends.delete(htlcKey);
+		this.htlcPaymentMap.delete(htlcKey);
+		const mutations: RecoveryMutation[] = [
+			{ type: 'delete_htlc_payment_mapping', htlcKey }
+		];
+		const payment = this.payments.get(hashHex);
+		let failed = false;
+		if (payment && payment.direction === PaymentDirection.OUTGOING) {
+			// The part never entered its channel, so no record lists it,
+			// whatever became of the payment meanwhile.
+			const sent = this.auxiliaryPartsSent(payment) ?? {};
+			const values = this.readAuxiliaryPartAmounts(payment) ?? {};
+			const refused = sent[htlcKey];
+			const refusedValue = values[htlcKey];
+			delete sent[htlcKey];
+			delete values[htlcKey];
+			const metadata: Record<string, string> = { ...payment.metadata };
+			metadata._auxiliaryPartsSent = JSON.stringify(sent);
+			if (Object.keys(values).length > 0) {
+				metadata._auxiliaryPartAmounts = JSON.stringify(values);
+			} else {
+				delete metadata._auxiliaryPartAmounts;
+			}
+			payment.metadata = metadata;
+			if (payment.status === PaymentStatus.PENDING) {
+				const setLeft =
+					refused !== undefined &&
+					Object.values(sent).some((part) => part.set === refused.set);
+				if (setLeft) {
+					this.applyAssetPartsFigures(payment);
+				} else if (refused) {
+					// The set was this part alone: the record says what it tried.
+					payment.amountMsat = BigInt(refused.wire);
+					if (refusedValue) payment.auxiliaryValueMsat = BigInt(refusedValue);
+				}
+				if (!this.hasHtlcInFlight(paymentHash)) {
+					payment.status = PaymentStatus.FAILED;
+					payment.completedAt = Date.now();
+					payment.failureReason = boundedFailureReason(
+						reason ?? 'Local failure: could not add HTLC to the channel'
+					);
+					failed = true;
+				}
+			}
+			mutations.push({ type: 'payment_state', paymentHash: hashHex, payment });
+		}
+		this.commitMutations('release a refused asset part', mutations);
+		if (failed && payment) this.emit('payment:failed', payment);
+		throw new AuxiliaryPaymentError(
+			'ASSET_HTLC_NOT_ADMITTED',
+			channelId,
+			`The channel did not take the HTLC: ${
+				reason ?? 'refused'
+			}. Nothing of it was sent`
+		);
+	}
+
+	/**
+	 * The onion of a route, and the shared secrets its failures decrypt
+	 * with. Route CLTV values are relative deltas; `baseHeight` makes them
+	 * absolute. A route whose payloads do not fit the onion is refused with
+	 * NO_ROUTE (assertOnionFits) before anything else happens.
+	 */
+	private buildRouteOnion(
+		hops: Array<{
+			pubkey: Buffer;
+			shortChannelId: Buffer;
+			amountToForwardMsat: bigint;
+			outgoingCltvValue: number;
+			encryptedRecipientData?: Buffer;
+			blindingPoint?: Buffer;
+		}>,
+		paymentHash: Buffer,
+		baseHeight: number,
+		paymentSecret?: Buffer,
+		totalMsat?: bigint,
+		paymentMetadata?: Buffer
+	): { onionBuf: Buffer; sharedSecrets: Buffer[] } {
+		// Convert route hops to onion hop payloads.
+		// For intermediate hops: the payload tells the hop what to FORWARD (next hop's
+		// amount/cltv), and which channel to use (next hop's SCID).
+		// For the final hop: the payload contains the payment amount/cltv directly.
+		const onionHops: { pubkey: Buffer; payload: IHopPayload }[] = hops.map(
+			(hop, idx) => {
+				const isFinal = idx === hops.length - 1;
+				const payload: IHopPayload = isFinal
+					? {
+							amountToForwardMsat: hop.amountToForwardMsat,
+							outgoingCltvValue: hop.outgoingCltvValue + baseHeight
+					  }
+					: {
+							amountToForwardMsat: hops[idx + 1].amountToForwardMsat,
+							outgoingCltvValue: hops[idx + 1].outgoingCltvValue + baseHeight,
+							shortChannelId: hops[idx + 1].shortChannelId
+					  };
+				if (isFinal && paymentSecret) {
+					payload.paymentSecret = paymentSecret;
+					payload.totalMsat = totalMsat ?? hop.amountToForwardMsat;
+					if (paymentMetadata) payload.paymentMetadata = paymentMetadata;
+				}
+				// Route blinding (BOLT 4): the introduction node and each blinded
+				// hop read their own encrypted_recipient_data (TLV 10) to learn the
+				// real next node/scid; the introduction node also receives the
+				// blinding_point (TLV 12). These belong to THIS hop, not the next.
+				if (hop.encryptedRecipientData) {
+					payload.encryptedRecipientData = hop.encryptedRecipientData;
+					// BOLT 4: a blinded hop MUST NOT carry a cleartext short_channel_id:
+					// its onward channel lives in encrypted_recipient_data. Leaving a
+					// (zero) SCID makes LND reject the payload as invalid_onion_blinding.
+					delete payload.shortChannelId;
+					// A blinded INTERMEDIATE hop also omits amt_to_forward/outgoing_cltv
+					// (derived from encrypted payment_relay). The final hop keeps them
+					// and MUST carry total_amount_msat (TLV 18), since the blinded path's
+					// path_id authenticates the payment there, not payment_data, and
+					// CLN fails a blinded final payload without it as
+					// invalid_onion_payload.
+					if (!isFinal) {
+						payload.omitForwardAmounts = true;
+					} else {
+						payload.totalAmountMsat = totalMsat ?? hop.amountToForwardMsat;
+					}
+				}
+				if (hop.blindingPoint) {
+					payload.blindingPoint = hop.blindingPoint;
+				}
+				return { pubkey: hop.pubkey, payload };
+			}
+		);
+		this.assertOnionFits(
+			onionHops.map((h) => h.payload),
+			paymentMetadata
+		);
+
+		// Generate session key and compute shared secrets for failure decryption
+		const sessionKey = randomBytes(32);
+		const hopPubkeys = hops.map((h) => h.pubkey);
+		const shared = computeSharedSecrets(sessionKey, hopPubkeys);
+		const { sharedSecrets } = shared;
+
+		// Construct and encode onion packet
+		const onionPacket = constructOnionPacket(
+			sessionKey,
+			onionHops,
+			paymentHash,
+			shared
+		);
+		const onionBuf = encodeOnionPacket(onionPacket);
+		return { onionBuf, sharedSecrets };
 	}
 
 	/**
@@ -19422,7 +24752,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (ctx.bolt12Invoice) return ctx.bolt12Invoice.paths?.length ?? 0;
 		if (!ctx.invoiceStr) return 0;
 		try {
-			return decodeInvoice(ctx.invoiceStr).blindedPaths?.length ?? 0;
+			return this.decodeBolt11(ctx.invoiceStr).blindedPaths?.length ?? 0;
 		} catch {
 			return 0;
 		}
@@ -19750,18 +25080,18 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 		// Find outgoing channel
 		const firstHopPubkey = hops[0].pubkey.toString('hex');
-		const outChannel = this.findChannelForPeer(
-			firstHopPubkey,
-			hops[0].amountToForwardMsat
-		);
-		if (!outChannel) {
+		const final = this.finalFirstHop(firstHopPubkey, hops[0].shortChannelId);
+		const outChannel = final
+			? undefined
+			: this.findChannelForPeer(firstHopPubkey, hops[0].amountToForwardMsat);
+		if (!outChannel && !final) {
 			throw new LightningPaymentError(
 				LightningErrorCode.NO_CHANNEL_TO_HOP,
 				`No channel to first hop ${firstHopPubkey}`
 			);
 		}
 
-		const channelId = outChannel.getChannelId()!;
+		const channelId = final?.channelId ?? outChannel!.getChannelId()!;
 		const cltvExpiry = hops[0].outgoingCltvValue + baseHeight;
 		const amount = hops[0].amountToForwardMsat;
 
@@ -19778,7 +25108,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			createdAt: Date.now(),
 			metadata: paymentMetadata
 		};
-		const htlcId = outChannel.getFullState().localHtlcCounter;
+		const htlcId = final
+			? this.channelManager.finalUpdateStatus(channelId.toString('hex'))!
+					.nextLocalHtlcId
+			: outChannel!.getFullState().localHtlcCounter;
 		const htlcKey = `${channelId.toString('hex')}:offered-${htlcId}`;
 		const mutations: RecoveryMutation[] = [
 			{ type: 'payment_state', paymentHash: hashHex, payment },
@@ -19809,11 +25142,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 		this.payments.set(hashHex, payment);
 		this.htlcPaymentMap.set(htlcKey, hashHex);
-		this.commitMutations(
+		const committed = this.commitMutations(
 			'persist payment + HTLC mapping',
 			mutations,
 			RecoveryCriticality.SafetyCritical
 		);
+
+		if (final && !committed) {
+			this.htlcPaymentMap.delete(htlcKey);
+			this.payments.delete(hashHex);
+			this.paymentRetryContexts.delete(hashHex);
+			throw new Error(
+				'Could not persist final-channel keysend and its HTLC mapping'
+			);
+		}
 
 		const result = this.channelManager.addHtlc(
 			channelId,
@@ -19957,7 +25299,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			status: PaymentStatus.PENDING,
 			direction: PaymentDirection.OUTGOING,
 			createdAt: Date.now(),
-			...(metadata && { metadata: { ...metadata } })
+			...(metadata && {
+				metadata: { ...LightningNode.withoutPartKeys(metadata) }
+			})
 		};
 		// Dispatch gives the row a part's route and secrets, and settlement
 		// adds the preimage and invoice. The row has to fit a frame with any
@@ -20221,6 +25565,23 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		amountMsat: bigint,
 		paymentHash: Buffer
 	): void {
+		// #2187 Step 4b, v1.1 NIT-8: while a dispatch runs, a channel of the
+		// private splice profile's units are read once (receivedHtlcCarriesUnits).
+		const owner = this.profileUnits === undefined;
+		if (owner) this.profileUnits = new Map();
+		try {
+			this.dispatchIncomingHtlc(channelId, htlcId, amountMsat, paymentHash);
+		} finally {
+			if (owner) this.profileUnits = undefined;
+		}
+	}
+
+	private dispatchIncomingHtlc(
+		channelId: Buffer,
+		htlcId: bigint,
+		amountMsat: bigint,
+		paymentHash: Buffer
+	): void {
 		this.emitStructuredLog('htlc', 'received', {
 			channelId: channelId.toString('hex'),
 			htlcId: htlcId.toString(),
@@ -20228,7 +25589,38 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			paymentHash: paymentHash.toString('hex')
 		});
 		const channel = this.channelManager.getChannel(channelId);
-		if (!channel) return;
+		const final =
+			!channel && this.channelManager.finalReceivedHtlc(channelId, htlcId);
+		// #2187 Step 4b, section 2: a peer add of a channel of the private
+		// splice profile, with its onion, allocations and host record. One
+		// this side resolved, a version 1 add (whose fail-back the transport
+		// owns) and another hash are not dispatched.
+		const profile =
+			!channel && !final
+				? this.channelManager.assetPaymentsReceivedHtlc(channelId, htlcId)
+				: undefined;
+		if (!channel && !final && !profile) return;
+		if (
+			profile &&
+			(profile.resolved !== undefined ||
+				!profile.onion ||
+				!profile.paymentHash.equals(paymentHash))
+		)
+			return;
+		// #2187 Step 1, section 4: a final add delivered again after its
+		// forward was linked (a stop before the delivery's ack) is not
+		// dispatched a second time.
+		if ((final || profile) && this.findOutgoingLeg(channelId, htlcId)) return;
+		if (
+			(final || profile) &&
+			this.fulfillSettledReceivedHtlc(
+				channelId,
+				htlcId,
+				paymentHash,
+				profile?.cltvExpiry
+			)
+		)
+			return;
 
 		// BOLT 2 quiescence: "MUST NOT send an update message after stfu". An
 		// add that crossed our own stfu can reach COMMITTED while the channel is
@@ -20237,17 +25629,57 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// runs (the cap/rate-limit fails below included); it is re-driven when
 		// the manager reports quiescence over, with a per-block retry covering
 		// the exits that emit no event (disconnect, errored, force close).
-		if (channel.isQuiescing()) {
+		if (channel?.isQuiescing()) {
+			this.parkQuiescentHtlc(channelId, htlcId, amountMsat, paymentHash);
+			return;
+		}
+		// The full hold of an adopted zero-conf splice that can never confirm
+		// (issue #2248) takes no update of ours, a fail-back included: a
+		// disposition made now would be refused and then lost, with nothing to
+		// send it once the hold lifts. Parked as for quiescence, and re-driven
+		// by the per-block retry once the channel can settle again
+		// (drainParkedQuiescentHtlcs asks canSettleHtlcs): an HTLC admitted
+		// under a hold is then failed back by its stamp below, any other is
+		// dispatched as it always was. Nothing is forwarded or settled
+		// meanwhile.
+		if (channel?.isFundingConflictHeld()) {
 			this.parkQuiescentHtlc(channelId, htlcId, amountMsat, paymentHash);
 			return;
 		}
 
+		// Issue #2098, step 8: a part of an asset set this node committed to
+		// settle is fulfilled, whoever dispatches it, and never failed: the
+		// set's preimage may already have left with another part.
+		if (this.fulfillCommittedSetPart(channelId, htlcId, paymentHash)) return;
+		// #2187 Step 4b, section 7: after a start, a channel of the private
+		// splice profile dispatches its received HTLCs at its first
+		// reestablish, so a set is collected only while it can settle. The
+		// start pass's delivery is acked, undecided.
+		if (profile && this.profileAwaitingRestore.has(channelId.toString('hex')))
+			return;
+		// #2187 Step 5b1 (section 1): a profile inbound whose row holds the
+		// decision to fail is failed, and its host is not asked again.
+		if (profile && this.driveProfileForwardDecision(channelId, htlcId)) return;
+
+		// Issue #2098: the incoming leg of a forward whose end this node
+		// already decided is driven to that decision, whoever dispatches it.
+		const decided = channel?.getFullState().htlcs.get(`received-${htlcId}`);
+		if (decided && this.driveForwardDecision(channelId, decided)) return;
+		// An HTLC this node wrote it asks its host about before a stop (step
+		// 2's marker), and that a check here now fails back: the host may
+		// have answered before the stop, so it is told that the outgoing leg
+		// was never offered (failAskedForward).
+		const askedBefore =
+			auxiliaryForwards.enabled && this.forwardAskedOf(channelId, htlcId);
+
 		// Global HTLC limit check
 		if (this.getTotalInFlightHtlcCount() > this.maxTotalInFlightHtlcs) {
-			this.channelManager.failHtlc(
-				channelId,
-				htlcId,
-				createFailureMessage(Buffer.alloc(32), TEMPORARY_NODE_FAILURE)
+			this.failAskedForward(channelId, htlcId, paymentHash, askedBefore, () =>
+				this.channelManager.failHtlc(
+					channelId,
+					htlcId,
+					createFailureMessage(Buffer.alloc(32), TEMPORARY_NODE_FAILURE)
+				)
 			);
 			return;
 		}
@@ -20255,16 +25687,22 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// Per-peer rate limit check
 		const peerPubkey = this.channelManager.getPeerForChannel(channelId);
 		if (peerPubkey && !this.rateLimiter.tryConsume(peerPubkey)) {
-			this.channelManager.failHtlc(
-				channelId,
-				htlcId,
-				createFailureMessage(Buffer.alloc(32), TEMPORARY_NODE_FAILURE)
+			this.failAskedForward(channelId, htlcId, paymentHash, askedBefore, () =>
+				this.channelManager.failHtlc(
+					channelId,
+					htlcId,
+					createFailureMessage(Buffer.alloc(32), TEMPORARY_NODE_FAILURE)
+				)
 			);
 			return;
 		}
 
-		// Get the onion routing packet from the HTLC entry
-		const htlcEntry = channel.getFullState().htlcs.get(`received-${htlcId}`);
+		// Get the onion routing packet from the HTLC entry. A profile add's
+		// entry is built from its read, committed both ways (#2187 Step 4b,
+		// section 2).
+		const profileEntry =
+			profile && LightningNode.profileEntryOf(htlcId, profile);
+		const htlcEntry = final || decided || profileEntry;
 		if (!htlcEntry) return;
 
 		const onionBuf = htlcEntry.onionRoutingPacket;
@@ -20337,6 +25775,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 		// Store the shared secret for this HTLC (used for creating proper failure messages)
 		const htlcSecretKey = `${channelId.toString('hex')}:${htlcId}`;
+		const onionSecret: Buffer = processed.sharedSecret;
 		this.receivedHtlcSharedSecrets.set(htlcSecretKey, processed.sharedSecret);
 		// Journaled: a restore missing this secret cannot onion-encrypt a
 		// failure for the in-flight inbound HTLC (SafetyCritical linkage).
@@ -20396,6 +25835,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				? INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
 				: TEMPORARY_NODE_FAILURE;
 		} else if (
+			channel &&
 			(isRecencyUnproven(channel.getFullState()) ||
 				channel.getFullState().restoreRevokedRisk === true) &&
 			htlcEntry.addedWhileRestoreUnproven === true
@@ -20425,8 +25865,25 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			policyCode = finalHop
 				? INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
 				: TEMPORARY_CHANNEL_FAILURE;
+		} else if (htlcEntry.addedWhileFundingConflicted === true) {
+			// An adopted zero-conf splice that can never confirm (issue #2248):
+			// this HTLC stands on a funding no commitment can spend, so
+			// settling it trades a preimage for nothing and forwarding it pays
+			// real value out against it. One added under a hold, soft or full,
+			// is failed back even if the hold has lifted since, because the
+			// chain may hold it again. Under the full hold the dispatch is
+			// parked above, so nothing is forwarded or settled at all and this
+			// fail-back is decided once the hold lifts.
+			this.emitStructuredLog('htlc', 'refused_funding_conflict', {
+				channelId: channelId.toString('hex'),
+				htlcId: htlcId.toString(),
+				finalHop
+			});
+			policyCode = finalHop
+				? INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
+				: TEMPORARY_CHANNEL_FAILURE;
 		} else if (
-			channel.isFundingUnaccounted() &&
+			channel?.isFundingUnaccounted() &&
 			htlcEntry.addedWhileFundingUnaccounted === true
 		) {
 			// A channel whose funding the chain cannot account for takes no NEW
@@ -20450,11 +25907,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			policyCode = finalHop
 				? INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
 				: TEMPORARY_CHANNEL_FAILURE;
-		} else if (channel.receivedHtlcExceedsDustExposure(htlcId)) {
+		} else if (channel?.receivedHtlcExceedsDustExposure(htlcId)) {
 			policyCode = finalHop
 				? INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
 				: TEMPORARY_CHANNEL_FAILURE;
-		} else if (channel.receivedHtlcExpiredOnArrival(htlcId)) {
+		} else if (channel?.receivedHtlcExpiredOnArrival(htlcId)) {
 			// Admitted with a cltv_expiry at or below our tip (issue #1009):
 			// never settled or forwarded, failed back with the code the
 			// timeout scan uses for an inbound HTLC at its deadline. The
@@ -20472,7 +25929,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			policyCode = finalHop
 				? INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
 				: EXPIRY_TOO_SOON;
-		} else if (channel.receivedHtlcExceedsFunderFee(htlcId)) {
+		} else if (channel?.receivedHtlcExceedsFunderFee(htlcId)) {
 			// We fund the channel and this add was admitted inside the
 			// funder-fee band (issue #1020): by the sender's own arithmetic our
 			// commitment fee could not be met above our reserve once it was in,
@@ -20484,6 +25941,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				channelId: channelId.toString('hex'),
 				htlcId: htlcId.toString(),
 				finalHop
+			});
+			policyCode = finalHop
+				? INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
+				: TEMPORARY_CHANNEL_FAILURE;
+		} else if (htlcEntry.auxiliaryRefused === true) {
+			// Asset channels: the host's provider refused this HTLC when it
+			// was admitted (validateHtlc threw). The stamp is stored with the
+			// HTLC, so a replay after a restart answers the same: the HTLC is
+			// failed back, its units return to the peer, the channel stays.
+			this.emitStructuredLog('htlc', 'refused_by_asset_provider', {
+				channelId: channelId.toString('hex'),
+				htlcId: htlcId.toString(),
+				finalHop,
+				reason: 'the provider refused the HTLC at admission'
 			});
 			policyCode = finalHop
 				? INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
@@ -20507,27 +25978,219 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				? 'mid'
 				: undefined;
 			if (blindedRole) {
-				this.failBlindedIncomingHtlc(
-					channelId,
-					htlcId,
-					blindedRole,
-					processed.sharedSecret
+				this.failAskedForward(channelId, htlcId, paymentHash, askedBefore, () =>
+					this.failBlindedIncomingHtlc(
+						channelId,
+						htlcId,
+						blindedRole,
+						onionSecret
+					)
 				);
 				return;
 			}
 			this.cleanupHtlcSharedSecret(htlcSecretKey);
-			this.channelManager.failHtlc(
-				channelId,
-				htlcId,
-				createFailureMessage(
-					processed.sharedSecret,
-					policyCode,
-					policyCode === INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
-						? this.incorrectPaymentDetailsData(amountMsat)
-						: this.updateFlaggedFailureData(policyCode)
+			const code = policyCode;
+			this.failAskedForward(channelId, htlcId, paymentHash, askedBefore, () =>
+				this.channelManager.failHtlc(
+					channelId,
+					htlcId,
+					createFailureMessage(
+						onionSecret,
+						code,
+						code === INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
+							? this.incorrectPaymentDetailsData(amountMsat)
+							: this.updateFlaggedFailureData(code)
+					)
 				)
 			);
 			return;
+		}
+
+		// Asset channels. With a provider, the host is asked about every HTLC
+		// that ends here, whatever channel it arrived on (see
+		// IAuxiliaryChannelConfig.valueIncomingHtlc). Only the host knows that
+		// a hash belongs to an asset invoice, so a plain HTLC paying one is
+		// failed here and never reaches the invoice logic below. "Not the
+		// host's" leaves everything below exactly as it is without a provider,
+		// for an HTLC of an ordinary channel; a node without one asks nothing.
+		//
+		// An HTLC that arrived on an asset channel or carries asset units and
+		// is not for this node is failed back without asking anybody, and one
+		// that is for this node and the host does not know is failed back too:
+		// nothing of an asset channel takes the ordinary final-hop path, and
+		// none takes the forwarding path but the one below. With the switch
+		// for asset forwards on (issue #2098, steps 3 and 4), an HTLC that came
+		// in on an asset channel carrying units goes to handleForwardHtlc,
+		// which forwards it over an ordinary channel the onion names, or over
+		// another asset channel of the node, when the host's prepareForward
+		// values it; valueIncomingHtlc is never asked about it.
+		//
+		// An HTLC without units that the host values on an asset channel
+		// (an ordinary payment the peer's forwarding sent over that channel)
+		// goes on as an ordinary payment at that value: held, settled and
+		// claimed on the chain as on an ordinary channel, by the decision the
+		// node writes for it. One of a hash this node is paying is failed
+		// back without asking the host.
+		const carriesAssets = htlcEntry.auxiliaryAmount !== undefined;
+		const onAssetChannel =
+			channel?.getFullState().auxiliaryState !== undefined || !!profile;
+		const assetForward =
+			(channel || profile) && !finalHop && carriesAssets && onAssetChannel
+				? this.assetInForwardable(paymentHash, processed, htlcEntry, profile)
+				: undefined;
+		if (assetForward) {
+			this.handleForwardHtlc(
+				channelId,
+				htlcId,
+				paymentHash,
+				processed,
+				amountMsat,
+				htlcEntry.cltvExpiry,
+				htlcEntry.blindingPoint,
+				assetForward
+			);
+			return;
+		}
+		if (
+			(channel || profile) &&
+			this.auxiliaryChannels &&
+			(finalHop || carriesAssets || onAssetChannel)
+		) {
+			const ask = this.auxiliaryChannels.valueIncomingHtlc;
+			// A held HTLC was valued when it was accepted, and it is worth
+			// that for as long as it is held: when it is gone through again
+			// (a reestablish, a restart) the host is not asked a second time.
+			const parkedValue = this.heldHtlcs
+				.get(paymentHash.toString('hex'))
+				?.find((h) => h.htlcId === htlcId && h.channelId.equals(channelId))
+				?.amountMsat;
+			let refusal: string | undefined;
+			// A refusal's failure code where it is not the hop's default.
+			let refusalCode: number | undefined;
+			try {
+				if (!finalHop) {
+					throw new Error('an HTLC of an asset channel is never forwarded');
+				}
+				// #2187 Step 4b, v1.1 SHOULD-4: a peer add of the private splice
+				// profile carries allocations; one with none is failed back
+				// before the host is asked.
+				if (profile && profile.allocations.length === 0) {
+					refusalCode = TEMPORARY_CHANNEL_FAILURE;
+					throw new Error(PROFILE_RECEIVE_TEXTS.plain);
+				}
+				if (parkedValue !== undefined) {
+					amountMsat = parkedValue;
+				} else if (
+					onAssetChannel &&
+					!carriesAssets &&
+					this.isPayingHash(paymentHash)
+				) {
+					// A plain HTLC on an asset channel of a hash this node is
+					// paying is the last leg of a payment of its own (a
+					// rebalance, a circle), whatever the host would answer: such
+					// a payment never ends over an asset channel, where its
+					// bitcoin could not leave by Lightning.
+					throw new Error(
+						'an HTLC without units on an asset channel is never taken for a payment hash this node is paying'
+					);
+				} else if (ask) {
+					if (!peerPubkey) throw new Error('the channel has no peer');
+					const valued = LightningNode.auxiliaryIncomingValue(
+						ask({
+							// A channel of the private splice profile has no state
+							// to give; its allocations and record come from its
+							// round (#2187 Step 4b, section 2).
+							...(channel ? { state: channel.getFullState() } : {}),
+							peerPubkey,
+							channelId,
+							htlcId,
+							paymentHash,
+							wireAmountMsat: amountMsat,
+							...(carriesAssets
+								? { auxiliaryAmount: htlcEntry.auxiliaryAmount }
+								: {}),
+							customRecords: channel
+								? htlcEntry.customRecords ?? new Map()
+								: new Map(),
+							...(profile && {
+								allocations: profile.allocations.map(
+									(a): IAssetUpdateAmount => ({
+										assetId: a.assetId,
+										units: a.units
+									})
+								),
+								...(profile.hostRecord && {
+									hostRecord: Buffer.from(profile.hostRecord)
+								})
+							}),
+							hopPayload: processed.hopPayload,
+							isFinalHop: finalHop,
+							acceptedHtlcs: this.acceptedAuxiliaryHtlcs(
+								paymentHash,
+								channelId,
+								htlcId
+							),
+							invoice: this.invoices.get(paymentHash.toString('hex'))
+						}),
+						carriesAssets
+					);
+					if (valued === undefined && onAssetChannel) {
+						throw new Error(
+							'an HTLC of an asset channel is not one the host knows'
+						);
+					}
+					if (valued !== undefined) amountMsat = valued;
+				} else if (carriesAssets || onAssetChannel) {
+					throw new Error('asset payment valuation is unavailable');
+				}
+			} catch (err) {
+				refusal = err instanceof Error ? err.message : String(err);
+			}
+			if (refusal !== undefined) {
+				this.emitStructuredLog('htlc', 'refused_by_asset_provider', {
+					channelId: channelId.toString('hex'),
+					htlcId: htlcId.toString(),
+					finalHop,
+					reason: refusal
+				});
+				const role: 'intro' | 'mid' | undefined = processed.hopPayload
+					.blindingPoint
+					? 'intro'
+					: htlcEntry.blindingPoint
+					? 'mid'
+					: undefined;
+				if (role) {
+					this.failAskedForward(
+						channelId,
+						htlcId,
+						paymentHash,
+						askedBefore,
+						() =>
+							this.failBlindedIncomingHtlc(channelId, htlcId, role, onionSecret)
+					);
+					return;
+				}
+				this.cleanupHtlcSharedSecret(htlcSecretKey);
+				const code =
+					refusalCode ??
+					(finalHop
+						? INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
+						: TEMPORARY_CHANNEL_FAILURE);
+				this.failAskedForward(channelId, htlcId, paymentHash, askedBefore, () =>
+					this.channelManager.failHtlc(
+						channelId,
+						htlcId,
+						createFailureMessage(
+							onionSecret,
+							code,
+							code === INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
+								? this.incorrectPaymentDetailsData(amountMsat)
+								: this.updateFlaggedFailureData(code)
+						)
+					)
+				);
+				return;
+			}
 		}
 
 		// FFOR Variant D (section 9.5.1 "Settlement"): a hash in a live voucher
@@ -20559,7 +26222,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				paymentHash,
 				processed.hopPayload,
 				htlcEntry.cltvExpiry,
-				htlcEntry.blindingPoint
+				htlcEntry.blindingPoint,
+				carriesAssets
 			);
 		} else {
 			// Forward to next hop — pass incoming HTLC details for CLTV/fee enforcement.
@@ -20576,6 +26240,100 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				htlcEntry.blindingPoint
 			);
 		}
+	}
+
+	/**
+	 * What a host's answer makes an incoming HTLC worth, or undefined for
+	 * "not the host's" (see IAuxiliaryChannelConfig.valueIncomingHtlc).
+	 * Throws for anything that is neither, and for "not the host's" given to
+	 * an HTLC that carries asset units.
+	 */
+	private static auxiliaryIncomingValue(
+		answer: unknown,
+		carriesAssets: boolean
+	): bigint | undefined {
+		if (answer === undefined) {
+			if (carriesAssets) {
+				throw new Error('an HTLC that carries asset units was not valued');
+			}
+			return undefined;
+		}
+		if (typeof answer !== 'bigint' || answer <= 0n || answer > U64_MAX) {
+			throw new Error('invalid asset payment valuation');
+		}
+		return answer;
+	}
+
+	/**
+	 * The HTLCs already held for a payment hash and what each was credited,
+	 * for the host to value a further part against. Each is checked against
+	 * its channel again before it is counted.
+	 */
+	private acceptedAuxiliaryHtlcs(
+		paymentHash: Buffer,
+		currentChannelId: Buffer,
+		currentHtlcId: bigint
+	): Array<{ channelId: Buffer; htlcId: bigint; amountMsat: bigint }> {
+		const hashHex = paymentHash.toString('hex');
+		if (
+			this.payments.get(hashHex)?.status !== PaymentStatus.PENDING ||
+			this.heldResolutions.has(hashHex)
+		) {
+			return [];
+		}
+		const candidates = [
+			...(this.pendingMppPayments.get(hashHex)?.receivedParts ?? [])
+				.filter((part) => part.status === PaymentStatus.PENDING)
+				.map((part) => ({
+					channelId: part.channelId,
+					htlcId: part.htlcId,
+					amountMsat: part.htlcAmountMsat
+				})),
+			...(this.heldHtlcs.get(hashHex) ?? [])
+		];
+		const accepted = new Map<
+			string,
+			{ channelId: Buffer; htlcId: bigint; amountMsat: bigint }
+		>();
+		for (const part of candidates) {
+			if (
+				part.htlcId === currentHtlcId &&
+				part.channelId.equals(currentChannelId)
+			) {
+				continue;
+			}
+			const channel = this.channelManager.getChannel(part.channelId);
+			const entry = channel
+				?.getFullState()
+				.htlcs.get(`received-${part.htlcId}`);
+			// #2187 Step 4b, section 2 step 8: a part with no Channel counts
+			// while a channel of the private splice profile lists it
+			// unresolved under this hash.
+			const listed =
+				!channel &&
+				this.profileListsReceived(part.channelId, part.htlcId, paymentHash);
+			if (
+				(!listed &&
+					(!entry ||
+						entry.state !== HtlcState.COMMITTED ||
+						entry.direction !== HtlcDirection.RECEIVED ||
+						!entry.paymentHash.equals(paymentHash))) ||
+				part.amountMsat <= 0n
+			) {
+				continue;
+			}
+			const key = `${part.channelId.toString('hex')}:${part.htlcId}`;
+			const previous = accepted.get(key);
+			if (previous && previous.amountMsat !== part.amountMsat) {
+				throw new Error('Conflicting accepted invoice credit');
+			}
+			accepted.set(key, {
+				channelId: Buffer.from(part.channelId),
+				htlcId: part.htlcId,
+				amountMsat: part.amountMsat
+			});
+		}
+		return [...accepted.values()];
 	}
 
 	// ─────────── FFOR Variant D (docs/specs/ffor-offline-receive.md) ───────────
@@ -21375,7 +27133,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				channelId,
 				opts.destinationScript,
 				this.resolveForceCloseFeeRatePerVbyte(),
-				this.getBitcoinNetwork()
+				this.getBitcoinNetwork(),
+				this.resolveNoDeadlineFeeRatePerVbyte()
 			);
 			if (res.ok) return { preimagesKnown, witnesses, action: 'force-closed' };
 			return {
@@ -21455,7 +27214,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		expirySecs?: number
 	): ICreateInvoiceResult {
 		assertBolt1String(description, 'Invoice description');
-		if (expirySecs !== undefined && (!Number.isSafeInteger(expirySecs) || expirySecs < 60 || expirySecs > 86400)) throw new Error('expirySecs must be between 60 and 86400');
+		if (
+			expirySecs !== undefined &&
+			(!Number.isSafeInteger(expirySecs) ||
+				expirySecs < 60 ||
+				expirySecs > 86400)
+		)
+			throw new Error('expirySecs must be between 60 and 86400');
 		const channelId = Buffer.from(channelIdHex, 'hex');
 		const channel = this.channelManager.getChannel(channelId);
 		const record = channel?.getFforEpoch() ?? null;
@@ -21927,6 +27692,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			completedAt: Date.now(),
 			amountMsat: credit.amountMsat
 		};
+		delete completed.unresolved;
 		const mutations: RecoveryMutation[] = [];
 		const archived = this.fforArchivedVouchers.get(credit.id);
 		let creditedArchive: IFforVoucherArchive | undefined;
@@ -22109,6 +27875,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (channel.isQuiescing() || !channel.canSettleHtlcs()) return;
 		this.parkedQuiescentHtlcs.delete(channelIdHex);
 		for (const entry of list) {
+			// Resolved by another path while it was parked, with the restore
+			// repair deferred to the same reestablish or lift among them (issue
+			// #2248): a forward already out, or an HTLC already settled or
+			// failed. Dispatched again it would offer a second outgoing HTLC for
+			// one incoming, or forward one already failed back. Dropped from
+			// the park, as the repair skips the same.
+			const htlc = channel.getFullState().htlcs.get(`received-${entry.htlcId}`);
+			if (
+				!htlc ||
+				!receivedAddIrrevocablyCommitted(htlc) ||
+				this.findOutgoingLeg(channelId, entry.htlcId)
+			) {
+				continue;
+			}
 			this.handleIncomingHtlc(
 				channelId,
 				entry.htlcId,
@@ -22216,7 +27996,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		incomingCltvExpiry: number | undefined,
 		amountMsat: bigint,
 		hashHex: string,
-		htlcKey: string
+		htlcKey: string,
+		assetCredit = false
 	): Buffer | null {
 		const fail = (code: number): Buffer =>
 			sharedSecret
@@ -22287,7 +28068,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// admitJitSkim accepts it only up to the fee quoted on the declared
 		// total, counted across the whole HTLC set. With no allowance
 		// registered nothing below changes, which is every other invoice.
+		// An asset HTLC is credited what the host valued it at, and the host
+		// has judged that value against its own quote: rounding between units
+		// and millisatoshis can leave it just under the onion's amount.
 		if (
+			!assetCredit &&
 			hopPayload?.amountToForwardMsat !== undefined &&
 			amountMsat < hopPayload.amountToForwardMsat
 		) {
@@ -22322,7 +28107,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		paymentHash: Buffer,
 		hopPayload?: IHopPayload,
 		incomingCltvExpiry?: number,
-		incomingBlindingPoint?: Buffer
+		incomingBlindingPoint?: Buffer,
+		assetCredit = false
 	): void {
 		const hashHex = paymentHash.toString('hex');
 		const htlcSecretKey = `${channelId.toString('hex')}:${htlcId}`;
@@ -22339,7 +28125,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			incomingCltvExpiry,
 			amountMsat,
 			hashHex,
-			htlcSecretKey
+			htlcSecretKey,
+			assetCredit
 		);
 		if (safetyReason) {
 			this.cleanupHtlcSharedSecret(htlcSecretKey);
@@ -22409,14 +28196,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// keysend with the revealed preimage would then settle it again.
 			// A pruned settled keysend or pruned outgoing payment is refused
 			// for the same reason.
-			const outgoing = this.payments.get(hashHex);
 			if (
-				(outgoing && outgoing.direction === PaymentDirection.OUTGOING) ||
+				this.isPayingHash(paymentHash) ||
 				this.invoices.has(hashHex) ||
-				this.prunedKeysendHashes.has(hashHex) ||
-				this.prunedOutgoingHashes.has(hashHex) ||
-				this.paymentRetryContexts.has(hashHex) ||
-				this.getOutgoingHtlcs(paymentHash).htlcs.length > 0
+				this.prunedKeysendHashes.has(hashHex)
 			) {
 				this.emitStructuredLog('payment', 'keysend_hash_in_use', {
 					paymentHash: hashHex
@@ -22427,6 +28210,25 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 							INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS,
 							this.incorrectPaymentDetailsData(amountMsat)
 					  )
+					: Buffer.alloc(FAILURE_MESSAGE_LENGTH);
+				this.cleanupHtlcSharedSecret(htlcSecretKey);
+				this.channelManager.failHtlc(channelId, htlcId, reason);
+				return;
+			}
+			// #2187 Step 6c2 (1.3 with v1.1 SHOULD-1): over a channel of the
+			// private splice profile the settle check comes before the record;
+			// the overlay's keysend is as at base.
+			if (
+				this.profilePaymentsOn() &&
+				!this.channelManager.getChannel(channelId) &&
+				this.feeCoinsShortForSettle(channelId)
+			) {
+				this.emitStructuredLog('htlc', 'asset_settle_declined', {
+					paymentHash: hashHex,
+					reason: PROFILE_SPONSOR_TEXTS.settle
+				});
+				const reason = sharedSecret
+					? createFailureMessage(sharedSecret, TEMPORARY_NODE_FAILURE)
 					: Buffer.alloc(FAILURE_MESSAGE_LENGTH);
 				this.cleanupHtlcSharedSecret(htlcSecretKey);
 				this.channelManager.failHtlc(channelId, htlcId, reason);
@@ -22665,7 +28467,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// classifying or accumulating by the incoming amount would count HTLC
 		// overfunding as payment progress and could settle a set whose onion
 		// amounts never reached the declared total.
-		const partAmountMsat = hopPayload?.amountToForwardMsat ?? amountMsat;
+		// An asset HTLC counts for what the host valued it at.
+		const partAmountMsat = assetCredit
+			? amountMsat
+			: hopPayload?.amountToForwardMsat ?? amountMsat;
 
 		// The sender-declared multi-part total. BOLT 11 payment_data carries it
 		// in total_msat; a blinded final hop carries no payment_data at all and
@@ -22738,6 +28543,46 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				this.channelManager.failHtlc(channelId, htlcId, reason);
 				return;
 			}
+		}
+
+		// Asset channels: an HTLC that carries units and is a part of a set
+		// (its onion declares a total above what it was valued at, or another
+		// HTLC is already kept for the hash) is failed back and never
+		// collected, unless this node collects asset sets (issue #2098, step
+		// 8) and the part may join one. A plain part is never collected
+		// beside an asset part, either way round.
+		const setRefusal = this.assetSetPartRefusal(
+			channelId,
+			htlcId,
+			hashHex,
+			assetCredit,
+			partAmountMsat,
+			declaredTotalMsat,
+			isHold,
+			hopPayload,
+			incomingBlindingPoint
+		);
+		if (setRefusal !== undefined) {
+			this.emitStructuredLog('htlc', 'asset_multi_part_refused', {
+				paymentHash: hashHex,
+				channelId: channelId.toString('hex'),
+				htlcId: htlcId.toString(),
+				valuedMsat: partAmountMsat.toString(),
+				...(declaredTotalMsat !== undefined
+					? { declaredTotalMsat: declaredTotalMsat.toString() }
+					: {}),
+				...(setRefusal ? { reason: setRefusal } : {})
+			});
+			const reason = sharedSecret
+				? createFailureMessage(
+						sharedSecret,
+						INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS,
+						this.incorrectPaymentDetailsData(amountMsat)
+				  )
+				: Buffer.alloc(FAILURE_MESSAGE_LENGTH);
+			this.cleanupHtlcSharedSecret(htlcSecretKey);
+			this.channelManager.failHtlc(channelId, htlcId, reason);
+			return;
 		}
 
 		// Hold invoice: park the HTLC instead of settling. The preimage is revealed
@@ -22818,7 +28663,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				htlcId,
 				paymentHash,
 				amountMsat,
-				incomingCltvExpiry ?? 0
+				incomingCltvExpiry ?? 0,
+				assetCredit
 			);
 			return;
 		}
@@ -22826,7 +28672,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// MPP: a declared total above this part's amount marks a multi-part
 		// payment, whether declared via payment_data (BOLT 11) or
 		// total_amount_msat on a blinded final hop (BOLT 12).
-		if (declaredTotalMsat !== undefined && declaredTotalMsat > partAmountMsat) {
+		if (
+			declaredTotalMsat !== undefined &&
+			(declaredTotalMsat > partAmountMsat ||
+				// A valued part can reach the total alone while earlier parts of
+				// its set are held: it joins them.
+				(assetCredit && this.pendingMppPayments.has(hashHex)))
+		) {
 			this.handleMppPart(
 				channelId,
 				htlcId,
@@ -22837,6 +28689,25 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				preimage!,
 				declaredTotalMsat
 			);
+			return;
+		}
+
+		// Issue #2098, step 6: a host that asks for it takes an asset HTLC
+		// here only while the fee coins ready would pay to claim it on the
+		// chain with every other spend with a deadline.
+		if (this.feeCoinsShortForSettle(channelId)) {
+			this.emitStructuredLog('htlc', 'asset_settle_declined', {
+				paymentHash: hashHex,
+				// #2187 Step 6c2 (1.3): a channel of the profile has no Channel.
+				reason: this.channelManager.getChannel(channelId)
+					? 'the fee coins ready would not pay to claim it on the chain'
+					: PROFILE_SPONSOR_TEXTS.settle
+			});
+			const reason = sharedSecret
+				? createFailureMessage(sharedSecret, TEMPORARY_NODE_FAILURE)
+				: Buffer.alloc(FAILURE_MESSAGE_LENGTH);
+			this.cleanupHtlcSharedSecret(htlcSecretKey);
+			this.channelManager.failHtlc(channelId, htlcId, reason);
 			return;
 		}
 
@@ -22870,6 +28741,23 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			this.prunedOutgoingHashes.has(hashHex) ||
 			this.heldInvoiceHashes.has(hashHex) ||
 			this.heldHtlcs.has(hashHex)
+		);
+	}
+
+	/**
+	 * Whether this node is paying a payment hash: it holds an outgoing
+	 * record of it, of any status, in memory or pruned from it, a retry
+	 * context of it, or an HTLC of it that it offered on a channel. A
+	 * keysend on such a hash is refused, and so is a plain HTLC of it on
+	 * an asset channel.
+	 */
+	private isPayingHash(paymentHash: Buffer): boolean {
+		const hashHex = paymentHash.toString('hex');
+		return (
+			this.payments.get(hashHex)?.direction === PaymentDirection.OUTGOING ||
+			this.prunedOutgoingHashes.has(hashHex) ||
+			this.paymentRetryContexts.has(hashHex) ||
+			this.getOutgoingHtlcs(paymentHash).htlcs.length > 0
 		);
 	}
 
@@ -22933,6 +28821,35 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
+	 * Asset channels: the held set of a swap's invoice as the swap provider
+	 * reads it. A swap pays out bitcoin for the bitcoin it holds, and a set
+	 * with an HTLC that holds units is worth what a host said of them. Such
+	 * a set is never complete for a swap, so nothing is funded against it,
+	 * and it is failed back with the invoice like any set that fell short.
+	 */
+	private swapHeldSnapshot(paymentHash: Buffer): IHeldInvoiceSnapshot | null {
+		const snapshot = this.getHeldInvoiceSnapshot(paymentHash);
+		return snapshot?.complete && this.heldSetCarriesUnits(snapshot.parts)
+			? { ...snapshot, complete: false }
+			: snapshot;
+	}
+
+	/**
+	 * Asset channels: whether a part of a parked set is an HTLC that holds
+	 * units. Read from the channel, which is where the units of an HTLC are
+	 * kept, so nothing is stored beside the set to say it.
+	 */
+	private heldSetCarriesUnits(
+		held: ReadonlyArray<{ channelId: Buffer; htlcId: bigint }>
+	): boolean {
+		// #2187 Step 4b, section 5: the same answer for a Channel, and a
+		// channel of the private splice profile's from its info.
+		return held.some((h): boolean =>
+			this.receivedHtlcCarriesUnits(h.channelId, h.htlcId)
+		);
+	}
+
+	/**
 	 * Park a validated incoming HTLC for a hold invoice. It awaits release via
 	 * settleHeldHtlc / cancelHeldHtlc (or the CLTV sweeper). Emits 'htlc:held',
 	 * and 'hold:accepted' when the part actually joined the set.
@@ -22942,7 +28859,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		htlcId: bigint,
 		paymentHash: Buffer,
 		amountMsat: bigint,
-		cltvExpiry: number
+		cltvExpiry: number,
+		carriesUnits = false
 	): void {
 		const hashHex = paymentHash.toString('hex');
 		const list = this.heldHtlcs.get(hashHex) ?? [];
@@ -22954,7 +28872,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// on reestablish reports the same set twice, which a consumer treating
 		// the event as the OPEN -> ACCEPTED edge would read as a second payment.
 		if (joined) {
-			list.push({ channelId, htlcId, amountMsat, cltvExpiry });
+			list.push({
+				channelId,
+				htlcId,
+				amountMsat,
+				cltvExpiry,
+				...(carriesUnits ? { auxiliary: true as const } : {})
+			});
 			this.heldHtlcs.set(hashHex, list);
 			this.persistHeldHtlcs();
 			// Ahead of the log and 'htlc:held' below: a listener on either can
@@ -22970,7 +28894,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					state: 'ACCEPTED',
 					heldAmountMsat: parked.reduce((sum, h) => sum + h.amountMsat, 0n),
 					htlcCount: parked.length,
-					...this.heldSetExpiry(hashHex, parked)
+					...this.heldSetExpiry(hashHex, parked),
+					...(this.heldSetCarriesUnits(parked)
+						? { auxiliary: true as const }
+						: {})
 				};
 				this.emitHoldInvoiceEvent({ name: 'hold:accepted', event });
 			}
@@ -22991,7 +28918,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * settle/cancel is already dispatching for it, when a cancel already
 	 * failed part of the set back, or when the channel refused any parked
 	 * part. Refused parts stay parked and the settle is retried on reestablish
-	 * and on every block; true only once every part was fulfilled.
+	 * and on every block; true only once every part was fulfilled. On an
+	 * asset channel a part whose decision to settle the storage did not take
+	 * also answers false, with the settle still chosen and closed to a
+	 * cancel: the decision is written when the storage takes it, and the
+	 * claim on the chain is made by it alone.
 	 * Throws if the preimage cannot be persisted, before revealing it.
 	 */
 	settleHeldHtlc(paymentHash: Buffer, preimage?: Buffer): boolean {
@@ -23012,38 +28943,332 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (!hash.equals(paymentHash)) {
 			throw new Error('settleHeldHtlc: preimage does not match payment hash');
 		}
-
+		// #2187 Step 4b, section 6 with v1.1 MUST-3 and MUST-4: parts on a
+		// channel of the private splice profile. Step 0: a hash already
+		// COMPLETED goes to the fulfils. Step 1: each such channel takes its
+		// parts' fulfils now, or the parts stay held. Step 2: the COMPLETED
+		// record is their decision, written with the preimage. Read before
+		// the fee checks (#2187 Step 6c2, 1.4).
+		const keyOf = (h: { channelId: Buffer; htlcId: bigint }): string =>
+			`${h.channelId.toString('hex')}:${h.htlcId}`;
+		const profileKeys = new Set(
+			held.filter((h): boolean => this.profileChannel(h.channelId)).map(keyOf)
+		);
+		const record = this.payments.get(hashHex);
+		const completedHash =
+			profileKeys.size > 0 && record?.status === PaymentStatus.COMPLETED;
+		// #2187 Step 6c2 (1.4 with v1.1 NIT-2): the parts of the profile are
+		// counted together, 2 each, unless their hash is decided; the parts
+		// stay held and the settle may be asked again.
+		const firstProfile = held.find((h): boolean => profileKeys.has(keyOf(h)));
+		// #2187 Step 6c4 (5.3): one entry a held part of the profile.
+		const profileParts = held
+			.filter((h): boolean => profileKeys.has(keyOf(h)))
+			.map((h): Buffer => h.channelId);
+		// #2187 Step 7 (section 3.3 with v1.1 MUST-3): on a closing channel
+		// the claim is the payment's only way in, so its coins are checked
+		// whatever requireFeeCoinsToSettle says. A read that throws counts as
+		// closing, which refuses rather than settles.
+		const closingPart = (): boolean =>
+			held.some((h): boolean => {
+				if (!profileKeys.has(keyOf(h))) return false;
+				try {
+					return (
+						this.channelManager.assetPaymentsReceivedHtlc(h.channelId, h.htlcId)
+							?.onChain === true
+					);
+				} catch {
+					return true;
+				}
+			});
+		if (
+			firstProfile &&
+			!completedHash &&
+			(this.feeCoinsShortForSettle(
+				firstProfile.channelId,
+				2 * profileKeys.size,
+				profileParts
+			) ||
+				(closingPart() &&
+					this.profileSponsorShort(2 * profileKeys.size, profileParts) !==
+						undefined))
+		)
+			throw new FixedOutputFeeError(
+				'FEE_COINS_SHORT',
+				'wait',
+				PROFILE_SPONSOR_TEXTS.held
+			);
+		// Issue #2098, step 6: a host that asks for it settles asset parts only
+		// while the fee coins ready would pay to claim them on the chain; the
+		// parts stay held and the settle may be asked again.
+		if (
+			held.some(
+				(part): boolean =>
+					!profileKeys.has(keyOf(part)) &&
+					this.feeCoinsShortForSettle(part.channelId)
+			)
+		) {
+			throw new FixedOutputFeeError(
+				'FEE_COINS_SHORT',
+				'wait',
+				'settleHeldHtlc: the fee coins ready would not pay to claim the asset HTLCs on the chain; the parts stay held'
+			);
+		}
+		let decision: IPaymentInfo | undefined;
+		let markedInvoice: IInvoiceInfo | undefined;
+		if (profileKeys.size > 0 && !completedHash) {
+			const byChannel = new Map<
+				string,
+				{ channelId: Buffer; parts: { htlcId: bigint; paymentHash: Buffer }[] }
+			>();
+			for (const h of held) {
+				const hex = h.channelId.toString('hex');
+				if (!profileKeys.has(`${hex}:${h.htlcId}`)) continue;
+				const group = byChannel.get(hex) ?? {
+					channelId: h.channelId,
+					parts: []
+				};
+				group.parts.push({ htlcId: h.htlcId, paymentHash });
+				byChannel.set(hex, group);
+			}
+			// #2187 Step 7 (section 3.2): a part on a closing channel settles
+			// by decision, its fulfil written and claimed on the chain (6a).
+			for (const { channelId, parts } of byChannel.values())
+				if (this.profileFulfilRefusal(channelId, parts, true))
+					throw new Error(PROFILE_RECEIVE_TEXTS.notNow);
+			if (record) {
+				const bound = this.heldResolutions.get(hashHex);
+				const units =
+					bound?.auxiliary === true || this.heldSetCarriesUnits(held);
+				const settled = [...(bound?.resolved ?? []), ...held];
+				const settledMsat = settled.reduce(
+					(sum, h): bigint => sum + h.amountMsat,
+					0n
+				);
+				decision = {
+					...record,
+					status: PaymentStatus.COMPLETED,
+					preimage: pre,
+					completedAt: Date.now(),
+					settledHtlcs: [
+						...new Set([
+							...settled.flatMap((h): string[] =>
+								h.channelId && h.htlcId !== undefined
+									? [`${h.channelId.toString('hex')}:${h.htlcId}`]
+									: []
+							)
+						])
+					],
+					...(units ? { auxiliary: true as const } : {})
+				};
+				delete decision.unresolved;
+				if (decision.amountMsat === 0n) decision.amountMsat = settledMsat;
+				recordReceivedMsat(decision, settledMsat);
+				const invoice = this.invoices.get(hashHex);
+				if (units && invoice && invoice.auxiliary !== true)
+					markedInvoice = { ...invoice, auxiliary: true };
+			}
+		}
 		// Persist the preimage and deliver it to the chain monitors before
 		// fulfilling, so a force-close mid-settle can still claim on-chain.
 		if (
+			!completedHash &&
 			!this.commitMutations(
 				'savePreimage',
-				[{ type: 'payment_preimage', paymentHash: hashHex, preimage: pre }],
+				[
+					{ type: 'payment_preimage', paymentHash: hashHex, preimage: pre },
+					...(markedInvoice
+						? [
+								{
+									type: 'invoice_state' as const,
+									paymentHash: hashHex,
+									invoice: markedInvoice
+								}
+						  ]
+						: []),
+					...(decision
+						? [
+								{
+									type: 'payment_state' as const,
+									paymentHash: hashHex,
+									payment: decision
+								}
+						  ]
+						: [])
+				],
 				RecoveryCriticality.SafetyCritical
 			)
 		) {
 			throw new Error('settleHeldHtlc: failed to persist preimage');
 		}
+		// Memory takes the decision at once (v1.1 MUST-4).
+		if (record && decision) {
+			Object.assign(record, decision);
+			delete record.unresolved;
+			if (markedInvoice) this.invoices.get(hashHex)!.auxiliary = true;
+		}
+		// #2187 Step 6c2 (1.6): the decision is counted; the coins kept now.
+		if (firstProfile && !completedHash) {
+			for (const h of held)
+				if (profileKeys.has(keyOf(h))) this.sponsorTaken(h.channelId, 2);
+			this.renewSponsorCoins(firstProfile.channelId);
+		}
 		// Persistence callbacks can resolve the hold on this same stack. Do
 		// not reveal the preimage or report settlement for a set they removed.
 		if (this.heldHtlcs.get(hashHex) !== held) return false;
 		this.preimages.set(hashHex, pre);
+
+		// A set with a part without units on an asset channel: the decision
+		// to settle each of its parts on asset channels is written ahead of
+		// any fulfil, all or none. One that cannot be written stops the
+		// settle with nothing revealed; the set stays parked, bound to its
+		// settle, which is asked again (retryHeldResolutions).
+		if (!this.writeHeldSetDecisions(hashHex, held, pre)) {
+			const bound = this.heldResolutions.get(hashHex);
+			this.heldResolutions.set(hashHex, {
+				outcome: 'settle',
+				resolved: bound?.resolved ?? [],
+				...(bound?.auxiliary === true ? { auxiliary: true as const } : {})
+			});
+			this.persistHeldHtlcs();
+			this.emitStructuredLog('htlc', 'held_settle_refused', {
+				paymentHash: hashHex,
+				htlcCount: held.length
+			});
+			return false;
+		}
+
 		this.channelManager.recordPreimage(paymentHash, pre);
 
-		this.resolvingHeldHtlcs.add(hashHex);
+		// Read before the set is marked resolving: a channel of the private
+		// splice profile answers from its info, and a read that throws must
+		// leave nothing marked, so the settle is asked again (#2187 Step 4b,
+		// section 6).
 		const prior = this.heldResolutions.get(hashHex);
+		const carriesUnits =
+			prior?.auxiliary === true || this.heldSetCarriesUnits(held);
+		this.resolvingHeldHtlcs.add(hashHex);
 		const refused: typeof held = [];
+		let takenOnChain = 0;
+		// Asset channels: a part the asset provider refused, and whether the
+		// set is paid in asset units.
+		let providerRefused = false;
+		// Asset channels: a part whose decision to settle could not be
+		// written. The settle stays bound, and the decision is written when
+		// the set is driven again (retryHeldResolutions).
+		let decisionUnwritten = false;
 		try {
 			// Bound before the first fulfil leaves: a block handled on this stack,
 			// or a restart after it, must not fail back a part still to come.
 			this.heldResolutions.set(hashHex, {
 				outcome: 'settle',
-				resolved: prior?.resolved ?? []
+				resolved: prior?.resolved ?? [],
+				...(carriesUnits ? { auxiliary: true as const } : {})
 			});
 			this.persistHeldHtlcs();
 			for (const h of held) {
 				const key = `${h.channelId.toString('hex')}:${h.htlcId}`;
-				if (!this.channelManager.fulfillHtlc(h.channelId, h.htlcId, pre).ok) {
+				// Asset channels: no fulfil is made for an HTLC that has expired
+				// (the rule of ChannelManager.retryAuxiliaryOwed). The preimage
+				// is not revealed for an HTLC the peer can already take back
+				// on chain.
+				const profilePart = profileKeys.has(key);
+				if (
+					this.currentBlockHeight > 0 &&
+					h.cltvExpiry > 0 &&
+					h.cltvExpiry <= this.currentBlockHeight &&
+					(profilePart ||
+						this.channelManager.getChannel(h.channelId)?.getFullState()
+							.auxiliaryState !== undefined)
+				) {
+					refused.push(h);
+					continue;
+				}
+				// #2187 Step 4b, section 6 step 3 with v1.1 MUST-3: a profile
+				// part's fulfil goes to the outbox. Refused or thrown, the
+				// record is its decision and the block's re-drive admits it,
+				// so it counts as resolved.
+				if (profilePart) {
+					let admitted: ChannelResult;
+					try {
+						admitted = this.channelManager.fulfillHtlc(
+							h.channelId,
+							h.htlcId,
+							pre
+						);
+					} catch (err) {
+						admitted = {
+							ok: false,
+							actions: [],
+							error: err instanceof Error ? err.message : String(err)
+						};
+					}
+					if (admitted.ok) this.cleanupHtlcSharedSecret(key);
+					else
+						this.emitStructuredLog('htlc', 'asset_fulfill_not_admitted', {
+							paymentHash: hashHex,
+							channelId: h.channelId.toString('hex'),
+							htlcId: h.htlcId.toString(),
+							error: admitted.error ?? 'refused'
+						});
+					continue;
+				}
+
+				if (this.channelManager.auxiliaryChannelOnChain(h.channelId)) {
+					// On chain no fulfil can be made, and a hold follows the
+					// clock it follows in an open channel: a settle is taken
+					// while the expiry is more than the cancel margin away, so
+					// that the claim has the blocks it needs. Taken, the
+					// decision written down here, for this HTLC, is what the
+					// claim is made by, and the part stays parked until the
+					// chain has ended it. Refused, nothing is written and
+					// nothing is published.
+					if (
+						h.cltvExpiry - this.currentBlockHeight >
+						HELD_HTLC_EXPIRY_MARGIN
+					) {
+						const written = this.writeHeldSettleDecision(h, pre);
+						if (written === 'written') takenOnChain++;
+						else if (written === 'unwritten') decisionUnwritten = true;
+					}
+					refused.push(h);
+					continue;
+				}
+				// A channel without units that is on the chain takes no fulfil
+				// either: the preimage, given to its monitor above, is what the
+				// claim there is made by. Taken outside the cancel margin, as on
+				// an asset channel, when the part has an output to claim; the
+				// part stays parked until the chain has ended it
+				// (endAssetHoldsEndedOnChain).
+				if (this.channelManager.plainChannelOnChain(h.channelId)) {
+					if (
+						h.cltvExpiry - this.currentBlockHeight > HELD_HTLC_EXPIRY_MARGIN &&
+						this.channelManager.receivedHtlcClaimable(h.channelId, h.htlcId)
+					) {
+						takenOnChain++;
+					}
+					refused.push(h);
+					continue;
+				}
+
+				const result = this.channelManager.fulfillHtlc(
+					h.channelId,
+					h.htlcId,
+					pre
+				);
+				if (!result.ok) {
+					if (result.code === ChannelErrorCode.ASSET_PROVIDER_REFUSED) {
+						providerRefused = true;
+					}
+					// Asset channels: the settle of a hold is the host's
+					// decision whether or not the fulfil can leave now (a peer
+					// that is away, a provider that refuses for the moment).
+					// It is written down for the HTLC, and a claim on the
+					// chain is made by it should the channel close before the
+					// fulfil is made. A fulfil that leaves writes its own.
+					if (this.writeHeldSettleDecision(h, pre) === 'unwritten') {
+						decisionUnwritten = true;
+					}
 					refused.push(h);
 					continue;
 				}
@@ -23055,13 +29280,41 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		} finally {
 			this.resolvingHeldHtlcs.delete(hashHex);
 		}
+		// A decision written for a channel on chain: its monitor is told now
+		// that a claim can be made.
+		if (takenOnChain > 0) this.channelManager.recordPreimage(paymentHash, pre);
 		// Nothing reached the payer (a channel awaiting reestablish refuses every
 		// fulfil, for one). Report the refusal and leave the set parked rather
 		// than closing the invoice SETTLED over HTLCs the payer still holds. The
 		// preimage stays recorded: the monitors need it to claim on-chain if the
 		// channel closes before a retry lands.
 		if (refused.length === held.length) {
-			if (!prior) {
+			// Asset channels: a settle the asset provider refused stays
+			// chosen. The preimage is stored and the channel owes the
+			// fulfil, which the node asks for again from its periodic work
+			// and at each block, so the set is not open to a cancel.
+			// On chain the answer and the record are the same thing. Every
+			// part had its settle taken: the answer is yes, and the set
+			// stays parked, bound to its settle, until the chain has ended
+			// it (endAssetHoldsEndedOnChain).
+			if (takenOnChain === held.length) {
+				this.emitStructuredLog('htlc', 'held_settle_taken_on_chain', {
+					paymentHash: hashHex,
+					htlcCount: held.length
+				});
+				return true;
+			}
+			// A set paid in units stays bound to its settle exactly when a
+			// decision to settle is written for one of its HTLCs, or is to be
+			// written once the storage takes it: a refusal that wrote none
+			// and owes none (an HTLC past its expiry, a channel on chain
+			// inside the cancel margin) leaves the set open to a cancel.
+			const decided = held.some(
+				(h) =>
+					this.channelManager.auxiliaryHtlcDecision(h.channelId, h.htlcId)
+						?.outcome === 'settle'
+			);
+			if (!prior && !providerRefused && !decided && !decisionUnwritten) {
 				this.heldResolutions.delete(hashHex);
 				this.persistHeldHtlcs();
 			}
@@ -23072,7 +29325,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			return false;
 		}
 		const settledSet = this.advanceHeldResolution(hashHex, held, refused, {
-			outcome: 'settle'
+			outcome: 'settle',
+			...(carriesUnits ? { auxiliary: true as const } : {})
 		});
 		if (!settledSet) return false;
 		const settledMsat = settledSet.reduce((sum, h) => sum + h.amountMsat, 0n);
@@ -23080,14 +29334,37 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const payment = this.payments.get(hashHex);
 		if (payment) {
 			payment.status = PaymentStatus.COMPLETED;
+			delete payment.unresolved;
 			payment.preimage = pre;
 			payment.completedAt = Date.now();
-			payment.settledHtlcs = held.map(
-				(h) => `${h.channelId.toString('hex')}:${h.htlcId}`
-			);
+			// Every part the set settled: in this round, in one the channels
+			// took in part, or claimed on the chain while the others waited.
+			payment.settledHtlcs = [
+				...new Set([
+					...settledSet.flatMap((h) =>
+						h.channelId && h.htlcId !== undefined
+							? [`${h.channelId.toString('hex')}:${h.htlcId}`]
+							: []
+					),
+					...held.map((h) => `${h.channelId.toString('hex')}:${h.htlcId}`)
+				])
+			];
 			// 0n is an any-amount invoice that had no payment until now.
 			if (payment.amountMsat === 0n) payment.amountMsat = settledMsat;
 			recordReceivedMsat(payment, settledMsat);
+			if (carriesUnits) {
+				// Asset channels: the records of what asset HTLCs paid say so.
+				payment.auxiliary = true;
+				const invoice = this.invoices.get(hashHex);
+				if (invoice && invoice.auxiliary !== true) {
+					invoice.auxiliary = true;
+					this.commitMutations(
+						'markAuxiliaryInvoice',
+						[{ type: 'invoice_state', paymentHash: hashHex, invoice }],
+						RecoveryCriticality.Important
+					);
+				}
+			}
 			this.safeStorage(
 				() => this.persistPayment(paymentHash),
 				'persistPayment'
@@ -23104,10 +29381,69 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			state: 'SETTLED',
 			heldAmountMsat: settledMsat,
 			htlcCount: settledSet.length,
-			...this.heldSetExpiry(hashHex, settledSet)
+			...this.heldSetExpiry(hashHex, settledSet),
+			...(carriesUnits ? { auxiliary: true as const } : {})
 		};
 		this.emitHoldInvoiceEvent({ name: 'hold:settled', event });
 		return true;
+	}
+
+	/**
+	 * Asset channels: for a held set with a part without units on an asset
+	 * channel, write the decision to settle each of its parts on asset
+	 * channels that its settle decides (writeSettleDecisions): all or none,
+	 * in one transition, ahead of any fulfil of the set. A part past its
+	 * expiry is left out, and so is one on a channel on chain inside the
+	 * cancel margin, as the settle decides nothing for them. True when
+	 * every decision is written, and for every other set, which is not
+	 * looked at: a set with units, or one wholly on ordinary channels.
+	 */
+	private writeHeldSetDecisions(
+		hashHex: string,
+		held: ReadonlyArray<{
+			channelId: Buffer;
+			htlcId: bigint;
+			cltvExpiry: number;
+		}>,
+		preimage: Buffer
+	): boolean {
+		const onAssetChannels = held.filter(
+			(h) =>
+				this.channelManager.getChannel(h.channelId)?.getFullState()
+					.auxiliaryState !== undefined
+		);
+		if (
+			!onAssetChannels.some(
+				(h) => !this.receivedHtlcCarriesUnits(h.channelId, h.htlcId)
+			)
+		) {
+			return true;
+		}
+		const decided = onAssetChannels.filter((h) => {
+			if (
+				this.currentBlockHeight > 0 &&
+				h.cltvExpiry > 0 &&
+				h.cltvExpiry <= this.currentBlockHeight
+			) {
+				return false;
+			}
+			return (
+				!this.channelManager.auxiliaryChannelOnChain(h.channelId) ||
+				h.cltvExpiry - this.currentBlockHeight > HELD_HTLC_EXPIRY_MARGIN
+			);
+		});
+		const written = this.writeSettleDecisions(
+			'write the decisions of a held set',
+			decided,
+			preimage
+		);
+		if (!written) {
+			this.emitStructuredLog('htlc', 'held_set_decisions_unwritten', {
+				paymentHash: hashHex,
+				parts: String(decided.length)
+			});
+		}
+		return written;
 	}
 
 	/**
@@ -23126,15 +29462,26 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			cltvExpiry: number;
 		}>,
 		refused: typeof held,
-		chosen:
+		chosen: (
 			| { outcome: 'settle' }
 			| { outcome: 'cancel'; failureCode: number; reason: HoldCancelReason }
-	): Array<{ amountMsat: bigint; cltvExpiry: number }> | null {
+		) & { auxiliary?: true }
+	): Array<{
+		amountMsat: bigint;
+		cltvExpiry: number;
+		channelId?: Buffer;
+		htlcId?: bigint;
+	}> | null {
 		const resolved = [
 			...(this.heldResolutions.get(hashHex)?.resolved ?? []),
 			...held
 				.filter((h) => !refused.includes(h))
-				.map((h) => ({ amountMsat: h.amountMsat, cltvExpiry: h.cltvExpiry }))
+				.map((h) => ({
+					amountMsat: h.amountMsat,
+					cltvExpiry: h.cltvExpiry,
+					channelId: h.channelId,
+					htlcId: h.htlcId
+				}))
 		];
 		if (refused.length === 0) {
 			this.heldHtlcs.delete(hashHex);
@@ -23164,6 +29511,63 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			if (channelId && !held.some((h) => h.channelId.equals(channelId))) {
 				continue;
 			}
+			// Parts that carry units keep their settle or cancel bound. While
+			// each of their channels waits for its peer, is on chain or is
+			// gone, a new block has nothing to drive again but a decision the
+			// storage did not take (above): the reestablish drives it, by its
+			// channel, and the chain ends what is on chain. A part without
+			// units whose asset channel is on chain has nothing to drive again
+			// either: the chain ends it, as it ends a part with units
+			// (endAssetHoldsEndedOnChain).
+			// Asset channels: a decision the storage did not take is written
+			// again here, for a part whose channel cannot carry its removal
+			// now. A settle's, from the stored preimage, while the part is
+			// outside the cancel margin: the claim on the chain, and the close
+			// for it, are made by that decision alone. A cancel's, on chain:
+			// the part ends with it.
+			if (resolution.outcome === 'settle') {
+				this.writeOwedHeldSettleDecisions(hashHex, held);
+			}
+			const cancelUnwritten =
+				resolution.outcome === 'cancel' &&
+				held.some(
+					(h) =>
+						this.channelManager.auxiliaryChannelOnChain(h.channelId) &&
+						this.channelManager.auxiliaryHtlcDecision(h.channelId, h.htlcId) ===
+							undefined
+				);
+			if (
+				!channelId &&
+				!cancelUnwritten &&
+				held.length > 0 &&
+				held.every((h) => {
+					if (h.auxiliary !== true) {
+						return (
+							this.channelManager.auxiliaryChannelOnChain(h.channelId) ||
+							this.channelManager.plainChannelOnChain(h.channelId)
+						);
+					}
+					const channel = this.channelManager.getChannel(h.channelId);
+					// #2187 Step 4b, v1.1 MUST-3: a part on a channel of the
+					// private splice profile waits for no reestablish. A read
+					// that throws is not a wait: the retry below is contained,
+					// and the rest of the block's work goes on (the diff
+					// review's NOTE-1).
+					let gone = false;
+					try {
+						gone = !channel && !this.profileChannel(h.channelId);
+					} catch {
+						gone = false;
+					}
+					return (
+						gone ||
+						channel?.getState() === ChannelState.AWAITING_REESTABLISH ||
+						this.channelManager.auxiliaryChannelOnChain(h.channelId)
+					);
+				})
+			) {
+				continue;
+			}
 			const paymentHash = Buffer.from(hashHex, 'hex');
 			// Contained: on reestablish a throw would skip the commitment that
 			// carries this retry's own fulfil or fail.
@@ -23191,7 +29595,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		this.emit('invoice:settled', {
 			paymentHash,
 			bolt11: invoice.bolt11,
-			amountMsat: payment.amountMsat
+			amountMsat: payment.amountMsat,
+			...(payment.auxiliary === true ? { auxiliary: true as const } : {})
 		});
 		this.emitStructuredLog('payment', 'invoice_settled', {
 			paymentHash: paymentHash.toString('hex'),
@@ -23208,7 +29613,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * failure code and reason, on reestablish and on every block; true only
 	 * once every part was failed back. A cancel refused for every part is
 	 * retried only with `bindWhenRefused`; otherwise nothing reached the
-	 * payer and the caller may still settle instead.
+	 * payer and the caller may still settle instead. On an asset channel, a
+	 * part the asset provider refused binds the cancel all the same: the
+	 * node asks again from its periodic work and at each block.
 	 */
 	cancelHeldHtlc(
 		paymentHash: Buffer,
@@ -23225,24 +29632,91 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (this.resolvingHeldHtlcs.has(hashHex)) return false;
 		const chosen = this.heldResolutions.get(hashHex);
 		if (chosen?.outcome === 'settle') return false;
+		// #2187 Step 4b, v1.1 MUST-3: a hash already COMPLETED is not
+		// cancelled, whoever asks; the settle is driven again at each block.
+		if (this.profileHoldDecided(hashHex)) return false;
+		// Asset channels: a part whose settle is decided binds the set to its
+		// settle, also where the record of the chosen outcome was lost. A
+		// cancel already chosen over one (given up by a build before this
+		// one) takes that decision back first, as a give-up now does.
+		const settleStands = (h: { channelId: Buffer; htlcId: bigint }): boolean =>
+			this.channelManager.auxiliaryHtlcDecision(h.channelId, h.htlcId)
+				?.outcome === 'settle';
+		if (!chosen && held.some(settleStands)) return false;
 		if (chosen) {
 			failureCode = chosen.failureCode;
 			cancelReason = chosen.reason;
+			for (const h of held) {
+				if (
+					settleStands(h) &&
+					!this.channelManager.auxiliaryChannelOnChain(h.channelId)
+				) {
+					this.channelManager.retractAuxiliarySettleDecision(
+						h.channelId,
+						h.htlcId
+					);
+				}
+			}
 		}
 
+		// Asset channels: read before a fail leaves, as the settle reads it,
+		// and before the set is marked resolving, so a read that throws
+		// leaves nothing marked (#2187 Step 4b, section 9).
+		const carriesUnits =
+			chosen?.auxiliary === true || this.heldSetCarriesUnits(held);
 		this.resolvingHeldHtlcs.add(hashHex);
 		const refused: typeof held = [];
+		let providerRefused = false;
 		try {
 			// Bound before the first fail leaves, as in settleHeldHtlc.
 			this.heldResolutions.set(hashHex, {
 				outcome: 'cancel',
 				failureCode,
 				reason: cancelReason,
-				resolved: chosen?.resolved ?? []
+				resolved: chosen?.resolved ?? [],
+				...(carriesUnits ? { auxiliary: true as const } : {})
 			});
 			this.persistHeldHtlcs();
 			for (const h of held) {
 				const key = `${h.channelId.toString('hex')}:${h.htlcId}`;
+				// Asset channels: a channel that is on chain takes no fail
+				// back. The decision is written down for the HTLC, by which it
+				// is never claimed, and the part ends here; the payer takes
+				// its output back on the chain at the expiry. A part whose
+				// settle stands is not cancelled.
+				if (this.channelManager.auxiliaryChannelOnChain(h.channelId)) {
+					if (
+						!this.channelManager.recordAuxiliaryHtlcDecision(
+							h.channelId,
+							h.htlcId,
+							'fail'
+						)
+					) {
+						refused.push(h);
+						continue;
+					}
+					this.cleanupHtlcSharedSecret(key);
+					continue;
+				}
+				// A channel without units that is on the chain takes no fail
+				// back either. Nothing is written for it: the payer takes its
+				// HTLC back on the chain at the expiry, or a claim with the
+				// preimage given before takes it, and the part stays parked
+				// until the chain has ended it (endAssetHoldsEndedOnChain).
+				if (this.channelManager.plainChannelOnChain(h.channelId)) {
+					refused.push(h);
+					continue;
+				}
+				// Asset channels: a part whose settle stands is not cancelled
+				// here either, and no fail is tried for it (Channel.failHtlc
+				// refuses it).
+				if (
+					this.channelManager.auxiliaryHtlcDecision(h.channelId, h.htlcId)
+						?.outcome === 'settle'
+				) {
+					refused.push(h);
+					continue;
+				}
 				const ss = this.receivedHtlcSharedSecrets.get(key);
 				// This path defaults to incorrect_or_unknown_payment_details, and the
 				// CLTV sweeper cancels through it with that default, so it needs the
@@ -23256,7 +29730,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 								: undefined
 					  )
 					: Buffer.alloc(FAILURE_MESSAGE_LENGTH);
-				if (!this.channelManager.failHtlc(h.channelId, h.htlcId, reason).ok) {
+				const result = this.channelManager.failHtlc(
+					h.channelId,
+					h.htlcId,
+					reason
+				);
+				if (!result.ok) {
+					if (result.code === ChannelErrorCode.ASSET_PROVIDER_REFUSED) {
+						providerRefused = true;
+					}
 					refused.push(h);
 					continue;
 				}
@@ -23272,7 +29754,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// fail, for one). Report the refusal and leave the set parked rather than
 		// closing the invoice CANCELLED over HTLCs the payer still holds.
 		if (refused.length === held.length) {
-			if (!chosen && !bindWhenRefused) {
+			// Asset channels: a cancel the asset provider refused stays
+			// chosen, as a settle does, and is asked for again.
+			if (!chosen && !bindWhenRefused && !providerRefused) {
 				this.heldResolutions.delete(hashHex);
 				this.persistHeldHtlcs();
 			}
@@ -23286,7 +29770,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const failedSet = this.advanceHeldResolution(hashHex, held, refused, {
 			outcome: 'cancel',
 			failureCode,
-			reason: cancelReason
+			reason: cancelReason,
+			...(carriesUnits ? { auxiliary: true as const } : {})
 		});
 		if (!failedSet) return false;
 
@@ -23295,7 +29780,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			cancelReason,
 			failedSet.length,
 			failedSet.reduce((sum, h) => sum + h.amountMsat, 0n),
-			failedSet
+			failedSet,
+			carriesUnits
 		);
 		this.emitStructuredLog('htlc', 'held_cancelled', {
 			paymentHash: hashHex,
@@ -23314,7 +29800,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		reason: HoldCancelReason,
 		htlcsFailed: number,
 		heldAmountMsat: bigint,
-		failedSet: ReadonlyArray<{ cltvExpiry: number }> = []
+		failedSet: ReadonlyArray<{ cltvExpiry: number }> = [],
+		carriesUnits = false
 	): void {
 		// Read before the invoice's delta record is touched: the event names
 		// the set the cancel acted on, expiry included.
@@ -23338,7 +29825,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (
 			payment &&
 			payment.direction === PaymentDirection.INCOMING &&
-			payment.status !== PaymentStatus.COMPLETED
+			payment.status !== PaymentStatus.COMPLETED &&
+			// Unresolved stays unresolved: a capsule can be older than a
+			// settle, so the HTLC on the channel left out may have paid.
+			!payment.unresolved
 		) {
 			payment.status = PaymentStatus.FAILED;
 			const paymentMutation = this.paymentMutation(Buffer.from(hashHex, 'hex'));
@@ -23359,7 +29849,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			reason,
 			htlcsFailed,
 			heldAmountMsat,
-			...expiry
+			...expiry,
+			...(carriesUnits ? { auxiliary: true as const } : {})
 		};
 		this.emitHoldInvoiceEvent({ name: 'hold:cancelled', event });
 	}
@@ -23453,6 +29944,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		earliestExpiry: number | null;
 		cancelMarginBlocks: number;
 		cancelHeight: number | null;
+		/**
+		 * Asset channels: true while a parked part of the set is an HTLC
+		 * that holds units and after such a set settled; absent otherwise.
+		 */
+		auxiliary?: true;
 	}> {
 		const out: ReturnType<LightningNode['listHoldInvoices']> = [];
 		for (const [hashHex, invoice] of this.invoices) {
@@ -23475,10 +29971,317 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				minFinalCltvExpiry: this.minFinalCltvExpiryFor(hashHex),
 				earliestExpiry: snapshot?.earliestExpiry ?? null,
 				cancelMarginBlocks: HELD_HTLC_EXPIRY_MARGIN,
-				cancelHeight: snapshot?.cancelHeight ?? null
+				cancelHeight: snapshot?.cancelHeight ?? null,
+				...(invoice.auxiliary === true || this.heldSetCarriesUnits(held)
+					? { auxiliary: true as const }
+					: {})
 			});
 		}
 		return out;
+	}
+
+	/**
+	 * Asset channels, at each block: nothing of a held asset HTLC stays
+	 * parked for ever.
+	 *
+	 * A settle the asset provider refused stays chosen (settleHeldHtlc) and
+	 * is not made once the HTLC has expired. When an HTLC of such a set
+	 * comes within HELD_HTLC_EXPIRY_MARGIN blocks of its expiry and none was
+	 * settled, the settle is given up and the set is cancelled, at the
+	 * height a hold nobody chose an outcome for is cancelled at: the payer
+	 * is failed back in time and has no reason to go to chain. No HTLC took
+	 * the settle, so the preimage was never sent, and it is forgotten
+	 * before the cancel (forgetPreimageNeverSent): a cancelled hold invoice
+	 * is never settled. The HTLC is failed back, the invoice ends cancelled
+	 * and its payment FAILED, and the host hears of the HTLC through
+	 * onHtlcResolved when it has left the channel. A fail back that is
+	 * refused stays chosen in its turn and is asked for again. A set with
+	 * an HTLC whose channel is on chain keeps its settle: the claim on
+	 * chain may already carry the preimage.
+	 *
+	 * A parked asset HTLC that is no longer in its channel (the chain or
+	 * the peer took it, or the channel is gone) is taken out of its set,
+	 * and a set emptied that way ends cancelled unless the HTLC was
+	 * fulfilled. Until then the HTLC of a channel that is on chain is the
+	 * on-chain resolver's.
+	 *
+	 * Only sets whose every HTLC carries asset units, or is parked on an
+	 * asset channel, are looked at.
+	 */
+	private resolveAssetHoldsLeftBehind(height: number): void {
+		for (const [hashHex, held] of [...this.heldHtlcs]) {
+			if (held.length === 0 || this.resolvingHeldHtlcs.has(hashHex)) continue;
+			const paymentHash = Buffer.from(hashHex, 'hex');
+			const parts = held.map((h) => {
+				const state = this.channelManager
+					.getChannel(h.channelId)
+					?.getFullState();
+				// #2187 Step 4b, section 9: a part on a channel of the private
+				// splice profile is read from its channel's received HTLC; a
+				// read that throws keeps it.
+				if (!state && h.auxiliary === true && assetSplicePayments.enabled) {
+					let profile: { present: boolean; fulfilled: boolean } | undefined;
+					try {
+						const read = this.channelManager.assetPaymentsReceivedHtlc(
+							h.channelId,
+							h.htlcId
+						);
+						const same = !!read && read.paymentHash.equals(paymentHash);
+						if (read !== undefined || this.profileChannel(h.channelId))
+							profile = {
+								present: same && read!.resolved === undefined,
+								fulfilled: same && read!.resolved === 'fulfill'
+							};
+					} catch {
+						profile = { present: true, fulfilled: false };
+					}
+					if (profile) return { h, asset: true, ...profile };
+				}
+				const entry = state?.htlcs.get(`received-${h.htlcId}`);
+				const same =
+					entry !== undefined && entry.paymentHash.equals(paymentHash);
+				return {
+					h,
+					asset: h.auxiliary === true || state?.auxiliaryState !== undefined,
+					fulfilled: same && entry.state === HtlcState.FULFILLED,
+					present:
+						same &&
+						entry.state !== HtlcState.FULFILLED &&
+						entry.state !== HtlcState.FAILED
+				};
+			});
+			if (!parts.every((part) => part.asset)) continue;
+			const resolution = this.heldResolutions.get(hashHex);
+			const remaining = parts
+				.filter((part) => part.present)
+				.map((part) => part.h);
+			if (remaining.length < held.length) {
+				const gone = held.filter((h) => !remaining.includes(h));
+				this.emitStructuredLog('htlc', 'held_asset_htlc_left_channel', {
+					paymentHash: hashHex,
+					gone: gone.length,
+					remaining: remaining.length
+				});
+				if (remaining.length > 0) {
+					this.heldHtlcs.set(hashHex, remaining);
+					this.persistHeldHtlcs();
+				} else {
+					this.heldHtlcs.delete(hashHex);
+					this.heldResolutions.delete(hashHex);
+					this.heldInvoiceHashes.delete(hashHex);
+					this.persistHeldHtlcs();
+					const paid =
+						parts.some((part) => part.fulfilled) ||
+						(resolution?.outcome === 'settle' &&
+							resolution.resolved.length > 0) ||
+						this.payments.get(hashHex)?.status === PaymentStatus.COMPLETED;
+					if (!paid) {
+						this.markHoldInvoiceCancelled(
+							hashHex,
+							'expiry-scan',
+							gone.length,
+							gone.reduce((sum, h) => sum + h.amountMsat, 0n),
+							gone
+						);
+					}
+					continue;
+				}
+			}
+			// A settle given up has its decisions to settle taken back first,
+			// each written with its channel's row, so that no claim on the
+			// chain is made by them and the fail back below is taken
+			// (retractHeldSettle).
+			if (
+				resolution?.outcome === 'settle' &&
+				resolution.resolved.length === 0 &&
+				// #2187 Step 4b, v1.1 MUST-3: a hash already COMPLETED is never
+				// given up.
+				!this.profileHoldDecided(hashHex) &&
+				remaining.some(
+					(h) =>
+						h.cltvExpiry > 0 && h.cltvExpiry - height <= HELD_HTLC_EXPIRY_MARGIN
+				) &&
+				this.retractHeldSettle(hashHex, paymentHash, remaining) &&
+				this.forgetPreimageNeverSent(paymentHash, remaining)
+			) {
+				this.heldResolutions.delete(hashHex);
+				this.emitStructuredLog('htlc', 'held_asset_settle_given_up', {
+					paymentHash: hashHex,
+					height
+				});
+				this.cancelHeldHtlc(
+					paymentHash,
+					INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS,
+					'expiry-scan',
+					true
+				);
+			}
+		}
+	}
+
+	/**
+	 * Asset channels: write again, from the stored preimage, the decision to
+	 * settle each part of a settle-bound set that has none, whose asset
+	 * channel cannot carry its fulfil now (on chain, or waiting for its
+	 * peer) and that is outside the cancel margin. Only the decision is
+	 * written: the fulfil of a channel that carries updates is the settle's
+	 * own retry. A preimage a decision was written for is offered to the
+	 * monitors, which take it only for an HTLC whose settle is decided.
+	 */
+	private writeOwedHeldSettleDecisions(
+		hashHex: string,
+		held: ReadonlyArray<{
+			channelId: Buffer;
+			htlcId: bigint;
+			cltvExpiry: number;
+		}>
+	): void {
+		const preimage = this.preimages.get(hashHex);
+		if (!preimage) return;
+		let written = false;
+		for (const h of held) {
+			const channel = this.channelManager.getChannel(h.channelId);
+			if (!channel?.getFullState().auxiliaryState) continue;
+			if (
+				this.channelManager.auxiliaryHtlcDecision(h.channelId, h.htlcId) !==
+				undefined
+			) {
+				continue;
+			}
+			if (
+				!this.channelManager.auxiliaryChannelOnChain(h.channelId) &&
+				channel.getState() !== ChannelState.AWAITING_REESTABLISH
+			) {
+				continue;
+			}
+			if (h.cltvExpiry - this.currentBlockHeight <= HELD_HTLC_EXPIRY_MARGIN) {
+				continue;
+			}
+			if (this.writeHeldSettleDecision(h, preimage) === 'written') {
+				written = true;
+			}
+		}
+		if (written) {
+			this.channelManager.recordPreimage(Buffer.from(hashHex, 'hex'), preimage);
+		}
+	}
+
+	/**
+	 * Asset channels: write the decision to settle a held HTLC with its
+	 * channel's row (ChannelManager.recordAuxiliaryHtlcDecision). 'written'
+	 * once the row says so, also when it said so already. 'unwritten' when
+	 * an asset channel holds the HTLC, no decision stands for it, and the
+	 * row could not be written: the settle then stays bound, and the
+	 * decision is written when the set is driven again. 'refused' for every
+	 * other HTLC (an ordinary channel's, one the channel no longer holds,
+	 * one whose fail is decided).
+	 */
+	private writeHeldSettleDecision(
+		h: { channelId: Buffer; htlcId: bigint },
+		preimage: Buffer
+	): 'written' | 'unwritten' | 'refused' {
+		if (
+			this.channelManager.recordAuxiliaryHtlcDecision(
+				h.channelId,
+				h.htlcId,
+				'settle',
+				preimage
+			)
+		) {
+			return 'written';
+		}
+		const state = this.channelManager.getChannel(h.channelId)?.getFullState();
+		if (
+			!state?.auxiliaryState ||
+			!state.htlcs.has(`received-${h.htlcId}`) ||
+			this.channelManager.auxiliaryHtlcDecision(h.channelId, h.htlcId) !==
+				undefined
+		) {
+			return 'refused';
+		}
+		return 'unwritten';
+	}
+
+	/**
+	 * Asset channels: take back the decisions to settle of a hold whose
+	 * settle is given up, before its preimage is forgotten and the fail
+	 * back is made. Nothing is written unless all of it can be: the
+	 * preimage can be forgotten (ChannelManager.canForgetPreimage: no
+	 * monitor wants or holds it, no other HTLC of the hash is in a
+	 * channel), and every part whose settle stands is on a channel with no
+	 * monitor and is not fulfilled. Then each is taken back with its
+	 * channel's row. A write that does not land stops it: the settle stays
+	 * chosen, and the next block tries again, with the parts already taken
+	 * back reading fail (a fulfil made meanwhile still overrides that). The
+	 * set is held as resolving meanwhile, so that nothing settles it on the
+	 * same stack.
+	 */
+	private retractHeldSettle(
+		hashHex: string,
+		paymentHash: Buffer,
+		held: ReadonlyArray<{ channelId: Buffer; htlcId: bigint }>
+	): boolean {
+		if (!this.channelManager.canForgetPreimage(paymentHash, held)) return false;
+		for (const h of held) {
+			if (
+				this.channelManager.auxiliaryHtlcDecision(h.channelId, h.htlcId)
+					?.outcome !== 'settle'
+			) {
+				continue;
+			}
+			const entry = this.channelManager
+				.getChannel(h.channelId)
+				?.getFullState()
+				.htlcs.get(`received-${h.htlcId}`);
+			if (
+				this.channelManager.auxiliaryChannelOnChain(h.channelId) ||
+				!entry ||
+				entry.state === HtlcState.FULFILLED
+			) {
+				return false;
+			}
+		}
+		this.resolvingHeldHtlcs.add(hashHex);
+		try {
+			return held.every((h) =>
+				this.channelManager.retractAuxiliarySettleDecision(
+					h.channelId,
+					h.htlcId
+				)
+			);
+		} finally {
+			this.resolvingHeldHtlcs.delete(hashHex);
+		}
+	}
+
+	/**
+	 * The preimage of a hold settle that is given up before any HTLC took it
+	 * is forgotten everywhere it was put when the settle was asked for: its
+	 * stored row, this node's copy and the channel manager's, from which a
+	 * channel that goes to chain claims its received HTLCs. No later HTLC
+	 * of the hash, in a channel or on chain, is then claimed with it. False,
+	 * with nothing forgotten, when a claim on chain may already carry it or
+	 * its row could not be deleted: the settle then stays chosen.
+	 */
+	private forgetPreimageNeverSent(
+		paymentHash: Buffer,
+		held: ReadonlyArray<{ channelId: Buffer; htlcId: bigint }>
+	): boolean {
+		const hashHex = paymentHash.toString('hex');
+		const preimage = this.preimages.get(hashHex);
+		if (!this.channelManager.forgetPreimage(paymentHash, held)) return false;
+		if (
+			!this.commitMutations(
+				'forget the preimage of a hold settle given up',
+				[{ type: 'delete_preimage', paymentHash: hashHex }],
+				RecoveryCriticality.SafetyCritical
+			)
+		) {
+			if (preimage) this.channelManager.recordPreimage(paymentHash, preimage);
+			return false;
+		}
+		this.preimages.delete(hashHex);
+		return true;
 	}
 
 	/**
@@ -23488,14 +30291,43 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 */
 	private scanExpiringHeldHtlcs(height: number): void {
 		if (height <= 0) return;
+
+		this.endAssetHoldsEndedOnChain();
+		this.failAssetPaymentsEndedOnChain();
+		this.noteAssetClaimsPastExpiry();
+		this.failAssetReceiptsLostOnChain();
+
+		this.resolveAssetHoldsLeftBehind(height);
 		// A set with an outcome already chosen retries that outcome instead:
 		// the expiry cancel would fail back parts whose preimage is out.
 		this.retryHeldResolutions();
 		for (const [hashHex, held] of this.heldHtlcs) {
 			if (this.heldResolutions.has(hashHex)) continue;
+			// #2187 Step 4b, v1.1 MUST-3: a hash already COMPLETED is not
+			// cancelled.
+			if (this.profileHoldDecided(hashHex)) continue;
+			// Every part on a channel without units that is on the chain:
+			// nothing can be failed back, and the chain ends each part
+			// (endAssetHoldsEndedOnChain).
+			if (
+				held.every((h): boolean =>
+					this.channelManager.plainChannelOnChain(h.channelId)
+				)
+			) {
+				continue;
+			}
+			// Asset channels: a hold whose channel is on chain follows the
+			// same clock. At the margin the node ends it itself: the decision
+			// not to claim its HTLC is written down and the invoice ends
+			// cancelled (cancelHeldHtlc), so a settle can no longer be asked
+			// for when a claim could not be in a block in time. A part on a
+			// channel of the private splice profile is cancelled one block
+			// earlier, outside the ledger's window (#2187 Step 4b, section 9).
 			const soon = held.some(
 				(h) =>
-					h.cltvExpiry > 0 && h.cltvExpiry - height <= HELD_HTLC_EXPIRY_MARGIN
+					h.cltvExpiry > 0 &&
+					h.cltvExpiry - height <=
+						HELD_HTLC_EXPIRY_MARGIN + (this.heldOnProfile(h) ? 1 : 0)
 			);
 			if (soon) {
 				this.cancelHeldHtlc(
@@ -23522,7 +30354,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				outcome: 'settle' | 'cancel';
 				failureCode?: number;
 				reason?: HoldCancelReason;
-				resolved: Array<{ amountMsat: string; cltvExpiry: number }>;
+				resolved: Array<{
+					amountMsat: string;
+					cltvExpiry: number;
+					channelId?: string;
+					htlcId?: string;
+				}>;
+				auxiliary?: true;
 			};
 		}> = [];
 		for (const [hashHex, held] of this.heldHtlcs) {
@@ -23533,14 +30371,21 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					channelId: h.channelId.toString('hex'),
 					htlcId: h.htlcId.toString(),
 					amountMsat: h.amountMsat.toString(),
-					cltvExpiry: h.cltvExpiry
+					cltvExpiry: h.cltvExpiry,
+					...(h.auxiliary === true ? { auxiliary: true as const } : {})
 				})),
 				...(r && {
 					resolution: {
 						...r,
 						resolved: r.resolved.map((h) => ({
 							amountMsat: h.amountMsat.toString(),
-							cltvExpiry: h.cltvExpiry
+							cltvExpiry: h.cltvExpiry,
+							...(h.channelId && h.htlcId !== undefined
+								? {
+										channelId: h.channelId.toString('hex'),
+										htlcId: h.htlcId.toString()
+								  }
+								: {})
 						}))
 					}
 				})
@@ -23557,19 +30402,18 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		paymentHash: Buffer;
 		amountMsat: bigint;
 		htlcCount: number;
+		/** Asset channels: true when a parked part holds units. */
+		auxiliary?: true;
 	}> {
-		const out: Array<{
-			paymentHash: Buffer;
-			amountMsat: bigint;
-			htlcCount: number;
-		}> = [];
+		const out: ReturnType<LightningNode['listHeldHtlcs']> = [];
 		for (const [hashHex, held] of this.heldHtlcs) {
 			let total = 0n;
 			for (const h of held) total += h.amountMsat;
 			out.push({
 				paymentHash: Buffer.from(hashHex, 'hex'),
 				amountMsat: total,
-				htlcCount: held.length
+				htlcCount: held.length,
+				...(this.heldSetCarriesUnits(held) ? { auxiliary: true as const } : {})
 			});
 		}
 		return out;
@@ -23694,6 +30538,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	/** The feature set this node advertises in init and node_announcement. */
 	getLocalFeatures(): FeatureFlags {
 		return this.localFeatures;
+	}
+
+	/**
+	 * Whether this node advertises asset channels (the taproot overlay with
+	 * everything it depends on), and why not when it does not: no provider
+	 * is configured, or the configured feature set lacks something a peer
+	 * requires beside the overlay.
+	 */
+	getAuxiliaryAdvertisement(): IAuxiliaryAdvertisement {
+		return { ...this.auxiliaryAdvertisement };
 	}
 
 	/** The LSP-side service (registrations, admission, metrics). */
@@ -23887,6 +30741,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			if (!channelId) continue;
 			if (this.channelManager.getPeerForChannel(channelId) !== peerHex)
 				continue;
+			// A held payment is not delivered over an asset channel.
+			if (channel.getFullState().auxiliaryState) continue;
 			const scid = this.getPeerAddressableScid(channel.getFullState());
 			if (scid) return scid;
 		}
@@ -24988,6 +31844,390 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
+	 * Issue #2098, step 8: whether this node collects the parts of an asset
+	 * payment into one set. The build's switch, the host's
+	 * `receiveInParts` and basic_mpp among the node's own features, whose
+	 * absence also stops the timer that fails a set that never completes.
+	 * Read to collect a set, and by createInvoice for whether an asset
+	 * invoice offers basic_mpp (step 10); nothing after a set's commit
+	 * reads it.
+	 */
+	private receivesAssetParts(): boolean {
+		return (
+			auxiliaryPartsReceived.enabled &&
+			this.auxiliaryChannels?.receiveInParts === true &&
+			this.localFeatures.hasFeature(Feature.BASIC_MPP)
+		);
+	}
+
+	/**
+	 * Whether a received HTLC of a channel carries asset units. With no
+	 * Channel, a channel of the private splice profile answers from its
+	 * info, read once per channel while a dispatch runs (#2187 Step 4b,
+	 * section 5 with v1.1 NIT-8).
+	 */
+	private receivedHtlcCarriesUnits(channelId: Buffer, htlcId: bigint): boolean {
+		const channel = this.channelManager.getChannel(channelId);
+		if (channel || !assetSplicePayments.enabled) {
+			return (
+				channel?.getFullState().htlcs.get(`received-${htlcId}`)
+					?.auxiliaryAmount !== undefined
+			);
+		}
+		const hex = channelId.toString('hex');
+		let units = this.profileUnits?.get(hex);
+		if (!units) {
+			units = new Set(
+				(this.channelManager.assetPaymentsChannelInfo(channelId)?.htlcs ?? [])
+					.filter(
+						(h): boolean =>
+							h.direction === 'received' && (h.allocations?.length ?? 0) > 0
+					)
+					.map((h): bigint => h.htlcId)
+			);
+			this.profileUnits?.set(hex, units);
+		}
+		return units.has(htlcId);
+	}
+
+	/**
+	 * Why a part may not join a set, at the final hop: undefined when it is
+	 * no part of a set or may join one; the empty string for today's refusal
+	 * of an asset part of a set, on a node that does not collect asset sets
+	 * (receivesAssetParts), whose log then names no reason; and the reason
+	 * otherwise (issue #2098, step 8).
+	 *
+	 * An asset set is all parts with units, from one peer, unblinded, each
+	 * declaring the set's total; a hold invoice stays paid by one asset
+	 * HTLC. A plain part is refused beside an asset part being collected,
+	 * which only a node that collects asset sets can have.
+	 */
+	private assetSetPartRefusal(
+		channelId: Buffer,
+		htlcId: bigint,
+		hashHex: string,
+		assetCredit: boolean,
+		partAmountMsat: bigint,
+		declaredTotalMsat: bigint | undefined,
+		isHold: boolean,
+		hopPayload: IHopPayload | undefined,
+		incomingBlindingPoint: Buffer | undefined
+	): string | undefined {
+		const pending = this.pendingMppPayments.get(hashHex);
+		const others = (part: { channelId: Buffer; htlcId: bigint }): boolean =>
+			!(part.htlcId === htlcId && part.channelId.equals(channelId));
+		if (!assetCredit) {
+			return pending?.receivedParts.some(
+				(part) =>
+					part.status === PaymentStatus.PENDING &&
+					others(part) &&
+					this.receivedHtlcCarriesUnits(part.channelId, part.htlcId)
+			)
+				? 'mixed'
+				: undefined;
+		}
+		const held = (this.heldHtlcs.get(hashHex) ?? []).filter(others);
+		const collected = (pending?.receivedParts ?? []).filter(others);
+		if (
+			held.length === 0 &&
+			collected.length === 0 &&
+			(declaredTotalMsat === undefined || declaredTotalMsat <= partAmountMsat)
+		) {
+			return undefined;
+		}
+		if (!this.receivesAssetParts()) return '';
+		if (isHold || held.length > 0) return 'hold';
+		if (
+			incomingBlindingPoint !== undefined ||
+			hopPayload?.blindingPoint !== undefined ||
+			(hopPayload?.encryptedRecipientData?.length ?? 0) > 0
+		) {
+			return 'blinded';
+		}
+		if (declaredTotalMsat === undefined) return 'no-total';
+		if (
+			collected.some(
+				(part) => !this.receivedHtlcCarriesUnits(part.channelId, part.htlcId)
+			)
+		) {
+			return 'mixed';
+		}
+		const first = collected[0];
+		if (
+			first &&
+			this.channelManager.getPeerForChannel(first.channelId) !==
+				this.channelManager.getPeerForChannel(channelId)
+		) {
+			return 'peer';
+		}
+		return undefined;
+	}
+
+	/**
+	 * Issue #2098, step 8: what each part of an asset set this node
+	 * committed to settle is worth, by `<channel id hex>:<HTLC id>`, as the
+	 * commit wrote it beside the payment (`_auxiliaryReceivedParts`).
+	 * Undefined for any other record, and for one whose entry cannot be
+	 * read as it is written.
+	 */
+	private committedSetParts(
+		payment: IPaymentInfo | undefined
+	): Record<string, string> | undefined {
+		const raw = payment?.metadata?._auxiliaryReceivedParts;
+		if (!raw || payment?.direction !== PaymentDirection.INCOMING) {
+			return undefined;
+		}
+		let parts: unknown;
+		try {
+			parts = JSON.parse(raw);
+		} catch {
+			return undefined;
+		}
+		if (!parts || typeof parts !== 'object' || Array.isArray(parts)) {
+			return undefined;
+		}
+		for (const [key, value] of Object.entries(parts)) {
+			if (
+				!/^[0-9a-f]{64}:(0|[1-9][0-9]*)$/.test(key) ||
+				typeof value !== 'string' ||
+				!/^[1-9][0-9]*$/.test(value) ||
+				BigInt(value) > U64_MAX
+			) {
+				return undefined;
+			}
+		}
+		return { ...(parts as Record<string, string>) };
+	}
+
+	/**
+	 * Issue #2098, step 8: fulfil a received HTLC that a committed asset
+	 * set's record names, whoever dispatches it, rather than let any check
+	 * of a fresh HTLC fail it back. True when the record names it.
+	 */
+	private fulfillCommittedSetPart(
+		channelId: Buffer,
+		htlcId: bigint,
+		paymentHash: Buffer
+	): boolean {
+		const parts = this.committedSetParts(
+			this.payments.get(paymentHash.toString('hex'))
+		);
+		if (!parts?.[`${channelId.toString('hex')}:${htlcId}`]) return false;
+		this.fulfillSettledReceivedHtlc(channelId, htlcId, paymentHash);
+		return true;
+	}
+
+	/** Whether a committed asset set's record names this received HTLC. */
+	private namesCommittedSetPart(
+		hashHex: string,
+		channelId: Buffer,
+		htlcId: bigint
+	): boolean {
+		return (
+			this.committedSetParts(this.payments.get(hashHex))?.[
+				`${channelId.toString('hex')}:${htlcId}`
+			] !== undefined
+		);
+	}
+
+	/**
+	 * Whether a part of a committed asset set, by `<channel id hex>:<HTLC
+	 * id>`, is still open: in its channel, neither fulfilled nor failed, and
+	 * not ended on the chain.
+	 */
+	private assetSetPartOpen(key: string): boolean {
+		const [channelHex, id] = key.split(':');
+		const channelId = Buffer.from(channelHex, 'hex');
+		const htlcId = BigInt(id);
+		const entry = this.channelManager
+			.getChannel(channelId)
+			?.getFullState()
+			.htlcs.get(`received-${htlcId}`);
+		return (
+			entry !== undefined &&
+			entry.state !== HtlcState.FULFILLED &&
+			entry.state !== HtlcState.FAILED &&
+			this.channelManager.auxiliaryHtlcChainEnding(
+				channelId,
+				HtlcDirection.RECEIVED,
+				htlcId
+			) === undefined
+		);
+	}
+
+	/**
+	 * Issue #2098, step 8: write the decision to settle a part of a
+	 * committed asset set, with its channel's row, when none stands, and
+	 * offer the preimage to the monitors once it is written: a close claims
+	 * the part by it. A write that does not land is made again on the next
+	 * block (writeOwedAssetSetDecisions).
+	 */
+	private writeAssetSetDecision(
+		channelId: Buffer,
+		htlcId: bigint,
+		paymentHash: Buffer,
+		preimage: Buffer
+	): void {
+		if (
+			this.channelManager.auxiliaryHtlcDecision(channelId, htlcId) !== undefined
+		) {
+			return;
+		}
+		if (
+			this.channelManager.recordAuxiliaryHtlcDecision(
+				channelId,
+				htlcId,
+				'settle',
+				preimage
+			)
+		) {
+			this.channelManager.recordPreimage(paymentHash, preimage);
+		}
+	}
+
+	/**
+	 * At a restore: the decision to settle a received HTLC without units on
+	 * an asset channel, by its own preimage, whose hash is an incoming
+	 * payment of this node that is not COMPLETED, is taken back with its
+	 * channel's row (ChannelManager.retractAuxiliarySettleDecision). Such a
+	 * decision is written only with its set's record COMPLETED
+	 * (commitSetOnAssetChannels), so one without that record belongs to no
+	 * set this node committed, and its part is failed back as any part of a
+	 * set that is not settled. An HTLC parked for a hold, or with a settle
+	 * or cancel of its hash under way, and the incoming leg of a forward,
+	 * are not looked at. A take-back the channel refuses (its channel has a
+	 * monitor, or the row cannot be written) leaves the decision standing,
+	 * and logs so.
+	 */
+	private takeBackPlainSettlesOfOpenSets(): void {
+		for (const channel of this.channelManager.listChannels()) {
+			const state = channel.getFullState();
+			const channelId = channel.getChannelId();
+			if (!channelId || !state.auxiliaryState?.htlcDecisions?.size) continue;
+			for (const [key, entry] of state.htlcs) {
+				if (
+					!key.startsWith('received-') ||
+					entry.state !== HtlcState.COMMITTED ||
+					entry.auxiliaryAmount !== undefined ||
+					entry.forwardAsked === true
+				) {
+					continue;
+				}
+				const decision = channel.auxiliaryHtlcDecision(entry.id);
+				if (
+					decision?.outcome !== 'settle' ||
+					!sha256(decision.preimage).equals(entry.paymentHash)
+				) {
+					continue;
+				}
+				const hashHex = entry.paymentHash.toString('hex');
+				const payment = this.payments.get(hashHex);
+				if (
+					!payment ||
+					payment.direction !== PaymentDirection.INCOMING ||
+					payment.status === PaymentStatus.COMPLETED ||
+					this.heldHtlcs.has(hashHex) ||
+					this.heldResolutions.has(hashHex)
+				) {
+					continue;
+				}
+				const takenBack = this.channelManager.retractAuxiliarySettleDecision(
+					channelId,
+					entry.id
+				);
+				this.emitStructuredLog(
+					'htlc',
+					'set_on_asset_channel_settle_taken_back',
+					{
+						paymentHash: hashHex,
+						channelId: channelId.toString('hex'),
+						htlcId: entry.id.toString(),
+						takenBack: String(takenBack)
+					}
+				);
+			}
+		}
+	}
+
+	/**
+	 * Issue #2098, step 8: the asset sets this node committed to settle, read
+	 * again from their records at a restore: every COMPLETED incoming record
+	 * with `_auxiliaryReceivedParts` that names a part still open.
+	 */
+	private rebuildAssetSetSettles(): void {
+		for (const [hashHex, payment] of this.payments) {
+			if (payment.status !== PaymentStatus.COMPLETED) continue;
+			const parts = this.committedSetParts(payment);
+			if (!parts) continue;
+			const keys = Object.keys(parts);
+			if (!keys.some((key) => this.assetSetPartOpen(key))) continue;
+			this.assetSetSettles.set(
+				hashHex,
+				keys.map((key) => {
+					const [channelHex, id] = key.split(':');
+					return {
+						channelId: Buffer.from(channelHex, 'hex'),
+						htlcId: BigInt(id)
+					};
+				})
+			);
+		}
+	}
+
+	/**
+	 * Issue #2098, step 8: every open part of a committed asset set has its
+	 * decision to settle, whatever its channel's state and however near its
+	 * expiry: a write that did not land at the commit, or before a stop, is
+	 * made here, on each block before the claim backstop and at a restore
+	 * before its scan. A part whose fulfil was never made (nothing owes it,
+	 * and its channel can take it now) has it made here too. A set whose
+	 * parts have all ended leaves the index.
+	 */
+	private writeOwedAssetSetDecisions(): void {
+		for (const [hashHex, parts] of [...this.assetSetSettles]) {
+			const open = parts.filter((part) =>
+				this.assetSetPartOpen(
+					`${part.channelId.toString('hex')}:${part.htlcId}`
+				)
+			);
+			if (open.length === 0) {
+				this.assetSetSettles.delete(hashHex);
+				continue;
+			}
+			const preimage =
+				this.preimages.get(hashHex) ?? this.payments.get(hashHex)?.preimage;
+			if (!preimage) continue;
+			const paymentHash = Buffer.from(hashHex, 'hex');
+			for (const part of open) {
+				this.writeAssetSetDecision(
+					part.channelId,
+					part.htlcId,
+					paymentHash,
+					preimage
+				);
+				// A fulfil the provider refused is the channel manager's to make
+				// again, and one the channel's state refused the reestablish's.
+				if (
+					!this.channelManager.owesAuxiliaryRemoval(
+						part.channelId,
+						part.htlcId
+					) &&
+					!this.channelManager.auxiliaryChannelOnChain(part.channelId) &&
+					this.channelManager
+						.getChannel(part.channelId)
+						?.canFulfillHtlc(part.htlcId) === true
+				) {
+					this.fulfillSettledReceivedHtlc(
+						part.channelId,
+						part.htlcId,
+						paymentHash
+					);
+				}
+			}
+		}
+	}
+
+	/**
 	 * Accumulate one part of a multi-part payment. Parts group by payment
 	 * hash; each part's authenticity was already enforced upstream in
 	 * handleFinalHopHtlc (the payment_secret match for BOLT 11 parts, the
@@ -25063,7 +32303,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 		// Settlement lists every part on the payment row. The parts already
 		// here stay pending and fail back at the MPP timeout.
-		if (!this.settledRowFits(hashHex)) {
+		if (
+			!this.settledRowFits(
+				hashHex,
+				this.receivedHtlcCarriesUnits(channelId, htlcId)
+			)
+		) {
 			this.emitStructuredLog('htlc', 'settled_row_full', {
 				paymentHash: hashHex,
 				parts: String(pending.receivedParts.length)
@@ -25111,6 +32356,23 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 		// Check if we have enough
 		if (totalReceived >= pending.totalMsat) {
+			// Issue #2098, step 8: a set of asset parts is settled by its own
+			// path, which writes the set's records before any part's fulfil.
+			if (this.receivedHtlcCarriesUnits(channelId, htlcId)) {
+				this.settleAssetSet(paymentHash, preimage, pending);
+				return;
+			}
+			// A part on an asset channel is claimed on the chain only by the
+			// decision to settle written for it: a set with such a part is
+			// committed, its record and those decisions in one write, ahead of
+			// anything revealed.
+			const committed = this.commitSetOnAssetChannels(
+				paymentHash,
+				preimage,
+				pending,
+				totalReceived
+			);
+			if (committed === 'failed') return;
 			// Deliver the preimage to the chain monitors BEFORE fulfilling any part,
 			// so every part's received HTLC can still be claimed on-chain if a channel
 			// force-closes mid-settlement. recordPreimage keys on the payment hash and
@@ -25147,26 +32409,485 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// only terminal point: the JIT allowance it consumed retires with it.
 			this.clearJitSkim(hashHex);
 
-			// Update payment status
+			// Update payment status: a set with a part on an asset channel
+			// has its record written already, with the set's commit.
 			const payment = this.payments.get(hashHex);
 			if (payment) {
-				payment.status = PaymentStatus.COMPLETED;
-				payment.completedAt = Date.now();
-				payment.settledHtlcs = pending.receivedParts.map(
-					(p) => `${p.channelId.toString('hex')}:${p.htlcId}`
-				);
-				// An any-amount invoice's record holds 0n until paid, so the
-				// settled parts are the only source of what it received.
-				if (payment.amountMsat === 0n) payment.amountMsat = totalReceived;
-				recordReceivedMsat(
-					payment,
-					pending.receivedParts.reduce((sum, p) => sum + p.htlcAmountMsat, 0n)
-				);
-				this.persistPayment(paymentHash);
+				if (committed === 'none') {
+					payment.status = PaymentStatus.COMPLETED;
+					delete payment.unresolved;
+					payment.completedAt = Date.now();
+					payment.settledHtlcs = pending.receivedParts.map(
+						(p) => `${p.channelId.toString('hex')}:${p.htlcId}`
+					);
+					// An any-amount invoice's record holds 0n until paid, so the
+					// settled parts are the only source of what it received.
+					if (payment.amountMsat === 0n) payment.amountMsat = totalReceived;
+					recordReceivedMsat(
+						payment,
+						pending.receivedParts.reduce((sum, p) => sum + p.htlcAmountMsat, 0n)
+					);
+					this.persistPayment(paymentHash);
+				}
 				this.emit('payment:received', payment);
 				this.emitInvoiceSettled(paymentHash, payment);
 			}
 		}
+	}
+
+	/**
+	 * Issue #2098, step 8: settle a complete set of asset parts, each at the
+	 * value the host gave it.
+	 *
+	 * Nothing is written and nothing revealed until every part can take its
+	 * fulfil at once (assetSetNotSettled); otherwise the whole set is failed
+	 * back. Then the set's records are written alone, in one transition, and
+	 * before any fulfil: the payment COMPLETED with every part in
+	 * settledHtlcs, each part's value in `_auxiliaryReceivedParts`, the
+	 * invoice's mark and the payment secret's deletion. From that write on
+	 * the set is committed and nothing gives it up: each part gets its
+	 * decision to settle, with its channel's row, so that a close claims it
+	 * and nothing fails it, and then its fulfil. A fulfil refused now is
+	 * made again: by the channel manager when the provider refused it, by
+	 * the reestablish when the channel could not carry it, and the decision
+	 * of a part whose row did not take it is written again on each block.
+	 */
+	private settleAssetSet(
+		paymentHash: Buffer,
+		preimage: Buffer,
+		pending: IPendingMppPayment
+	): void {
+		const hashHex = paymentHash.toString('hex');
+		this.pendingMppPayments.delete(hashHex);
+		this.clearJitSkim(hashHex);
+		const parts = pending.receivedParts;
+		const keyOf = (part: { channelId: Buffer; htlcId: bigint }): string =>
+			`${part.channelId.toString('hex')}:${part.htlcId}`;
+		const failSet = (reason: string, failureCode: number): void => {
+			this.emitStructuredLog('htlc', 'asset_set_not_settled', {
+				paymentHash: hashHex,
+				parts: String(parts.length),
+				reason
+			});
+			for (const part of parts) {
+				if (part.status !== PaymentStatus.PENDING) continue;
+				part.status = PaymentStatus.FAILED;
+				this.failRejectedMppPart(
+					part.channelId,
+					part.htlcId,
+					failureCode,
+					part.amountMsat
+				);
+			}
+		};
+		const notSettled = this.assetSetNotSettled(paymentHash, parts);
+		if (notSettled) {
+			failSet(notSettled.reason, notSettled.failureCode);
+			return;
+		}
+
+		const payment = this.payments.get(hashHex)!;
+		const values: Record<string, string> = {};
+		let settledMsat = 0n;
+		for (const part of parts) {
+			values[keyOf(part)] = part.amountMsat.toString();
+			settledMsat += part.amountMsat;
+		}
+		const completed: IPaymentInfo = {
+			...payment,
+			status: PaymentStatus.COMPLETED,
+			preimage,
+			completedAt: Date.now(),
+			settledHtlcs: parts.map(keyOf),
+			auxiliary: true,
+			metadata: {
+				...(payment.metadata ?? {}),
+				_auxiliaryReceivedParts: JSON.stringify(values)
+			}
+		};
+		// Settled by HTLCs this wallet holds: no longer unresolved.
+		delete completed.unresolved;
+		if (completed.amountMsat === 0n) completed.amountMsat = settledMsat;
+		recordReceivedMsat(completed, settledMsat);
+		const invoice = this.invoices.get(hashHex);
+		const markedInvoice: IInvoiceInfo | undefined =
+			invoice && invoice.auxiliary !== true
+				? { ...invoice, auxiliary: true }
+				: undefined;
+		if (
+			!this.commitMutations(
+				'commit a set of asset parts',
+				[
+					...(markedInvoice
+						? [
+								{
+									type: 'invoice_state' as const,
+									paymentHash: hashHex,
+									invoice: markedInvoice
+								}
+						  ]
+						: []),
+					{ type: 'delete_payment_secret', paymentHash: hashHex },
+					{ type: 'payment_state', paymentHash: hashHex, payment: completed }
+				],
+				RecoveryCriticality.SafetyCritical
+			)
+		) {
+			failSet('write', TEMPORARY_NODE_FAILURE);
+			return;
+		}
+
+		// Committed. From here to the last fulfil nothing a listener does may
+		// stop the set: a log a listener throws on is contained.
+		const note = (action: string, data: Record<string, unknown>): void => {
+			try {
+				this.emitStructuredLog('htlc', action, data);
+			} catch {
+				/* a listener's throw is not the set's to stop on */
+			}
+		};
+		Object.assign(payment, completed);
+		delete payment.unresolved;
+		if (invoice && markedInvoice) invoice.auxiliary = true;
+		this.paymentSecrets.delete(hashHex);
+		this.assetSetSettles.set(
+			hashHex,
+			parts.map((part) => ({ channelId: part.channelId, htlcId: part.htlcId }))
+		);
+		note('asset_set_committed', {
+			paymentHash: hashHex,
+			parts: String(parts.length)
+		});
+		for (const part of parts) {
+			this.channelManager.recordAuxiliaryHtlcDecision(
+				part.channelId,
+				part.htlcId,
+				'settle',
+				preimage
+			);
+		}
+		// A monitor takes the preimage once a decision to settle stands for
+		// an HTLC of the hash on its channel.
+		this.channelManager.recordPreimage(paymentHash, preimage);
+		// #2187 Step 6c2 (1.6): the decision is counted; the coins kept now.
+		// A part with no Channel that passed the checks is of the profile.
+		if (this.profilePaymentsOn()) {
+			const profileOf = parts.filter(
+				(part): boolean => !this.channelManager.getChannel(part.channelId)
+			);
+			for (const part of profileOf) this.sponsorTaken(part.channelId, 2);
+			if (profileOf.length) this.renewSponsorCoins(profileOf[0].channelId);
+		}
+		for (const part of parts) {
+			part.status = PaymentStatus.COMPLETED;
+			let result: ChannelResult;
+			try {
+				result = this.channelManager.fulfillHtlc(
+					part.channelId,
+					part.htlcId,
+					preimage
+				);
+			} catch (err) {
+				// #2187 Step 4b, section 5 (as section 6 step 3, v1.1 MUST-3): a
+				// part with no Channel, on a channel of the private splice
+				// profile, whose admission throws is refused; the record is its
+				// decision and the block's re-drive admits it. A Channel's throw,
+				// and any with the switch off, is as before; so is any for a host
+				// that declares no payments version (#2187 Step 6d, 4.2).
+				if (
+					!this.profilePaymentsOn() ||
+					this.channelManager.getChannel(part.channelId)
+				)
+					throw err;
+				result = {
+					ok: false,
+					actions: [],
+					error: err instanceof Error ? err.message : String(err)
+				};
+			}
+			if (result.ok) {
+				this.cleanupHtlcSharedSecret(keyOf(part));
+			} else {
+				note('asset_set_part_fulfill_refused', {
+					paymentHash: hashHex,
+					channelId: part.channelId.toString('hex'),
+					htlcId: part.htlcId.toString(),
+					error: result.error
+				});
+			}
+		}
+		this.emit('payment:received', payment);
+		this.emitInvoiceSettled(paymentHash, payment);
+		this.emitStructuredLog('payment', 'received', {
+			paymentHash: hashHex,
+			amountMsat: Number(payment.amountMsat),
+			status: payment.status
+		});
+	}
+
+	/**
+	 * Issue #2098, step 8: why a complete set of asset parts is not settled,
+	 * or undefined when every part can take its fulfil at once. The record
+	 * of the hash is this node's incoming payment, still PENDING; each part
+	 * is irrevocably committed in its channel under the hash and carries
+	 * units, with nothing decided or owed for it, more than the claim buffer
+	 * from its expiry; each channel can fulfil now and has no commitment on
+	 * the chain; the provider answers for the fulfils of each channel's
+	 * parts, tried on a copy; and on a node that forwards with
+	 * requireFeeCoinsToSettle, the fee coins ready would pay to claim them.
+	 */
+	private assetSetNotSettled(
+		paymentHash: Buffer,
+		parts: readonly IPaymentPart[]
+	): { reason: string; failureCode: number } | undefined {
+		const hashHex = paymentHash.toString('hex');
+		const payment = this.payments.get(hashHex);
+		if (
+			!payment ||
+			payment.direction !== PaymentDirection.INCOMING ||
+			payment.status !== PaymentStatus.PENDING
+		) {
+			return { reason: 'record', failureCode: TEMPORARY_NODE_FAILURE };
+		}
+		return this.assetChannelPartsNotSettled(paymentHash, parts, true);
+	}
+
+	/**
+	 * Why parts of a complete set on asset channels cannot take their
+	 * fulfils at once, or undefined when every one can: the checks of
+	 * assetSetNotSettled for each part, the record of the hash aside. With
+	 * `units`, each part must carry units, and any decision for it stops
+	 * the set. Without, for the parts of an ordinary set, a decision to
+	 * settle by the set's own preimage does not: one that a restore could
+	 * not take back (takeBackPlainSettlesOfOpenSets) is settled by with the
+	 * set, as nothing can fail its part back.
+	 */
+	private assetChannelPartsNotSettled(
+		paymentHash: Buffer,
+		parts: readonly IPaymentPart[],
+		units: boolean
+	): { reason: string; failureCode: number } | undefined {
+		const claimBuffer = Math.max(
+			INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER,
+			this.htlcSafetyMargin
+		);
+		const byChannel = new Map<string, { channel: Channel; ids: bigint[] }>();
+		// #2187 Step 4b, section 5: parts on a channel of the private splice
+		// profile, judged by "able to fulfil now" for their channel.
+		const profileParts = new Map<
+			string,
+			{ channelId: Buffer; parts: { htlcId: bigint; paymentHash: Buffer }[] }
+		>();
+		for (const part of parts) {
+			const channel = this.channelManager.getChannel(part.channelId);
+			let profile = false;
+			try {
+				profile =
+					!channel &&
+					part.status === PaymentStatus.PENDING &&
+					this.profileChannel(part.channelId);
+			} catch {
+				return { reason: 'channel', failureCode: TEMPORARY_NODE_FAILURE };
+			}
+			if (profile) {
+				const hex = part.channelId.toString('hex');
+				const group = profileParts.get(hex) ?? {
+					channelId: part.channelId,
+					parts: []
+				};
+				group.parts.push({ htlcId: part.htlcId, paymentHash });
+				profileParts.set(hex, group);
+				continue;
+			}
+			const entry = channel
+				?.getFullState()
+				.htlcs.get(`received-${part.htlcId}`);
+			if (
+				!channel ||
+				!entry ||
+				part.status !== PaymentStatus.PENDING ||
+				entry.state !== HtlcState.COMMITTED ||
+				entry.direction !== HtlcDirection.RECEIVED ||
+				!entry.paymentHash.equals(paymentHash) ||
+				(units && entry.auxiliaryAmount === undefined) ||
+				!receivedAddIrrevocablyCommitted(entry)
+			) {
+				return { reason: 'part', failureCode: TEMPORARY_NODE_FAILURE };
+			}
+			const decision = this.channelManager.auxiliaryHtlcDecision(
+				part.channelId,
+				part.htlcId
+			);
+			const ownSettle =
+				!units &&
+				decision?.outcome === 'settle' &&
+				sha256(decision.preimage).equals(paymentHash);
+			if (
+				(decision !== undefined && !ownSettle) ||
+				this.channelManager.owesAuxiliaryRemoval(part.channelId, part.htlcId) ||
+				this.owedHeldForwardFailures.has(
+					`${part.channelId.toString('hex')}:${part.htlcId}`
+				)
+			) {
+				return { reason: 'decided', failureCode: TEMPORARY_NODE_FAILURE };
+			}
+			if (
+				this.currentBlockHeight > 0 &&
+				entry.cltvExpiry - this.currentBlockHeight <= claimBuffer
+			) {
+				return {
+					reason: 'expiry',
+					failureCode: INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
+				};
+			}
+			if (
+				!channel.canFulfillHtlc(part.htlcId) ||
+				this.channelManager.auxiliaryChannelOnChain(part.channelId)
+			) {
+				return { reason: 'channel', failureCode: TEMPORARY_NODE_FAILURE };
+			}
+			if (this.feeCoinsShortForSettle(part.channelId)) {
+				return { reason: 'fee-coins', failureCode: TEMPORARY_NODE_FAILURE };
+			}
+			const hex = part.channelId.toString('hex');
+			const group = byChannel.get(hex) ?? { channel, ids: [] };
+			group.ids.push(part.htlcId);
+			byChannel.set(hex, group);
+		}
+		// #2187 Step 6c2 (1.5 with v1.1 NIT-3): the parts of the profile are
+		// counted together, 2 each, as an overlay part is refused above.
+		let profileCount = 0;
+		for (const { parts: group } of profileParts.values())
+			profileCount += group.length;
+		const firstProfile = profileParts.values().next().value;
+		if (
+			firstProfile &&
+			this.feeCoinsShortForSettle(
+				firstProfile.channelId,
+				2 * profileCount,
+				// #2187 Step 6c4 (5.3): one entry a part of the profile.
+				[...profileParts.values()].flatMap((g): Buffer[] =>
+					g.parts.map((): Buffer => g.channelId)
+				)
+			)
+		)
+			return { reason: 'fee-coins', failureCode: TEMPORARY_NODE_FAILURE };
+		for (const { channelId, parts: group } of profileParts.values()) {
+			const refusal = this.profileFulfilRefusal(channelId, group);
+			if (refusal) return refusal;
+		}
+		for (const { channel, ids } of byChannel.values()) {
+			if (channel.auxiliaryFulfilRefusal(ids) !== null) {
+				return { reason: 'provider', failureCode: TEMPORARY_NODE_FAILURE };
+			}
+		}
+		return undefined;
+	}
+
+	/**
+	 * A complete ordinary set (no part carries units) with a part on an
+	 * asset channel, committed as an asset set is (settleAssetSet). Such a
+	 * part is claimed on the chain by a decision to settle written for it
+	 * and by nothing else, and its fulfil can be refused by the provider.
+	 * Nothing is written or revealed until every part on an asset channel
+	 * can take its fulfil at once (assetChannelPartsNotSettled) and the
+	 * record of the hash is this node's incoming payment, pending;
+	 * otherwise the whole set is failed back. Then the record, COMPLETED
+	 * with every part in settledHtlcs, and the decision to settle each part
+	 * on an asset channel are written in one transition, with the rows of
+	 * those channels. A write that does not land fails the set back, with
+	 * nothing written or revealed. From that write on the set is committed:
+	 * its preimage goes to the monitors and its fulfils are made, and after
+	 * a stop every part is fulfilled from the record
+	 * (fulfillSettledReceivedHtlc). 'none' for a set wholly on ordinary
+	 * channels, which is not looked at; 'committed' once written; 'failed'
+	 * when the set was failed back.
+	 */
+	private commitSetOnAssetChannels(
+		paymentHash: Buffer,
+		preimage: Buffer,
+		pending: IPendingMppPayment,
+		totalReceived: bigint
+	): 'none' | 'committed' | 'failed' {
+		const parts = pending.receivedParts;
+		const onAssetChannels = parts.filter(
+			(part) =>
+				this.channelManager.getChannel(part.channelId)?.getFullState()
+					.auxiliaryState !== undefined
+		);
+		if (onAssetChannels.length === 0) return 'none';
+		const hashHex = paymentHash.toString('hex');
+		const failSet = (reason: string, failureCode: number): 'failed' => {
+			this.pendingMppPayments.delete(hashHex);
+			this.clearJitSkim(hashHex);
+			this.emitStructuredLog('htlc', 'set_on_asset_channel_not_settled', {
+				paymentHash: hashHex,
+				parts: String(parts.length),
+				reason
+			});
+			for (const part of parts) {
+				if (part.status !== PaymentStatus.PENDING) continue;
+				part.status = PaymentStatus.FAILED;
+				// A part whose decision to settle stands is never failed: the
+				// claim at the claim buffer is made by that decision.
+				if (
+					this.channelManager.auxiliaryHtlcDecision(part.channelId, part.htlcId)
+						?.outcome === 'settle'
+				) {
+					continue;
+				}
+				this.failRejectedMppPart(
+					part.channelId,
+					part.htlcId,
+					failureCode,
+					part.amountMsat
+				);
+			}
+			return 'failed';
+		};
+		const payment = this.payments.get(hashHex);
+		if (
+			!payment ||
+			payment.direction !== PaymentDirection.INCOMING ||
+			payment.status !== PaymentStatus.PENDING
+		) {
+			return failSet('record', TEMPORARY_NODE_FAILURE);
+		}
+		const notSettled = this.assetChannelPartsNotSettled(
+			paymentHash,
+			onAssetChannels,
+			false
+		);
+		if (notSettled) return failSet(notSettled.reason, notSettled.failureCode);
+		const completed: IPaymentInfo = {
+			...payment,
+			status: PaymentStatus.COMPLETED,
+			completedAt: Date.now(),
+			settledHtlcs: parts.map(
+				(part) => `${part.channelId.toString('hex')}:${part.htlcId}`
+			)
+		};
+		delete completed.unresolved;
+		// An any-amount invoice's record holds 0n until paid, so the settled
+		// parts are the only source of what it received.
+		if (completed.amountMsat === 0n) completed.amountMsat = totalReceived;
+		recordReceivedMsat(
+			completed,
+			parts.reduce((sum, part) => sum + part.htlcAmountMsat, 0n)
+		);
+		if (
+			!this.writeSettleDecisions(
+				'commit a set with a part on an asset channel',
+				onAssetChannels,
+				preimage,
+				[{ type: 'payment_state', paymentHash: hashHex, payment: completed }]
+			)
+		) {
+			return failSet('write', TEMPORARY_NODE_FAILURE);
+		}
+		Object.assign(payment, completed);
+		delete payment.unresolved;
+		return 'committed';
 	}
 
 	/**
@@ -25198,9 +32919,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private failRejectedMppPart(
 		channelId: Buffer,
 		htlcId: bigint,
-		failureCode: number
+		failureCode: number,
+		/** What the part counted for, told with incorrect_or_unknown_payment_details. */
+		valueMsat?: bigint
 	): void {
-		const fail = this.rejectedPartFail(channelId, htlcId, failureCode);
+		const fail = this.rejectedPartFail(
+			channelId,
+			htlcId,
+			failureCode,
+			valueMsat
+		);
 		if (fail()) return;
 		this.owedHeldForwardFailures.set(`${channelId.toString('hex')}:${htlcId}`, {
 			inChannelIdHex: channelId.toString('hex'),
@@ -25254,13 +32982,33 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private rejectedPartFail(
 		channelId: Buffer,
 		htlcId: bigint,
-		failureCode: number
+		failureCode: number,
+		valueMsat?: bigint
 	): () => boolean {
 		const secretKey = `${channelId.toString('hex')}:${htlcId}`;
 		return (): boolean => {
 			const sharedSecret = this.receivedHtlcSharedSecrets.get(secretKey);
+			// BOLT 4: incorrect_or_unknown_payment_details carries the HTLC's
+			// amount and the height (issue #2098, step 8: a set of asset parts
+			// failed back for a part too near its expiry). An asset part's
+			// amount is what it counted for, as the node's other refusals of
+			// an asset part tell it; after a restart, its carrier.
+			const detailsMsat =
+				failureCode === INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS
+					? valueMsat ??
+					  this.channelManager
+							.getChannel(channelId)
+							?.getFullState()
+							.htlcs.get(`received-${htlcId}`)?.amountMsat
+					: undefined;
 			const reason = sharedSecret
-				? createFailureMessage(sharedSecret, failureCode)
+				? createFailureMessage(
+						sharedSecret,
+						failureCode,
+						detailsMsat !== undefined
+							? this.incorrectPaymentDetailsData(detailsMsat)
+							: undefined
+				  )
 				: Buffer.alloc(FAILURE_MESSAGE_LENGTH);
 			const result = this.channelManager.failHtlc(channelId, htlcId, reason);
 			if (!result.ok || result.sendsWithheld) {
@@ -25305,6 +33053,35 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		declaredMsat: bigint,
 		htlcMsat: bigint
 	): void {
+		// #2187 Step 4b, section 3: a channel of the private splice profile
+		// writes its decision before its fulfil.
+		if (this.profileChannel(channelId)) {
+			this.settleProfilePayment(
+				channelId,
+				htlcId,
+				paymentHash,
+				preimage,
+				declaredMsat,
+				htlcMsat
+			);
+			return;
+		}
+		// An asset channel's provider can refuse the settlement: there the
+		// invoice is paid only once the channel has taken the fulfil.
+		if (
+			this.channelManager.getChannel(channelId)?.getFullState()
+				.auxiliaryState !== undefined
+		) {
+			this.settleAuxiliaryPayment(
+				channelId,
+				htlcId,
+				paymentHash,
+				preimage,
+				declaredMsat,
+				htlcMsat
+			);
+			return;
+		}
 		const hashHex = paymentHash.toString('hex');
 		// Clean up shared secret on fulfillment
 		this.cleanupHtlcSharedSecret(`${channelId.toString('hex')}:${htlcId}`);
@@ -25322,6 +33099,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const payment = this.payments.get(hashHex);
 		if (payment) {
 			payment.status = PaymentStatus.COMPLETED;
+			delete payment.unresolved;
 			payment.completedAt = Date.now();
 			payment.settledHtlcs = [`${channelId.toString('hex')}:${htlcId}`];
 			if (payment.amountMsat === 0n) payment.amountMsat = declaredMsat;
@@ -25333,23 +33111,42 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// fulfill message now commit as ONE transition rather than as a
 		// transaction followed by an independent send.
 		const settledPayment = this.payments.get(hashHex);
-		this.withStagedMutations(
-			[
-				{ type: 'delete_payment_secret', paymentHash: hashHex },
-				...(settledPayment
-					? [
-							{
-								type: 'payment_state' as const,
-								paymentHash: hashHex,
-								payment: settledPayment
-							}
-					  ]
-					: [])
-			],
-			() => {
-				this.channelManager.fulfillHtlc(channelId, htlcId, preimage);
+		const decision: RecoveryMutation[] = [
+			{ type: 'delete_payment_secret', paymentHash: hashHex },
+			...(settledPayment
+				? [
+						{
+							type: 'payment_state' as const,
+							paymentHash: hashHex,
+							payment: settledPayment
+						}
+				  ]
+				: [])
+		];
+		if (this.channelManager.finalUpdateStatus(channelId.toString('hex'))) {
+			// An already recorded decision is re-driven from the durable incoming add.
+			// Persist it before releasing the preimage through the separate final signer.
+			if (
+				!this.commitMutations(
+					'final channel receive settlement',
+					decision,
+					RecoveryCriticality.SafetyCritical
+				)
+			) {
+				throw new Error('Could not retain final channel payment settlement');
 			}
-		);
+			const fulfilled = this.channelManager.fulfillHtlc(
+				channelId,
+				htlcId,
+				preimage
+			);
+			if (!fulfilled.ok)
+				throw new Error(fulfilled.error ?? 'Final settlement was not admitted');
+		} else {
+			this.withStagedMutations(decision, () => {
+				this.channelManager.fulfillHtlc(channelId, htlcId, preimage);
+			});
+		}
 		// Note: commitment_signed is NOT sent here — it's sent by
 		// ChannelManager.handleRevokeAndAck after detecting FULFILLED HTLCs.
 		// The htlc:forwarded event fires synchronously during handleRevokeAndAck
@@ -25374,6 +33171,700 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 	}
 
+	/**
+	 * Asset channels: invoice settlements the provider refused, by
+	 * `<channel id hex>:<HTLC id>`, each as the call that makes it again.
+	 */
+	private readonly auxiliarySettlementsOwed = new Map<
+		string,
+		() => ChannelResult
+	>();
+
+	/**
+	 * fulfillPayment for an HTLC of an asset channel. The provider is asked
+	 * before the channel takes a settlement and can refuse it, so the order
+	 * of an ordinary channel (record the payment as received, then fulfil)
+	 * would report an invoice paid whose units this node does not hold.
+	 * Here the invoice is COMPLETED and payment:received emitted only once
+	 * fulfillHtlc has returned ok. The completed record still commits with
+	 * the fulfil, in one transition, as for an ordinary channel.
+	 *
+	 * A refusal writes nothing: the payment stays PENDING, the HTLC stays
+	 * committed, and the settlement is owed. It is made again from the
+	 * node's periodic work and on each block (retryAuxiliaryOwed), and by
+	 * the replay of the HTLC after a reconnect or a restart, until the
+	 * channel takes it or the HTLC expires.
+	 */
+	private settleAuxiliaryPayment(
+		channelId: Buffer,
+		htlcId: bigint,
+		paymentHash: Buffer,
+		preimage: Buffer,
+		declaredMsat: bigint,
+		htlcMsat: bigint
+	): ChannelResult {
+		const hashHex = paymentHash.toString('hex');
+		const key = `${channelId.toString('hex')}:${htlcId}`;
+		// The chain monitors learn the preimage whatever the provider says.
+		this.channelManager.recordPreimage(paymentHash, preimage);
+		const payment = this.payments.get(hashHex);
+		// An HTLC that holds units marks the records it pays; a plain
+		// bitcoin HTLC an asset channel took from its peer does not.
+		const carriesUnits =
+			this.channelManager
+				.getChannel(channelId)
+				?.getFullState()
+				.htlcs.get(`received-${htlcId}`)?.auxiliaryAmount !== undefined;
+		const completed: IPaymentInfo | undefined = payment
+			? {
+					...payment,
+					status: PaymentStatus.COMPLETED,
+					completedAt: Date.now(),
+					settledHtlcs: [key],
+					...(carriesUnits ? { auxiliary: true as const } : {})
+			  }
+			: undefined;
+		if (completed) {
+			if (completed.amountMsat === 0n) completed.amountMsat = declaredMsat;
+			recordReceivedMsat(completed, htlcMsat);
+		}
+		const invoice = this.invoices.get(hashHex);
+		const markedInvoice: IInvoiceInfo | undefined =
+			carriesUnits && invoice && invoice.auxiliary !== true
+				? { ...invoice, auxiliary: true }
+				: undefined;
+		const staged: RecoveryMutation[] = [
+			...(markedInvoice
+				? [
+						{
+							type: 'invoice_state' as const,
+							paymentHash: hashHex,
+							invoice: markedInvoice
+						}
+				  ]
+				: []),
+			{ type: 'delete_payment_secret', paymentHash: hashHex },
+			...(completed
+				? [
+						{
+							type: 'payment_state' as const,
+							paymentHash: hashHex,
+							payment: completed
+						}
+				  ]
+				: [])
+		];
+		let result: ChannelResult | undefined;
+		if (this.recovery) this.stagedMutations.push(...staged);
+		try {
+			result = this.channelManager.fulfillHtlc(channelId, htlcId, preimage);
+		} finally {
+			if (this.recovery) {
+				if (!result?.ok) {
+					// Nothing of a settlement that was not made is written.
+					for (const mutation of staged) {
+						const at = this.stagedMutations.indexOf(mutation);
+						if (at !== -1) this.stagedMutations.splice(at, 1);
+					}
+				}
+				this.flushStagedMutations();
+			}
+		}
+		if (!result.ok) {
+			this.auxiliarySettlementsOwed.set(key, () =>
+				this.settleAuxiliaryPayment(
+					channelId,
+					htlcId,
+					paymentHash,
+					preimage,
+					declaredMsat,
+					htlcMsat
+				)
+			);
+			this.emitStructuredLog('payment', 'asset_settlement_refused', {
+				paymentHash: hashHex,
+				channelId: channelId.toString('hex'),
+				htlcId: htlcId.toString(),
+				reason: result.error ?? 'refused'
+			});
+			return result;
+		}
+		this.auxiliarySettlementsOwed.delete(key);
+		this.cleanupHtlcSharedSecret(key);
+		this.clearJitSkim(hashHex);
+		this.paymentSecrets.delete(hashHex);
+		if (payment && completed) {
+			Object.assign(payment, completed);
+			// Settled by an HTLC this wallet holds: no longer unresolved.
+			delete payment.unresolved;
+		}
+		if (invoice && markedInvoice) invoice.auxiliary = true;
+		if (this.storage) {
+			try {
+				this.persistChannel(channelId);
+			} catch {
+				/* best-effort */
+			}
+		}
+		if (payment) {
+			this.emit('payment:received', payment);
+			this.emitInvoiceSettled(paymentHash, payment);
+			this.emitStructuredLog('payment', 'received', {
+				paymentHash: hashHex,
+				amountMsat: Number(payment.amountMsat),
+				status: payment.status
+			});
+		}
+		return result;
+	}
+
+	/**
+	 * Asset channels: take up again what a refusal of the provider left
+	 * owed (see ChannelManager.retryAuxiliaryOwed). A node without a
+	 * provider returns at the first line.
+	 */
+	private retryAuxiliaryOwed(): void {
+		if (!this.auxiliaryChannels) return;
+		try {
+			this.channelManager.retryAuxiliaryOwed((channelId, htlcId, kind) => {
+				// A held HTLC is settled or cancelled as its set, by the hold
+				// logic, so that the invoice and its records follow the outcome.
+				const heldHash = this.heldHashOf(channelId, htlcId);
+				if (heldHash !== undefined) {
+					const paymentHash = Buffer.from(heldHash, 'hex');
+					let done = false;
+					try {
+						done =
+							kind === 'fail'
+								? this.cancelHeldHtlc(paymentHash)
+								: this.settleHeldHtlc(paymentHash);
+					} catch {
+						// Nothing was done: it stays owed.
+					}
+					return {
+						ok: done,
+						actions: [],
+						...(done ? {} : { error: 'The held HTLC is still owed' })
+					};
+				}
+				// Issue #2098: the incoming leg of a forward is settled or failed
+				// by the forward's own path, which lets its link go only with
+				// the removal the channel takes.
+				if (this.linkedForward(channelId, htlcId)) {
+					this.settleForwardsOwedUpstream(channelId);
+					const entry = this.channelManager
+						.getChannel(channelId)
+						?.getFullState()
+						.htlcs.get(`received-${htlcId}`);
+					const done = !entry || entry.state !== HtlcState.COMMITTED;
+					return {
+						ok: done,
+						actions: [],
+						...(done ? {} : { error: 'The forward is still owed' })
+					};
+				}
+				return kind === 'fulfill'
+					? this.auxiliarySettlementsOwed.get(
+							`${channelId.toString('hex')}:${htlcId}`
+					  )?.()
+					: undefined;
+			});
+		} catch (err) {
+			this.emit('node:error', {
+				code: 'CHANNEL_ERROR',
+				message: `Asset channel retry failed: ${
+					err instanceof Error ? err.message : String(err)
+				}`,
+				timestamp: Date.now()
+			});
+		}
+		// A settlement whose HTLC the channel no longer owes is forgotten.
+		for (const key of [...this.auxiliarySettlementsOwed.keys()]) {
+			const [channelHex, id] = key.split(':');
+			if (
+				!this.channelManager.owesAuxiliaryRemoval(
+					Buffer.from(channelHex, 'hex'),
+					BigInt(id)
+				)
+			) {
+				this.auxiliarySettlementsOwed.delete(key);
+			}
+		}
+	}
+
+	/**
+	 * Asset channels, when the node is restored and before it takes new
+	 * work. An outgoing asset payment is recorded, with the HTLC id it was
+	 * prepared for, before its HTLC enters the channel. A stop between the
+	 * two leaves a PENDING record for an HTLC that never existed, under an
+	 * id the channel gives to its next HTLC. Such a part is in neither the
+	 * channel's HTLCs nor the outcomes the channel keeps, and the channel
+	 * has not handed its id out. It is taken off the record with its HTLC
+	 * mapping, a payment left with no HTLC in a channel ends FAILED in the
+	 * same write, and the host is told through onHtlcResolved with the
+	 * outcome 'never-sent', again at every restore until the callback has
+	 * returned.
+	 *
+	 * A part whose id the channel has handed out is left alone: it entered
+	 * the channel, and what became of it was reported as its outcome. An
+	 * ordinary payment is not looked at.
+	 */
+	private endAuxiliaryPaymentsNeverSent(): void {
+		if (!this.auxiliaryChannels) return;
+		for (const [hashHex, payment] of [...this.payments]) {
+			if (
+				payment.direction !== PaymentDirection.OUTGOING ||
+				(payment.auxiliary !== true && !payment.metadata?._auxiliaryChannelId)
+			) {
+				continue;
+			}
+			const paymentHash = Buffer.from(hashHex, 'hex');
+			try {
+				// Issue #2098, step 9: a payment sent in parts may have a part
+				// never sent beside one out after it was given up, so its pass
+				// runs for every record of it that has not completed.
+				if (
+					payment.status === PaymentStatus.PENDING ||
+					(payment.status === PaymentStatus.FAILED &&
+						this.auxiliaryPartsSent(payment) !== undefined)
+				) {
+					this.dropAuxiliaryPartsNeverSent(paymentHash, payment);
+				}
+				this.reportAuxiliaryPartsNeverSent(paymentHash, payment);
+			} catch (err) {
+				this.emitStructuredLog('payment', 'asset_never_sent_pass_failed', {
+					paymentHash: hashHex,
+					error: err instanceof Error ? err.message : String(err)
+				});
+			}
+		}
+	}
+
+	/**
+	 * The first half of endAuxiliaryPaymentsNeverSent, for one PENDING
+	 * record. With `only`, the never-offered listener's (#2187 Step 4a,
+	 * section 10 step 2): that one key ends as never sent without its
+	 * channel's tests, the other keys still decide whether the payment is
+	 * live, memory changes only once the write has committed, and a write
+	 * that does not commit throws N3.
+	 */
+	private dropAuxiliaryPartsNeverSent(
+		paymentHash: Buffer,
+		payment: IPaymentInfo,
+		only?: string
+	): void {
+		const hashHex = paymentHash.toString('hex');
+		const neverSent: Record<string, string> = {};
+		const kept: Record<string, string> = {};
+		let live = false;
+		// Issue #2098, step 9: a payment sent in parts counts a part whose
+		// fail is not yet irrevocable as live, as the in-flight view does, and
+		// is not failed while a preimage of it is stored or it is unresolved.
+		const inParts = this.auxiliaryPartsSent(payment);
+		// A channel of the private splice profile, read once (#2187 Step 4a,
+		// section 11 with v1.1 SHOULD-1).
+		const offered = new Map<
+			string,
+			ReturnType<ChannelManager['assetPaymentsOffered']>
+		>();
+		const unread = new Set<string>();
+		for (const [key, amount] of Object.entries(
+			this.auxiliaryPartAmounts(payment)
+		)) {
+			if (key === only) {
+				neverSent[key] = amount;
+				continue;
+			}
+			const [channelHex, htlcKey] = key.split(':');
+			const id = BigInt(htlcKey.slice('offered-'.length));
+			const channelId = Buffer.from(channelHex, 'hex');
+			const state = this.channelManager.getChannel(channelId)?.getFullState();
+			// #2187 Step 4b, section 12 (4a's NOTE-8): a read that throws
+			// keeps that channel's keys this pass, counted live, once per
+			// channel, and the payment's other keys go on.
+			if (unread.has(channelHex)) {
+				kept[key] = amount;
+				live = true;
+				continue;
+			}
+			if (!state && !offered.has(channelHex))
+				try {
+					offered.set(
+						channelHex,
+						this.channelManager.assetPaymentsOffered(channelId)
+					);
+				} catch {
+					unread.add(channelHex);
+					kept[key] = amount;
+					live = true;
+					continue;
+				}
+			const view = state ? undefined : offered.get(channelHex);
+			if (view) {
+				// v1.1 MUST-1: never sent when the view lists no offered HTLC
+				// at that id and hash and has not handed the id out; a listed
+				// one is live; any other was offered and is live while its
+				// mapping stands, since every delivered end deletes the mapping
+				// first, while an irrevocable fulfil leaves the view before its
+				// preimage reaches the node.
+				const listed = view.htlcs.some(
+					(h): boolean => h.id === id && h.paymentHash.equals(paymentHash)
+				);
+				const never = !listed && view.nextLocalHtlcId <= id;
+				if (never && only === undefined) {
+					neverSent[key] = amount;
+					continue;
+				}
+				kept[key] = amount;
+				if (listed || (!never && this.htlcPaymentMap.get(key) === hashHex))
+					live = true;
+				continue;
+			}
+			const entry = state?.htlcs.get(htlcKey);
+			const inChannel =
+				entry !== undefined && entry.paymentHash.equals(paymentHash);
+			const outcome = state?.auxiliaryState?.resolvedHtlcs?.get(
+				`${HtlcDirection.OFFERED}:${id}`
+			);
+			const reported =
+				outcome !== undefined && outcome.paymentHash.equals(paymentHash);
+			if (
+				only === undefined &&
+				state?.auxiliaryState &&
+				!inChannel &&
+				!reported &&
+				state.localHtlcCounter <= id
+			) {
+				neverSent[key] = amount;
+				continue;
+			}
+			kept[key] = amount;
+			if (
+				inChannel &&
+				((entry.state !== HtlcState.FULFILLED &&
+					entry.state !== HtlcState.FAILED) ||
+					(inParts !== undefined &&
+						entry.state === HtlcState.FAILED &&
+						!LightningNode.isOfferedFailIrrevocable(entry)))
+			) {
+				live = true;
+			}
+		}
+		const dropped = Object.keys(neverSent);
+		if (dropped.length === 0) return;
+		// The listener's write is staged on a copy until it commits.
+		const target: IPaymentInfo = only === undefined ? payment : { ...payment };
+		const metadata: Record<string, string> = { ...target.metadata };
+		if (Object.keys(kept).length > 0) {
+			metadata._auxiliaryPartAmounts = JSON.stringify(kept);
+		} else {
+			delete metadata._auxiliaryPartAmounts;
+		}
+		if (inParts) {
+			for (const key of dropped) delete inParts[key];
+			metadata._auxiliaryPartsSent = JSON.stringify(inParts);
+		}
+		if (this.auxiliaryChannels?.onHtlcResolved) {
+			// Kept beside the payment until the host has been told.
+			metadata._auxiliaryNeverSent = JSON.stringify({
+				...this.auxiliaryNeverSentParts(payment),
+				...neverSent
+			});
+		}
+		target.metadata = metadata;
+		if (inParts && target.status !== PaymentStatus.COMPLETED) {
+			this.applyAssetPartsFigures(target);
+		}
+		const mutations: RecoveryMutation[] = [];
+		for (const key of dropped) {
+			if (this.htlcPaymentMap.get(key) !== hashHex) continue;
+			if (only === undefined) this.htlcPaymentMap.delete(key);
+			mutations.push({ type: 'delete_htlc_payment_mapping', htlcKey: key });
+		}
+		// The listener's record may have ended meanwhile: it fails only while
+		// PENDING, as a part sent in parts does.
+		const fails =
+			inParts || only !== undefined
+				? !live &&
+				  target.status === PaymentStatus.PENDING &&
+				  !this.preimages.has(hashHex) &&
+				  target.unresolved === undefined
+				: !live;
+		if (fails) {
+			target.status = PaymentStatus.FAILED;
+			target.completedAt = Date.now();
+			target.failureReason = boundedFailureReason(
+				'The asset payment was recorded and never sent: its HTLC did not enter the channel'
+			);
+		}
+		mutations.push({
+			type: 'payment_state',
+			paymentHash: hashHex,
+			payment: target
+		});
+		const committed = this.commitMutations(
+			'end an asset payment that never left',
+			mutations,
+			RecoveryCriticality.SafetyCritical
+		);
+		if (only !== undefined) {
+			if (!committed) throw new Error(PROFILE_PAYMENT_TEXTS.neverOffered);
+			Object.assign(payment, target);
+			for (const key of dropped) {
+				if (this.htlcPaymentMap.get(key) === hashHex)
+					this.htlcPaymentMap.delete(key);
+				this.assetPartSends.delete(key);
+			}
+		}
+		this.emitStructuredLog('payment', 'asset_payment_never_sent', {
+			paymentHash: hashHex,
+			parts: dropped.join(','),
+			status: payment.status
+		});
+		if (fails) {
+			// Nobody listens while the node is being built: the event is for
+			// whoever subscribes as soon as it is.
+			setImmediate(() => {
+				if (!this._destroyed) this.emit('payment:failed', payment);
+			});
+		}
+	}
+
+	/**
+	 * The never-offered listener (#2187 Step 4a, section 10 with v1.1
+	 * SHOULD-3): the part at `htlcId` ends as never sent, by the restore's
+	 * write, and its mapping goes in that write; the host is told once the
+	 * delivery is acked. With no mapping it is a delivery again after a
+	 * crash, or the close of an add the node never recorded, and nothing is
+	 * written. A mapping with no outgoing payment that lists the part is
+	 * deleted. It returns only once the mapping is gone on disk, and throws
+	 * N3 otherwise, so the delivery is tried again and the id stays held.
+	 */
+	private endAssetPartNeverOffered(channelId: Buffer, htlcId: bigint): void {
+		const key = `${channelId.toString('hex')}:offered-${htlcId}`;
+		const hashHex = this.htlcPaymentMap.get(key);
+		if (hashHex === undefined) return;
+		const payment = this.payments.get(hashHex);
+		if (
+			!payment ||
+			payment.direction !== PaymentDirection.OUTGOING ||
+			this.auxiliaryPartAmounts(payment)[key] === undefined
+		) {
+			if (
+				!this.commitMutations(
+					'release a never-offered asset part',
+					[{ type: 'delete_htlc_payment_mapping', htlcKey: key }],
+					RecoveryCriticality.SafetyCritical
+				)
+			)
+				throw new Error(PROFILE_PAYMENT_TEXTS.neverOffered);
+			this.htlcPaymentMap.delete(key);
+			return;
+		}
+		const paymentHash = Buffer.from(hashHex, 'hex');
+		// After the ack, and before the payment:failed the write below
+		// queues: a host that retries from either finds the id free (the
+		// diff review's SHOULD-2). The record is read again then, since a
+		// retry may have replaced it.
+		setImmediate((): void => {
+			const current = this.payments.get(hashHex);
+			if (!this._destroyed && current)
+				this.reportNeverSentContained(paymentHash, current);
+		});
+		this.dropAuxiliaryPartsNeverSent(paymentHash, payment, key);
+	}
+
+	/**
+	 * Each block, a mapped part on a channel of the private splice profile
+	 * whose add is in no outbox (admission answered ok while its append and
+	 * the read after it threw) ends as the never-offered listener ends one,
+	 * by the restore's rule (#2187 Step 4a, section 11, the diff review's
+	 * SHOULD-1): the outbox lists no offered HTLC at its id and hash and has
+	 * not handed the id out. Its mapping then no longer holds the channel's
+	 * next id. Never throws.
+	 */
+	private endProfilePartsNeverSent(): void {
+		const offered = new Map<
+			string,
+			ReturnType<ChannelManager['assetPaymentsOffered']>
+		>();
+		for (const [key, hashHex] of [...this.htlcPaymentMap]) {
+			const [channelHex, rest] = key.split(':offered-');
+			if (!channelHex || rest === undefined) continue;
+			try {
+				const channelId = Buffer.from(channelHex, 'hex');
+				if (this.channelManager.getChannel(channelId)) continue;
+				if (!offered.has(channelHex))
+					offered.set(
+						channelHex,
+						this.channelManager.assetPaymentsOffered(channelId)
+					);
+				const view = offered.get(channelHex);
+				const id = BigInt(rest);
+				if (
+					!view ||
+					view.nextLocalHtlcId > id ||
+					view.htlcs.some(
+						(h): boolean =>
+							h.id === id && h.paymentHash.toString('hex') === hashHex
+					)
+				)
+					continue;
+				this.endAssetPartNeverOffered(channelId, id);
+			} catch (err) {
+				this.emitStructuredLog('payment', 'asset_never_sent_pass_failed', {
+					paymentHash: hashHex,
+					error: err instanceof Error ? err.message : String(err)
+				});
+			}
+		}
+	}
+
+	/**
+	 * Each block, tell the host of the never-sent parts of a channel of the
+	 * private splice profile it has not been told of (#2187 Step 4a, v1.1
+	 * SHOULD-3): their ids are reused once it has. Never throws.
+	 */
+	private reportProfilePartsNeverSent(): void {
+		if (!this.auxiliaryChannels?.onHtlcResolved) return;
+		for (const [hashHex, payment] of [...this.payments]) {
+			if (!payment.metadata?._auxiliaryNeverSent) continue;
+			this.reportNeverSentContained(Buffer.from(hashHex, 'hex'), payment, true);
+		}
+	}
+
+	/**
+	 * reportAuxiliaryPartsNeverSent, with a fault logged as the restore's
+	 * pass logs one. With `profileOnly`, only for a payment with a part owed
+	 * on a channel of the private splice profile.
+	 */
+	private reportNeverSentContained(
+		paymentHash: Buffer,
+		payment: IPaymentInfo,
+		profileOnly = false
+	): void {
+		try {
+			if (
+				profileOnly &&
+				!Object.keys(this.auxiliaryNeverSentParts(payment)).some(
+					(key): boolean => {
+						const channelHex = key.split(':')[0];
+						return (
+							!this.channelManager.getChannel(Buffer.from(channelHex, 'hex')) &&
+							this.channelManager['assetProfileChannel'](channelHex)
+						);
+					}
+				)
+			)
+				return;
+			this.reportAuxiliaryPartsNeverSent(paymentHash, payment);
+		} catch (err) {
+			this.emitStructuredLog('payment', 'asset_never_sent_pass_failed', {
+				paymentHash: paymentHash.toString('hex'),
+				error: err instanceof Error ? err.message : String(err)
+			});
+		}
+	}
+
+	/** The second half: tell the host of the parts it has not been told of. */
+	private reportAuxiliaryPartsNeverSent(
+		paymentHash: Buffer,
+		payment: IPaymentInfo
+	): void {
+		const callback = this.auxiliaryChannels?.onHtlcResolved;
+		if (!callback || !payment.metadata?._auxiliaryNeverSent) return;
+		const owed = this.auxiliaryNeverSentParts(payment);
+		let told = 0;
+		for (const key of Object.keys(owed)) {
+			const [channelHex, htlcKey] = key.split(':');
+			const channelId = Buffer.from(channelHex, 'hex');
+			const state = this.channelManager.getChannel(channelId)?.getFullState();
+			const peerPubkey = this.channelManager.getPeerForChannel(channelId);
+			// A channel of the private splice profile has no state to give
+			// (#2187 Step 4a, section 11). A read that throws skips the key,
+			// owed for the next pass (#2187 Step 4b, section 12).
+			let profile = false;
+			try {
+				profile =
+					!state &&
+					this.channelManager.assetPaymentsOffered(channelId) !== undefined;
+			} catch {
+				continue;
+			}
+			if ((!state && !profile) || !peerPubkey) continue;
+			try {
+				callback({
+					htlcId: BigInt(htlcKey.slice('offered-'.length)),
+					direction: HtlcDirection.OFFERED,
+					paymentHash: Buffer.from(paymentHash),
+					auxiliaryAmount: 0n,
+					outcome: 'never-sent',
+					...(state && { state }),
+					peerPubkey,
+					channelId
+				});
+			} catch (err) {
+				this.emit('node:error', {
+					code: 'CHANNEL_ERROR',
+					message: `Asset resolution callback failed for a payment that never left (channel ${channelHex}): ${
+						err instanceof Error ? err.message : String(err)
+					}`,
+					timestamp: Date.now()
+				});
+				continue;
+			}
+			delete owed[key];
+			told++;
+		}
+		if (told === 0) return;
+		const metadata: Record<string, string> = { ...payment.metadata };
+		if (Object.keys(owed).length > 0) {
+			metadata._auxiliaryNeverSent = JSON.stringify(owed);
+		} else {
+			delete metadata._auxiliaryNeverSent;
+		}
+		payment.metadata = metadata;
+		this.persistPayment(paymentHash);
+	}
+
+	/** The parts of a payment that never left and the host has not been told of. */
+	private auxiliaryNeverSentParts(
+		payment: IPaymentInfo
+	): Record<string, string> {
+		const raw = payment.metadata?._auxiliaryNeverSent;
+		const parts: Record<string, string> = {};
+		if (!raw) return parts;
+		try {
+			const parsed: unknown = JSON.parse(raw);
+			if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+				return parts;
+			}
+			for (const [key, value] of Object.entries(parsed)) {
+				if (
+					/^[0-9a-f]{64}:offered-(0|[1-9][0-9]*)$/.test(key) &&
+					typeof value === 'string'
+				) {
+					parts[key] = value;
+				}
+			}
+		} catch {
+			// Nothing readable is owed.
+		}
+		return parts;
+	}
+
+	/** The hash a received HTLC is held for, when it is a part of a held set. */
+	private heldHashOf(channelId: Buffer, htlcId: bigint): string | undefined {
+		for (const [hashHex, parts] of this.heldHtlcs) {
+			if (
+				parts.some((h) => h.htlcId === htlcId && h.channelId.equals(channelId))
+			) {
+				return hashHex;
+			}
+		}
+		return undefined;
+	}
+
 	private handleForwardHtlc(
 		inChannelId: Buffer,
 		inHtlcId: bigint,
@@ -25390,7 +33881,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		},
 		incomingAmountMsat: bigint,
 		incomingCltvExpiry: number,
-		incomingBlindingPoint?: Buffer
+		incomingBlindingPoint?: Buffer,
+		/**
+		 * Issue #2098, step 3: the HTLC came in on an asset channel carrying
+		 * these units, under these records. `incomingAmountMsat` is then its
+		 * carrier, never what it is worth.
+		 */
+		assetIncoming?: IAssetIncomingLeg
 	): void {
 		const { hopPayload, nextPacket, sharedSecret } = processed;
 		const inHtlcSecretKey = `${inChannelId.toString('hex')}:${inHtlcId}`;
@@ -25484,7 +33981,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// UPDATE-flagged codes carry the BOLT 4 fixed fields for that code (see
 		// updateFlaggedFailureData); without them the payer cannot tell what
 		// amount or expiry was rejected.
-		const failIncoming = (
+		const failIncomingNow = (
 			failureCode: number,
 			fields?: { htlcMsat?: bigint; cltvExpiry?: number }
 		): boolean => {
@@ -25511,7 +34008,52 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// can only send a zeroed packet the payer cannot decrypt.
 			if (result.ok === false) return false;
 			this.cleanupHtlcSharedSecret(inHtlcSecretKey);
+			// #2187 Step 5a (section 4): a plain final inbound's own end.
+			this.recordFinalIncomingEnd(inChannelId, inHtlcId, 'failed');
+			// #2187 Step 5b1 (v1.1 SHOULD-1): a profile inbound's resolution.
+			this.recordProfileResolution(inChannelId, inHtlcId, 'fail');
 			return true;
+		};
+
+		// Issue #2098: a node that stopped after it wrote that it asks its host
+		// about this HTLC, and before it kept an answer, asks again only if the
+		// forward still passes the checks made before the ask. A refusal before
+		// then tells the host that the outgoing leg was never offered, since
+		// whatever it answered before the stop no longer stands.
+		const askedBefore =
+			auxiliaryForwards.enabled && this.forwardAskedOf(inChannelId, inHtlcId);
+		let askSettled = false;
+		let assetChannelNamed: Buffer | undefined;
+		// The ordinary channel an incoming asset leg is to go on over, once
+		// found: the channel a host told never-offered is told of.
+		let ordinaryChannelNamed: Buffer | undefined;
+		// Whether the incoming HTLC's row says the node asks its host about
+		// it: before a stop, or here.
+		let marked = askedBefore;
+		const failIncoming = (
+			failureCode: number,
+			fields?: { htlcMsat?: bigint; cltvExpiry?: number }
+		): boolean => {
+			// Issue #2098, step 3: an asset HTLC the node asked its host about
+			// and now refuses before anything is offered has its decision to
+			// fail written with the asset channel first. A failure the channel
+			// does not take then is driven from that record after a restart,
+			// and the host is never asked about it again.
+			if (assetIncoming && marked)
+				this.markForwardFailed(inChannelId, inHtlcId);
+			// Issue #2098, step 5: told before the failure, so that the incoming
+			// HTLC carries the mark by which its own end is kept, whenever its
+			// removal turns irrevocable.
+			if (askedBefore && !askSettled) {
+				askSettled = true;
+				this.tellForwardNeverOffered(
+					paymentHash,
+					inChannelId,
+					inHtlcId,
+					assetChannelNamed ?? ordinaryChannelNamed
+				);
+			}
+			return failIncomingNow(failureCode, fields);
 		};
 
 		if (blindedCleartextFields) {
@@ -25521,6 +34063,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				inHtlcId: Number(inHtlcId)
 			});
 			failIncoming(INVALID_ONION_PAYLOAD);
+			return;
+		}
+
+		// Issue #2098, step 3: an incoming asset leg inside a blinded path is
+		// never forwarded (the asset gate sends none here; this keeps it so).
+		if (assetIncoming && isBlindedForward) {
+			failIncoming(TEMPORARY_CHANNEL_FAILURE);
 			return;
 		}
 
@@ -25584,6 +34133,77 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			return;
 		}
 
+		// Issue #2098, step 5: a forward with an asset leg needs room between
+		// its two expiries for an outgoing leg that times out on the chain to
+		// be failed back before the incoming deadline takes the incoming
+		// channel there too (ASSET_FORWARD_MIN_CLTV_DELTA). It needs no answer
+		// of the host's, so it is judged before the host is asked.
+		const assetDeltaShort =
+			incomingCltvExpiry - forwardCltv < ASSET_FORWARD_MIN_CLTV_DELTA;
+		// Issue #2098, step 5: a channel holding as many ends of forward legs
+		// as the node keeps for one, its host not taking them, takes no more.
+		const refuseLegEndsFull = (channelId: Buffer): boolean => {
+			if (!this.forwardLegEndsFull(channelId)) return false;
+			this.emitStructuredLog('htlc', 'asset_forward_declined', {
+				paymentHash: paymentHash.toString('hex'),
+				inChannelId: inChannelId.toString('hex'),
+				inHtlcId: Number(inHtlcId),
+				reason: `the channel ${channelId.toString(
+					'hex'
+				)} holds ends of forward legs that its host has not taken`
+			});
+			failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			return true;
+		};
+		// Issue #2098, step 5: an incoming asset leg on a channel of the fixed
+		// mode is claimed on the chain with a fee coin, so the pool is looked
+		// at before the host is asked (assetForwardFeeRefusal).
+		const refuseIncomingFee = (): boolean => {
+			// #2187 Step 6c2 (2.1): an incoming leg of the private splice
+			// profile counts its 2 sponsor coins before the host is asked, on
+			// every node; a read that throws refuses.
+			const sponsorRefusal = this.profilePaymentsOn()
+				? this.profileInLeg(inChannelId, 0).refusal
+				: undefined;
+			if (sponsorRefusal) {
+				this.emitStructuredLog('htlc', 'asset_forward_declined', {
+					paymentHash: paymentHash.toString('hex'),
+					inChannelId: inChannelId.toString('hex'),
+					inHtlcId: Number(inHtlcId),
+					reason: sponsorRefusal
+				});
+				failIncoming(TEMPORARY_CHANNEL_FAILURE);
+				return true;
+			}
+			if (!assetIncoming) return false;
+			const inState = this.channelManager
+				.getChannel(inChannelId)
+				?.getFullState();
+			if (!isFixedAssetHtlcChannel(inState?.channelType)) return false;
+			const feeRefusal = this.assetForwardFeeRefusal(0);
+			if (!feeRefusal) return false;
+			this.emitStructuredLog('htlc', 'asset_forward_declined', {
+				paymentHash: paymentHash.toString('hex'),
+				inChannelId: inChannelId.toString('hex'),
+				inHtlcId: Number(inHtlcId),
+				reason: feeRefusal
+			});
+			failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			return true;
+		};
+		const refuseAssetDelta = (): void => {
+			this.emitStructuredLog('htlc', 'asset_forward_declined', {
+				paymentHash: paymentHash.toString('hex'),
+				inChannelId: inChannelId.toString('hex'),
+				inHtlcId: Number(inHtlcId),
+				reason: `the expiry delta ${
+					incomingCltvExpiry - forwardCltv
+				} is under ${ASSET_FORWARD_MIN_CLTV_DELTA}`
+			});
+			// BOLT 4: the reported cltv_expiry is the outgoing HTLC's.
+			failIncoming(INCORRECT_CLTV_EXPIRY, { cltvExpiry: forwardCltv });
+		};
+
 		let peerChannelId: Buffer | undefined;
 		if (!outgoingScid && isBlindedForward && outgoingNodeId) {
 			const toPeer = this.findChannelForPeer(
@@ -25604,8 +34224,80 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// the policy checks: the fee/CLTV we enforce is the OUTGOING channel's
 		// effective policy (per-channel override or node defaults).
 		const scidHex = outgoingScid.toString('hex');
-		const outChannelId = peerChannelId ?? this.scidToChannelId.get(scidHex);
+		// A plain final channel's alias, for a cleartext bitcoin leg only
+		// (#2187 Step 1, section 1), or a profile incoming leg (Step 5b1,
+		// section 2). A channel of the private splice profile's alias, for a
+		// bitcoin leg too, only to ask its host (#2187 Step 5a, section 3):
+		// forwardHtlcOnto refuses it without the host's terms. A profile
+		// incoming leg resolves one too (#2187 Step 5b2, section 1), and so
+		// does an overlay incoming leg, which never resolves a plain final
+		// alias (#2187 Step 7, section 1.1).
+		let profileOut = false;
+		const profileAlias = (): Buffer | undefined => {
+			const id = this.profileForwardChannel(scidHex);
+			profileOut = id !== undefined;
+			return id;
+		};
+		const outChannelId =
+			peerChannelId ??
+			this.scidToChannelId.get(scidHex) ??
+			(isBlindedForward
+				? undefined
+				: !assetIncoming || assetIncoming.kind === 'profile'
+				? this.finalForwardChannel(scidHex) ?? profileAlias()
+				: profileAlias());
+		if (!outChannelId && assetIncoming) {
+			// Issue #2098, step 4: a short channel id no channel of this node
+			// has may be one its host gave a quote, in the hint of an asset
+			// invoice, standing for an asset channel (asset in, asset out). The
+			// host is asked. An incoming asset leg never goes to the JIT
+			// intercept: an id the JIT receive minted is refused, and the real
+			// id of a channel whose type has option_scid_alias fails
+			// unknown_next_peer as it always did, neither asked about.
+			if (this.jitReceiveManager?.mintedScid(scidHex) === true) {
+				this.emitStructuredLog('htlc', 'asset_forward_declined', {
+					paymentHash: paymentHash.toString('hex'),
+					inChannelId: inChannelId.toString('hex'),
+					inHtlcId: Number(inHtlcId),
+					reason: 'the onion names a short channel id of the JIT receive'
+				});
+				failIncoming(TEMPORARY_CHANNEL_FAILURE);
+				return;
+			}
+			if (this.isRealScidOfOwnChannel(outgoingScid)) {
+				failIncoming(UNKNOWN_NEXT_PEER);
+				return;
+			}
+			if (assetDeltaShort) {
+				refuseAssetDelta();
+				return;
+			}
+			if (refuseLegEndsFull(inChannelId)) return;
+			if (refuseIncomingFee()) return;
+			this.forwardAssetIntoAsset({
+				inChannelId,
+				inHtlcId,
+				paymentHash,
+				incomingAmountMsat,
+				incomingCltvExpiry,
+				incoming: assetIncoming,
+				forwardAmountMsat: forwardAmount,
+				forwardCltv,
+				shortChannelId: outgoingScid,
+				nextPacket,
+				failIncoming,
+				onMarked: () => {
+					marked = true;
+				},
+				onAsk: () => {
+					askSettled = true;
+				}
+			});
+			return;
+		}
 		if (!outChannelId) {
+			// Read before the JIT intercept, which drops an intent past its expiry.
+			const jitMinted = this.jitReceiveManager?.mintedScid(scidHex) === true;
 			// JIT receive (LSP role): an unknown SCID may be an intercept SCID we
 			// minted for a wallet peer, so hold the HTLC and fund a channel to it
 			// rather than failing. Before the outgoing-policy, fee and CLTV checks
@@ -25632,9 +34324,88 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				});
 				return;
 			}
+			// Issue #2098, step 2: a short channel id no channel of this node
+			// has may be one its host gave a quote, in the hint of an asset
+			// invoice. The host is asked, never for an id the JIT receive
+			// minted nor for the real id of a channel whose type has
+			// option_scid_alias, which fails as it always did.
+			if (
+				!jitMinted &&
+				!isBlindedForward &&
+				this.assetForwardAskable(inChannelId) &&
+				!this.isRealScidOfOwnChannel(outgoingScid)
+			) {
+				if (assetDeltaShort) {
+					refuseAssetDelta();
+					return;
+				}
+				if (refuseLegEndsFull(inChannelId)) return;
+				this.forwardOverAssetChannel({
+					inChannelId,
+					inHtlcId,
+					paymentHash,
+					incomingAmountMsat,
+					incomingCltvExpiry,
+					forwardAmountMsat: forwardAmount,
+					forwardCltv,
+					shortChannelId: outgoingScid,
+					nextPacket,
+					failIncoming,
+					onAsk: () => {
+						askSettled = true;
+					}
+				});
+				return;
+			}
 			failIncoming(UNKNOWN_NEXT_PEER);
 			return;
 		}
+		const namesAssetChannel =
+			profileOut ||
+			this.channelManager.getChannel(outChannelId)?.getFullState()
+				.auxiliaryState !== undefined;
+		if (
+			assetIncoming &&
+			namesAssetChannel &&
+			outChannelId.equals(inChannelId)
+		) {
+			// Issue #2098, step 4: asset in and asset out goes between two asset
+			// channels of this node, never back over the channel the HTLC came
+			// in on.
+			this.emitStructuredLog('htlc', 'asset_forward_declined', {
+				paymentHash: paymentHash.toString('hex'),
+				inChannelId: inChannelId.toString('hex'),
+				inHtlcId: Number(inHtlcId),
+				outChannelId: outChannelId.toString('hex'),
+				reason: 'the onion names the asset channel the HTLC came in on'
+			});
+			failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			return;
+		}
+		if (namesAssetChannel) {
+			assetChannelNamed = outChannelId;
+		}
+		if (assetIncoming && assetChannelNamed === undefined) {
+			ordinaryChannelNamed = outChannelId;
+		}
+		if (
+			assetDeltaShort &&
+			(assetIncoming ||
+				(assetChannelNamed !== undefined &&
+					this.assetForwardAskable(inChannelId)))
+		) {
+			refuseAssetDelta();
+			return;
+		}
+		if (
+			(assetIncoming ||
+				(assetChannelNamed !== undefined &&
+					this.assetForwardAskable(inChannelId))) &&
+			(refuseLegEndsFull(inChannelId) || refuseLegEndsFull(outChannelId))
+		) {
+			return;
+		}
+		if (refuseIncomingFee()) return;
 		// The policy this forward must satisfy. A cleartext payer that is
 		// refused learns our current channel_update from the failure and
 		// retries, so the advertised terms bind at once. A blinded payer
@@ -25704,11 +34475,100 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				});
 				return;
 			}
-			// Fee enforcement: incoming amount must cover outgoing amount + our fee
-			if (incomingAmountMsat < forwardAmount + requiredFee) {
+			// Fee enforcement: incoming amount must cover outgoing amount + our
+			// fee. An incoming asset leg is worth what its host values it at,
+			// not its carrier, so its fee is checked once the host has answered.
+			if (!assetIncoming && incomingAmountMsat < forwardAmount + requiredFee) {
 				failIncoming(FEE_INSUFFICIENT, { htlcMsat: incomingAmountMsat });
 				return;
 			}
+		}
+
+		// Issue #2098, step 4: an HTLC that came in on an asset channel with
+		// units, to go on over another asset channel the onion names. The
+		// checks that need no answer are made, the host is asked what the
+		// incoming HTLC is worth and for the records of the outgoing one, and
+		// the forward goes on when that value covers the amount to forward
+		// and the fee.
+		if (assetIncoming && assetChannelNamed !== undefined) {
+			this.forwardAssetIntoAsset({
+				inChannelId,
+				inHtlcId,
+				paymentHash,
+				incomingAmountMsat,
+				incomingCltvExpiry,
+				incoming: assetIncoming,
+				forwardAmountMsat: forwardAmount,
+				forwardCltv,
+				shortChannelId: outgoingScid,
+				named: outChannelId,
+				nextPacket,
+				failIncoming,
+				onMarked: () => {
+					marked = true;
+				},
+				onAsk: () => {
+					askSettled = true;
+				}
+			});
+			return;
+		}
+
+		// Issue #2098, step 3: an HTLC that came in on an asset channel with
+		// units, to go on over the ordinary channel the onion names. The
+		// checks that need no answer are made, the host is asked what the
+		// incoming HTLC is worth, and the forward goes on when that covers the
+		// amount to forward and the fee.
+		if (assetIncoming) {
+			this.forwardAssetIntoBitcoin({
+				inChannelId,
+				inHtlcId,
+				paymentHash,
+				incomingAmountMsat,
+				incomingCltvExpiry,
+				incoming: assetIncoming,
+				forwardAmountMsat: forwardAmount,
+				forwardCltv,
+				shortChannelId: outgoingScid,
+				outChannelId,
+				requiredFeeMsat: requiredFee,
+				nextPacket,
+				failIncoming,
+				onMarked: () => {
+					marked = true;
+				},
+				onAsk: () => {
+					askSettled = true;
+				}
+			});
+			return;
+		}
+
+		// Issue #2098, step 2: the onion names an asset channel of this node.
+		// The checks that need no answer are made, the host is asked for the
+		// records of the outgoing HTLC, and the forward goes on over it.
+		if (
+			assetChannelNamed !== undefined &&
+			!isBlindedForward &&
+			this.assetForwardAskable(inChannelId)
+		) {
+			this.forwardOverAssetChannel({
+				inChannelId,
+				inHtlcId,
+				paymentHash,
+				incomingAmountMsat,
+				incomingCltvExpiry,
+				forwardAmountMsat: forwardAmount,
+				forwardCltv,
+				shortChannelId: outgoingScid,
+				named: outChannelId,
+				nextPacket,
+				failIncoming,
+				onAsk: () => {
+					askSettled = true;
+				}
+			});
+			return;
 		}
 
 		// The actual onward forward, deferred so an async LSP hold can run it later
@@ -26018,13 +34878,28 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				continue;
 			}
 			const htlc = channel?.getFullState().htlcs.get(`received-${htlcId}`);
+			// #2187 Step 4b: with no Channel, a channel of the private splice
+			// profile owes the fail while it lists the HTLC unresolved; a read
+			// that throws keeps it owed.
+			let profileOwed = false;
+			if (!channel && assetSplicePayments.enabled)
+				try {
+					const read = this.channelManager.assetPaymentsReceivedHtlc(
+						Buffer.from(chanHex, 'hex'),
+						BigInt(htlcId)
+					);
+					profileOwed = read !== undefined && read.resolved === undefined;
+				} catch {
+					profileOwed = true;
+				}
 			// FAILED is still asked: memory has the fail, but its persist may
 			// have failed, and the fail closure is what says it reached disk.
 			const stillOwed =
-				htlc !== undefined &&
-				(htlc.state === HtlcState.COMMITTED ||
-					htlc.state === HtlcState.PENDING ||
-					htlc.state === HtlcState.FAILED);
+				profileOwed ||
+				(htlc !== undefined &&
+					(htlc.state === HtlcState.COMMITTED ||
+						htlc.state === HtlcState.PENDING ||
+						htlc.state === HtlcState.FAILED));
 			if (!stillOwed) {
 				// Resolved, so no fail will ever need the secret. A fail that
 				// left through the quiescence queue lands here, not below.
@@ -26037,6 +34912,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			) {
 				// Its row is not on disk, and for a total mismatch the committed
 				// parts are the only durable record (rejectMismatchedMppParts).
+				continue;
+			} else if (channel && !channel.canSettleHtlcs()) {
+				// A channel that cannot settle now (the full hold of issue #2248,
+				// or a disconnect) would only refuse the fail: kept owed, its
+				// secret with it, for the block or reestablish that can carry it.
 				continue;
 			} else if (owed.fail()) {
 				this.owedHeldForwardFailures.delete(key);
@@ -26079,6 +34959,4565 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
+	 * Issue #2098, step 2: whether this node asks its host about a forward
+	 * that came in on `inChannelId`. Only while the switch for asset forwards
+	 * is on, only of a host that supplies prepareForward, and only for an
+	 * HTLC that came in on a channel that is not an asset channel: a bitcoin
+	 * leg. An incoming asset leg takes its own path (assetInForwardable,
+	 * steps 3 and 4).
+	 */
+	/**
+	 * Issue #2098, step 6: whether this node keeps fee coins for the spends
+	 * of its asset channels' outputs that have a deadline: a node that
+	 * forwards asset HTLCs, which is one whose host supplies prepareForward
+	 * while the switch for asset forwards is on.
+	 */
+	private keepsFixedOutputFeeReserve(): boolean {
+		return (
+			auxiliaryForwards.enabled &&
+			typeof this.auxiliaryChannels?.prepareForward === 'function'
+		);
+	}
+
+	private assetForwardAskable(inChannelId: Buffer): boolean {
+		return (
+			auxiliaryForwards.enabled &&
+			typeof this.auxiliaryChannels?.prepareForward === 'function' &&
+			this.channelManager.getChannel(inChannelId)?.getFullState()
+				.auxiliaryState === undefined
+		);
+	}
+
+	/**
+	 * Issue #2098, step 3: the units and records of an HTLC that came in on
+	 * an asset channel carrying units, when it takes the forward path, or
+	 * undefined when it is refused at the asset gate as it always was. It
+	 * takes the path only while the switch for asset forwards is on, of a
+	 * host that supplies prepareForward, outside a blinded path, and for a
+	 * payment hash that no delegated settlement of this node holds: FFOR
+	 * settles such a hash itself, and its witness would take the carrier
+	 * for what the HTLC is worth.
+	 */
+	private assetInForwardable(
+		paymentHash: Buffer,
+		processed: { hopPayload: IHopPayload },
+		htlcEntry: IHtlcEntry,
+		/** #2187 Step 5b1 (section 1): the read of a profile add. */
+		profile?: { allocations: IAssetUpdateAmount[]; hostRecord?: Buffer }
+	): IAssetIncomingLeg | undefined {
+		if (
+			!auxiliaryForwards.enabled ||
+			typeof this.auxiliaryChannels?.prepareForward !== 'function' ||
+			htlcEntry.auxiliaryAmount === undefined ||
+			processed.hopPayload.blindingPoint !== undefined ||
+			htlcEntry.blindingPoint !== undefined ||
+			this.fforHoldsHash(paymentHash)
+		) {
+			return undefined;
+		}
+		if (profile)
+			return {
+				kind: 'profile',
+				auxiliaryAmount: htlcEntry.auxiliaryAmount,
+				customRecords: new Map(),
+				allocations: profile.allocations.map(
+					(a): IAssetUpdateAmount => ({ assetId: a.assetId, units: a.units })
+				),
+				...(profile.hostRecord && {
+					hostRecord: Buffer.from(profile.hostRecord)
+				})
+			};
+		return {
+			auxiliaryAmount: htlcEntry.auxiliaryAmount,
+			customRecords: copyCustomRecords(htlcEntry.customRecords) ?? new Map()
+		};
+	}
+
+	/**
+	 * Whether a delegated settlement of this node holds `paymentHash`: a
+	 * slot of a live voucher book, or a mailbox of its witness that is not
+	 * closed. Either decides the HTLC's end itself.
+	 */
+	private fforHoldsHash(paymentHash: Buffer): boolean {
+		if (this.channelManager.fforFindDelegatedSlot(paymentHash)) return true;
+		const hit = this.fforWitness?.ledger.byHash(paymentHash.toString('hex'));
+		return hit !== undefined && hit !== null && hit.mailbox.state !== 'CLOSED';
+	}
+
+	/**
+	 * Issue #2098: fail back, before anything is offered, a received HTLC
+	 * this node wrote it asks its host about before a stop (step 2's
+	 * marker), with `fail`. On an asset channel the decision to fail is
+	 * written first, so a failure the channel does not take is driven from
+	 * that record after a restart and the host is never asked again. The
+	 * host, which may have answered before the stop, is told that the
+	 * outgoing leg was never offered. An HTLC never marked is only failed.
+	 */
+	private failAskedForward(
+		channelId: Buffer,
+		htlcId: bigint,
+		paymentHash: Buffer,
+		askedBefore: boolean,
+		fail: () => unknown
+	): void {
+		if (askedBefore) {
+			this.markForwardFailed(channelId, htlcId);
+			// Issue #2098, step 5: told before the failure, so the incoming
+			// HTLC's own end is kept too.
+			this.tellForwardNeverOffered(paymentHash, channelId, htlcId);
+		}
+		const failed = fail();
+		// #2187 Step 5a (section 4): a plain final inbound's own end, once its
+		// fail is staged.
+		if (
+			askedBefore &&
+			(failed === true || (failed as { ok?: unknown } | undefined)?.ok === true)
+		)
+			this.recordFinalIncomingEnd(channelId, htlcId, 'failed');
+	}
+
+	/**
+	 * Issue #2098: drive a received HTLC to the decision this node wrote for
+	 * it as the incoming leg of a forward with its asset channel
+	 * (ChannelManager.recordForwardDecision): settle it with the decision's
+	 * preimage, or fail it back. True when there is such a decision for an
+	 * HTLC the node asked its host about, whatever the channel made of the
+	 * removal: one the provider refuses stays owed (retryAuxiliaryOwed), and
+	 * the HTLC is never dispatched as a new forward. False for every other
+	 * HTLC, which is dispatched as it always was.
+	 */
+	private driveForwardDecision(channelId: Buffer, htlc: IHtlcEntry): boolean {
+		if (htlc.forwardAsked !== true) return false;
+		if (htlc.state !== HtlcState.COMMITTED) return false;
+		const decision = this.channelManager.auxiliaryHtlcDecision(
+			channelId,
+			htlc.id
+		);
+		if (!decision) return false;
+		const secretKey = `${channelId.toString('hex')}:${htlc.id}`;
+		if (decision.outcome === 'settle') {
+			this.channelManager.recordPreimage(htlc.paymentHash, decision.preimage);
+			const settled = this.channelManager.fulfillHtlc(
+				channelId,
+				htlc.id,
+				decision.preimage
+			);
+			if (settled.ok) this.cleanupHtlcSharedSecret(secretKey);
+			return true;
+		}
+		const sharedSecret = this.receivedHtlcSharedSecrets.get(secretKey);
+		const failed = this.channelManager.failHtlc(
+			channelId,
+			htlc.id,
+			sharedSecret
+				? createFailureMessage(
+						sharedSecret,
+						TEMPORARY_CHANNEL_FAILURE,
+						this.updateFlaggedFailureData(TEMPORARY_CHANNEL_FAILURE)
+				  )
+				: Buffer.alloc(FAILURE_MESSAGE_LENGTH)
+		);
+		if (failed.ok) this.cleanupHtlcSharedSecret(secretKey);
+		return true;
+	}
+
+	/**
+	 * #2187 Step 5b1 (section 1 with v1.1 NIT-2): a profile inbound whose row
+	 * holds the decision to fail (a stop before its fail was admitted) is
+	 * failed at dispatch, as driveForwardDecision drives the overlay's. True
+	 * whatever the admission says, so the host is not asked again: a refused
+	 * fail is the scan's. The dispatch has returned for a linked inbound.
+	 * False with no such row or the rows unread. Never throws.
+	 */
+	private driveProfileForwardDecision(
+		channelId: Buffer,
+		htlcId: bigint
+	): boolean {
+		if (!this.profilePaymentsOn()) return false;
+		const id = assetForwardRowId(channelId, htlcId);
+		if (this.forwardRows()?.get(id)?.in?.decision !== 'fail') return false;
+		try {
+			const forward = { inChannelId: channelId, inHtlcId: htlcId };
+			if (
+				this.channelManager.failHtlc(
+					channelId,
+					htlcId,
+					this.synthesizedForwardFailure(forward)
+				).ok
+			) {
+				this.cleanupHtlcSharedSecret(`${channelId.toString('hex')}:${htlcId}`);
+				this.recordProfileResolution(channelId, htlcId, 'fail');
+			}
+		} catch (err) {
+			this.reportForwardRowFailed(id, err);
+		}
+		return true;
+	}
+
+	/**
+	 * The incoming leg a host is asked about (#2187 Step 5b1, section 1): an
+	 * overlay leg's records as before, or a profile leg's allocations and
+	 * record with an empty map. Copies.
+	 */
+	private forwardIncomingOf(ctx: {
+		inChannelId: Buffer;
+		inHtlcId: bigint;
+		incomingAmountMsat: bigint;
+		incomingCltvExpiry: number;
+		incoming: IAssetIncomingLeg;
+	}): IAuxiliaryForwardRequest['incoming'] {
+		const leg = ctx.incoming;
+		return {
+			channelId: Buffer.from(ctx.inChannelId),
+			peerPubkey: this.channelManager.getPeerForChannel(ctx.inChannelId) ?? '',
+			htlcId: ctx.inHtlcId,
+			wireAmountMsat: ctx.incomingAmountMsat,
+			cltvExpiry: ctx.incomingCltvExpiry,
+			auxiliaryAmount: leg.auxiliaryAmount,
+			customRecords: copyCustomRecords(leg.customRecords)!,
+			auxiliaryChannel: true,
+			...(leg.kind === 'profile' && {
+				kind: 'profile' as const,
+				allocations: (leg.allocations ?? []).map(
+					(a): IAssetUpdateAmount => ({ assetId: a.assetId, units: a.units })
+				),
+				...(leg.hostRecord && { hostRecord: Buffer.from(leg.hostRecord) })
+			})
+		};
+	}
+
+	/** Whether a plain final channel takes an HTLC now (#2187 Step 5b1, section 2); a read that throws is no. */
+	private finalUsable(channelId: Buffer): boolean {
+		try {
+			return (
+				this.channelManager.finalOpeningInfo(channelId)[0]?.htlcUsable === true
+			);
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * Issue #2098, step 5: drop the link of every forward with an asset leg
+	 * whose incoming HTLC is settled on the chain for good, in a write of its
+	 * own: the chain decided that leg, and a preimage the outgoing leg gives
+	 * up later has nothing left to claim with. The outgoing leg's own end is
+	 * kept with its HTLC (IHtlcEntry.forwardOf), not with the link.
+	 */
+	private dropLinksEndedOnChain(): void {
+		for (const [outKey, forward] of [...this.forwardedHtlcs]) {
+			if (!this.forwardHasAssetLeg(outKey)) continue;
+			if (!this.channelOnChain(forward.inChannelId)) continue;
+			const monitor = this.channelManager.getMonitor(forward.inChannelId);
+			if (
+				!monitor?.htlcEndedOnChainForGood(
+					HtlcDirection.RECEIVED,
+					forward.inHtlcId
+				)
+			) {
+				continue;
+			}
+			this.forwardedHtlcs.delete(outKey);
+			this.withStagedMutations(
+				[{ type: 'delete_forwarded_htlc', outKey }],
+				() => undefined
+			);
+		}
+	}
+
+	/**
+	 * Issue #2098, step 5: whether a channel is gone to the chain, where no
+	 * message can resolve an HTLC of it any more.
+	 */
+	private channelOnChain(channelId: Buffer): boolean {
+		const state = this.channelManager.getChannel(channelId)?.getState();
+		return (
+			state === undefined ||
+			state === ChannelState.FORCE_CLOSED ||
+			state === ChannelState.CLOSED
+		);
+	}
+
+	/** Issue #2098: whether the incoming leg of a forward came in on an asset channel. */
+	private isAssetIncomingLeg(forward: { inChannelId: Buffer }): boolean {
+		return (
+			this.channelManager.getChannel(forward.inChannelId)?.getFullState()
+				.auxiliaryState !== undefined
+		);
+	}
+
+	/** The forward whose incoming leg is this received HTLC, by its link. */
+	private linkedForward(
+		inChannelId: Buffer,
+		inHtlcId: bigint
+	):
+		| {
+				outKey: string;
+				forward: {
+					inChannelId: Buffer;
+					inHtlcId: bigint;
+					failReason?: Buffer;
+				};
+		  }
+		| undefined {
+		for (const [outKey, forward] of this.forwardedHtlcs) {
+			if (
+				forward.inChannelId.equals(inChannelId) &&
+				forward.inHtlcId === inHtlcId
+			) {
+				return { outKey, forward };
+			}
+		}
+		return undefined;
+	}
+
+	/**
+	 * #2187 Step 1, section 4: the received HTLC a forward came in on, its
+	 * channel's entry or else its final ledger's.
+	 */
+	private receivedEntryOf(
+		inChannelId: Buffer,
+		inHtlcId: bigint
+	): IHtlcEntry | undefined {
+		const channel = this.channelManager.getChannel(inChannelId);
+		if (channel)
+			return channel.getFullState().htlcs.get(`received-${inHtlcId}`);
+		const final = this.channelManager.finalReceivedHtlc(inChannelId, inHtlcId);
+		if (final || !this.profilePaymentsOn()) return final;
+		// #2187 Step 5b1 (section 5): a profile inbound's read, committed
+		// whether or not this side resolved it; a read that throws is none,
+		// and every caller reads again or is contained before it acts.
+		try {
+			const read = this.channelManager.assetPaymentsReceivedHtlc(
+				inChannelId,
+				inHtlcId
+			);
+			return read && LightningNode.profileEntryOf(inHtlcId, read);
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * A profile add's read as an entry, committed both ways (#2187 Step 4b,
+	 * section 2; factored in Step 5b1, section 5).
+	 */
+	private static profileEntryOf(
+		htlcId: bigint,
+		read: NonNullable<ReturnType<ChannelManager['assetPaymentsReceivedHtlc']>>
+	): IHtlcEntry {
+		return {
+			id: htlcId,
+			direction: HtlcDirection.RECEIVED,
+			state: HtlcState.COMMITTED,
+			amountMsat: read.amountMsat,
+			paymentHash: read.paymentHash,
+			cltvExpiry: read.cltvExpiry,
+			onionRoutingPacket: read.onion ?? Buffer.alloc(0),
+			addLocallyRevoked: true,
+			addRemotelyRevoked: true,
+			...(read.allocations.length > 0 && {
+				auxiliaryAmount: read.allocations.reduce(
+					(sum, a): bigint => sum + a.units,
+					0n
+				)
+			})
+		};
+	}
+
+	/**
+	 * A final channel's update status, or null when it has none or cannot be
+	 * read (#2187 Step 1): the forward paths take a status that throws as no
+	 * channel to forward over, and keep what they hold.
+	 */
+	private finalStatusOf(
+		idHex: string
+	): ReturnType<ChannelManager['finalUpdateStatus']> {
+		try {
+			return this.channelManager.finalUpdateStatus(idHex);
+		} catch {
+			return null;
+		}
+	}
+
+	/**
+	 * #2187 Step 1, section 5: the stored preimage of `hash` when a link names
+	 * the received HTLC as a forward's incoming leg, which the deadline exit
+	 * and the claim take as owed upstream. Both facts are durable.
+	 */
+	private owedFinalPreimage(
+		id: string,
+		htlcId: bigint,
+		hash: Buffer
+	): Buffer | undefined {
+		return this.linkedForward(Buffer.from(id, 'hex'), htlcId)
+			? this.preimages.get(hash.toString('hex'))
+			: undefined;
+	}
+
+	/**
+	 * #2187 Step 6a (section 3): the node's decision to settle a received
+	 * HTLC of the private splice profile: a COMPLETED receive that lists it,
+	 * with its preimage, else a forward's owed preimage. Both are durable.
+	 */
+	private decidedProfilePreimage(
+		channelHex: string,
+		htlcId: bigint,
+		hash: Buffer
+	): Buffer | undefined {
+		const hashHex = hash.toString('hex');
+		const payment = this.payments.get(hashHex);
+		if (
+			payment?.status === PaymentStatus.COMPLETED &&
+			payment.settledHtlcs?.includes(`${channelHex}:${htlcId}`)
+		) {
+			const preimage = this.preimages.get(hashHex) ?? payment.preimage;
+			if (preimage && sha256(preimage).equals(hash)) return preimage;
+		}
+		// #2187 Step 6b (section 7, NOTE-5): a forward's out fulfilled in an
+		// irrevocable round, delivered or not, is as durable as a stored
+		// preimage, so the inbound's claim need not wait for the delivery.
+		const out = /^([0-9a-f]{64}):offered-(\d+)$/.exec(
+			this.linkedForward(Buffer.from(channelHex, 'hex'), htlcId)?.outKey ?? ''
+		);
+		if (out) {
+			const end = this.channelManager.assetPaymentsOfferedEnd(
+				Buffer.from(out[1], 'hex'),
+				BigInt(out[2]),
+				hash
+			);
+			if (
+				(end?.end === 'fulfil-undelivered' || end?.end === 'fulfilled') &&
+				end.preimage &&
+				sha256(end.preimage).equals(hash)
+			)
+				return end.preimage;
+		}
+		return this.owedFinalPreimage(channelHex, htlcId, hash);
+	}
+
+	/**
+	 * #2187 Step 6a (section 3): the claim rules the watcher's builders take
+	 * for a channel, read at each build: none unless the switch is on and the
+	 * host declares the payments version.
+	 */
+	private profileClaims(
+		id: Buffer,
+		absent?: IProfileClaims['absent']
+	): IProfileClaims | undefined {
+		if (!this.profilePaymentsOn()) return undefined;
+		this.giveSponsorRule();
+		const hex = id.toString('hex');
+		return {
+			decided: (hash, htlcId): Buffer | undefined =>
+				this.decidedProfilePreimage(hex, htlcId, hash),
+			absent,
+			// #2187 Step 6b (2.5): the fee wallet's coins pay what a carrier cannot.
+			wallet: this.fundingProvider ?? undefined,
+			running: this.profileClaimCalls,
+			report: (error): void => this.reportProfileFault(id, error),
+			// #2187 Step 6b2 (v1.1 SHOULD-1 and NIT-1): a forward's outgoing
+			// leg, and the heights the claims went out.
+			forwarded: (htlcId): boolean =>
+				this.forwardedHtlcs.has(hex + ':offered-' + htlcId),
+			forwardIn: (htlcId): boolean => !!this.linkedForward(id, htlcId),
+			sent: this.profileClaimSent,
+			tip: (): number | undefined => this.chainWatcher?.getCurrentBlockHeight(),
+			gone: this.profileClaimGone,
+			blockRenewed: (): boolean => this.blockRenewalRan
+		};
+	}
+
+	/**
+	 * #2187 Step 6b (2.7 with v1.1 MUST-1): the kept coin selections of the
+	 * channels of the profile, read at start, each with its channel. Never
+	 * throws: a channel whose read throws is reported and left out.
+	 */
+	private profileClaimSelections(): { id: Buffer; raw: string }[] {
+		const found: { id: Buffer; raw: string }[] = [];
+		try {
+			const storage = (
+				this.channelManager['config'] as {
+					finalOpening?: { storage: SqliteStorage };
+				}
+			).finalOpening?.storage;
+			const readers = storage ? finalBranchReaders(storage) : undefined;
+			for (const o of storage?.loadFinalDaemonOpenings() ?? []) {
+				const id = Buffer.from(o.candidate.channelId, 'hex');
+				try {
+					if (!this.profileOutChannel(id)) continue;
+					for (const raw of assetHtlcSelections(
+						readers?.finalOutputClaimRecords(o.candidate.channelId) ?? []
+					))
+						if (
+							!this.endedWithoutCoin(storage!, o.candidate.channelId, raw) &&
+							!this.endedOutput(storage!, o.candidate.channelId, raw)
+						)
+							found.push({ id, raw });
+				} catch (err) {
+					this.reportProfileFault(id, err);
+				}
+			}
+		} catch (err) {
+			this.reportProfileFault(Buffer.alloc(32), err);
+		}
+		return found;
+	}
+
+	/**
+	 * #2187 Step 6b, diff review SHOULD-1: whether a kept selection's claim
+	 * ended without its coin, through the one-input path (v1.1 MUST-2): its
+	 * outpoint holds a retained payout of exactly one input. Such a coin is
+	 * not pledged again at start. A read that throws keeps the selection,
+	 * the conservative reading. #2187 Step 6c3 (2.4): the payout of the
+	 * outpoint's current generation.
+	 */
+	private endedWithoutCoin(
+		storage: SqliteStorage,
+		channelHex: string,
+		raw: string
+	): boolean {
+		try {
+			const input = bitcoin.Transaction.fromHex(raw).ins[0];
+			const txid = Buffer.from(input.hash).reverse().toString('hex');
+			let g = 0;
+			while (
+				storage.finalSponsoredClaim(
+					channelHex,
+					assetHtlcRetiredKey(txid, input.index, g)
+				)
+			)
+				g++;
+			const payout = g
+				? storage.assetOpeningPayout(
+						channelHex,
+						txid,
+						undefined,
+						input.index,
+						undefined,
+						g
+				  )
+				: storage.assetOpeningPayout(channelHex, txid, undefined, input.index);
+			return (
+				!!payout && bitcoin.Transaction.fromBuffer(payout).ins.length === 1
+			);
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * #2187 Step 6c1 (2.3): whether a kept selection's HTLC output is spent
+	 * 6 deep, by its ended record: its coin is not pledged again at start.
+	 * A read that throws keeps the selection.
+	 */
+	private endedOutput(
+		storage: SqliteStorage,
+		channelHex: string,
+		raw: string
+	): boolean {
+		try {
+			const input = bitcoin.Transaction.fromHex(raw).ins[0];
+			return !!storage.finalSponsoredClaim(
+				channelHex,
+				assetHtlcEndedKey(
+					Buffer.from(input.hash).reverse().toString('hex'),
+					input.index
+				)
+			);
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * #2187 Step 6c1 (3.1 with v1.1 MUST-4 and NIT-1): the sponsor rule,
+	 * given once to whichever provider the node holds; it answers nothing
+	 * with the switch off. Never throws.
+	 */
+	private giveSponsorRule(): void {
+		const provider = this.fundingProvider;
+		if (!provider || provider === this.sponsorRuleGiven) return;
+		try {
+			provider.keepSponsorCoins?.((): ISponsorCoinRule | undefined =>
+				this.profilePaymentsOn() ? this.sponsorCount().rule : undefined
+			);
+			// Diff review NOTE-5: only once taken, so a setter that throws is
+			// given the rule again at the next block.
+			this.sponsorRuleGiven = provider;
+		} catch (err) {
+			// Diff review recheck R-e: tried at every block, reported once a
+			// process, marked only after the report.
+			if (!this.sponsorSetterReported) {
+				this.reportProfileFault(Buffer.alloc(32), err);
+				this.sponsorSetterReported = true;
+			}
+		}
+	}
+
+	/** #2187 Step 6c1 (1.2 with v1.1 NIT-5): the rate the claims are signed at. */
+	private sponsorRate(): number {
+		try {
+			return this.chainWatcher?.['getSweepFeeRatePerVbyte']?.() ?? 10;
+		} catch {
+			return 10;
+		}
+	}
+
+	/**
+	 * #2187 Step 6c1 (1.3 to 1.5 and 2.2 with v1.1 MUST-1, MUST-6 and
+	 * SHOULD-4): what the channels of the profile need and hold. A channel
+	 * whose read throws is reported once a process (T3) and answers its last
+	 * good read; with none, the rule does not shrink below its last answer.
+	 * Never throws: a fault of the whole read answers the last rule.
+	 */
+	private sponsorCount(): {
+		rule: ISponsorCoinRule;
+		ratePerVbyte: number;
+	} {
+		const ratePerVbyte = this.sponsorRate();
+		const coinSatoshis = BigInt(assetSponsorCoinSatoshis(ratePerVbyte));
+		const fault = (key: string, id: Buffer, err: unknown): void => {
+			if (this.sponsorFaults.has(key)) return;
+			this.sponsorFaults.add(key);
+			this.reportProfileFault(
+				id,
+				new Error(
+					SPONSOR_UNCOUNTED + (err instanceof Error ? err.message : String(err))
+				)
+			);
+		};
+		let needed = 0,
+			short = false;
+		const held = new Set<string>();
+		try {
+			const storage = (
+				this.channelManager['config'] as {
+					finalOpening?: { storage: SqliteStorage };
+				}
+			).finalOpening?.storage;
+			const readers = storage && finalBranchReaders(storage);
+			const listed = new Set<string>();
+			for (const o of storage?.loadFinalDaemonOpenings() ?? []) {
+				const hex = o.candidate.channelId;
+				listed.add(hex);
+				const id = Buffer.from(hex, 'hex');
+				let read = this.sponsorChannels.get(hex);
+				try {
+					if (!this.profileChannel(id)) continue;
+					const counted = this.sponsorChannelCount(
+						storage!,
+						id,
+						hex,
+						ratePerVbyte
+					);
+					read = {
+						count: counted.count,
+						htlcs: counted.htlcs,
+						held: assetHtlcHeldOutpoints(
+							readers!.finalOutputClaimRecords(hex),
+							// #2187 Step 6c3 (2.4): generation g's slot.
+							(txid, index, g): Buffer | undefined =>
+								(g
+									? storage!.assetOpeningPayout(
+											hex,
+											txid,
+											undefined,
+											index,
+											undefined,
+											g
+									  )
+									: storage!.assetOpeningPayout(hex, txid, undefined, index)) ??
+								undefined
+						)
+					};
+					this.sponsorChannels.set(hex, read);
+					this.sponsorTakenSince.delete(hex);
+					// #2187 Step 6d (2.3): a closed channel is read here still.
+					// Its count can read 0 with nothing held while a claim is
+					// yet to come (the delayed claim of a second-level output
+					// after its delay, the penalty of a second-level spend the
+					// peer makes later), and that claim's coins must be held.
+				} catch (err) {
+					fault(hex, id, err);
+					if (!read) short = true;
+					// Diff review MUST-1: a check read the channel just before
+					// its add, so its last good read alone may lack the add;
+					// #2187 Step 6c4 (5.3): with the anchor child's coins it adds.
+					const taken = this.sponsorTakenSince.get(hex) ?? 0;
+					needed += taken + this.anchorCoinsAdded(hex, taken / 2, ratePerVbyte);
+				}
+				needed += read?.count ?? 0;
+				for (const x of read?.held ?? []) held.add(x);
+			}
+			// Diff review recheck R-a: a channel gone from the openings is
+			// counted by no good read, so its last good count and its coins
+			// taken cannot raise a whole fault's sum either.
+			for (const hex of [...this.sponsorTakenSince.keys()])
+				if (!listed.has(hex)) this.sponsorTakenSince.delete(hex);
+			for (const hex of [...this.sponsorChannels.keys()])
+				if (!listed.has(hex)) this.sponsorChannels.delete(hex);
+		} catch (err) {
+			fault('', Buffer.alloc(32), err);
+			short = true;
+			// Diff review recheck R-1: the whole read lost, at least each
+			// channel's last good read with the coins it took since; the
+			// floor alone is the last answer, read before those coins.
+			let each = 0;
+			for (const read of this.sponsorChannels.values()) each += read.count;
+			// #2187 Step 6c4 (5.3 with v1.1 SHOULD-3): with the anchor
+			// child's coins each channel's taken parts add.
+			for (const [hex, coins] of this.sponsorTakenSince)
+				each += coins + this.anchorCoinsAdded(hex, coins / 2, ratePerVbyte);
+			needed = Math.max(needed, each);
+		}
+		if (short && this.sponsorLast) {
+			needed = Math.max(needed, this.sponsorLast.spends);
+			for (const x of this.sponsorLast.held) held.add(x);
+		}
+		this.sponsorLast = { held, spends: needed, coinSatoshis };
+		return { rule: { held, spends: needed, coinSatoshis }, ratePerVbyte };
+	}
+
+	/**
+	 * #2187 Step 6c1 (1.3 with v1.1 MUST-1, 1.4): a channel's count, from
+	 * the watcher once it has passed the channel's commitment, else from
+	 * both commitments' HTLCs and the pending adds of its ledger. #2187
+	 * Step 6c4 (5.2): on the ledger a count above 0 adds the anchor child's
+	 * coins for the HTLCs listed at `rate`, and `htlcs` names them (0 on
+	 * the chain, whose anchor claim counts the same coins).
+	 */
+	private sponsorChannelCount(
+		storage: SqliteStorage,
+		id: Buffer,
+		hex: string,
+		rate: number
+	): { count: number; htlcs: number } {
+		const onChain = this.chainWatcher?.['finalSponsorNeed'](hex);
+		if (onChain !== undefined) return { count: onChain, htlcs: 0 };
+		const box = assetUpdateOutbox(storage, hex);
+		const htlcs = [
+			...(box.head.committed?.htlcs ?? []).map(
+				(h): IAssetSponsorLedgerHtlc => ({
+					offeredBy: h.offeredBy,
+					id: BigInt(h.id),
+					paymentHash: Buffer.from(h.paymentHash, 'hex'),
+					resolution:
+						h.offeredBy === 'peer'
+							? box.ownResolutions.get('peer/' + h.id)?.kind
+							: undefined
+				})
+			),
+			...box.adds.map(
+				(a): IAssetSponsorLedgerHtlc => ({
+					offeredBy: 'local',
+					id: a.change.htlc.id,
+					paymentHash: a.change.htlc.paymentHash
+				})
+			)
+		];
+		const count = assetSponsorLedgerCount(
+			htlcs,
+			(h): boolean => !!this.decidedProfilePreimage(hex, h.id, h.paymentHash),
+			(h): boolean => !!this.linkedForward(id, h.id),
+			(h): boolean => this.forwardedHtlcs.has(hex + ':offered-' + h.id)
+		);
+		return {
+			count: count && count + assetAnchorCoins(htlcs.length, rate),
+			htlcs: htlcs.length
+		};
+	}
+
+	/**
+	 * #2187 Step 6c4 (5.3): the anchor child's coins that `parts` more
+	 * HTLCs on channel `hex` add to its last good read: the child's coins
+	 * for its HTLCs and the parts, less those it counts already; 0 for no
+	 * part, never below 0.
+	 */
+	private anchorCoinsAdded(
+		hex: string,
+		parts: number,
+		rate = this.sponsorRate()
+	): number {
+		if (parts <= 0) return 0;
+		const read = this.sponsorChannels.get(hex);
+		const htlcs = read?.htlcs ?? 0;
+		return Math.max(
+			0,
+			assetAnchorCoins(htlcs + parts, rate) -
+				(read && read.count > 0 ? assetAnchorCoins(htlcs, rate) : 0)
+		);
+	}
+
+	/**
+	 * #2187 Step 6b (2.7 with v1.1 MUST-1): at start, before the chain
+	 * watcher's first pass, every kept coin selection is pledged again. The
+	 * provider adopts an earlier process's pledge at the wallet's first
+	 * freeze time, so after a long stop the first selection would free the
+	 * coin for another claim; a renewed pledge is one no selection takes.
+	 * Never throws: a fault is reported and the start goes on.
+	 */
+	private async renewProfileClaimCoins(
+		kept: readonly { id: Buffer; raw: string }[]
+	): Promise<void> {
+		for (const { id, raw } of kept)
+			try {
+				await this.fundingProvider?.pledgeTransactionInputs?.(raw);
+			} catch (err) {
+				this.reportProfileFault(id, err);
+			}
+	}
+
+	/**
+	 * #2187 Step 6a (section 2): whether a received HTLC of the private
+	 * splice profile goes to the chain at its claim buffer: a decision to
+	 * settle it, or a forward's incoming leg whose outgoing leg has not
+	 * failed. A read that throws answers yes: a needless close costs less
+	 * than a lost HTLC.
+	 */
+	private profileExitDue(id: string, htlcId: bigint, hash: Buffer): boolean {
+		try {
+			if (this.decidedProfilePreimage(id, htlcId, hash)) return true;
+			const linked = this.linkedForward(Buffer.from(id, 'hex'), htlcId);
+			return (
+				!!linked && !this.isOutgoingLegTerminallyFailed(linked.outKey, hash)
+			);
+		} catch {
+			return true;
+		}
+	}
+
+	/**
+	 * #2187 Step 6a (section 4.3 with v1.1 SHOULD-2 and NIT-2): an offered
+	 * asset HTLC of the profile ended failed on the chain. The record is the
+	 * existing htlc-timeout key, written once; the fail back runs at every
+	 * report, so a stop between the two is driven again. Only while the add
+	 * reads offered: a penalty can spend an HTLC a later round fulfilled.
+	 * Never throws.
+	 */
+	private finalAssetTimedOut(
+		storage: { finalHtlcTimedOut: SqliteStorage['finalHtlcTimedOut'] },
+		id: Buffer,
+		hash: Buffer,
+		htlcId: bigint
+	): void {
+		if (!this.profilePaymentsOn() || !this.profileOutChannel(id)) return;
+		const idHex = id.toString('hex');
+		try {
+			const end = this.channelManager.assetPaymentsOfferedEnd(id, htlcId, hash)
+				?.end;
+			if (end !== 'offered' && end !== 'timed-out') return;
+			const known = storage.finalHtlcTimedOut(idHex, hash, htlcId);
+			if (!known && !storage.finalHtlcTimedOut(idHex, hash, htlcId, true))
+				return;
+			// #2187 Step 6b (section 6): the host hears the chain end.
+			this.profileChainEnd(id, 'local', htlcId, hash, 'failed');
+			this.handleOnChainOutputResolved(
+				id,
+				OutputType.OFFERED_HTLC,
+				hash,
+				htlcId
+			);
+			if (!known)
+				this.emitStructuredLog('htlc', 'asset_htlc_timed_out_on_chain', {
+					channelId: idHex,
+					htlcId: htlcId.toString(),
+					paymentHash: hash.toString('hex')
+				});
+		} catch (err) {
+			this.reportProfileFault(id, err);
+		}
+	}
+
+	/**
+	 * #2187 Step 6a (section 4.3 with v1.1 MUST-2): a spend showed the
+	 * preimage of an offered asset HTLC of the profile. The preimage commits
+	 * first, then a forward's out ends fulfilled on the chain, before the
+	 * settle (finalPreimage, next) reads it. Never throws.
+	 */
+	private finalAssetClaimed(
+		id: Buffer,
+		hash: Buffer,
+		htlcId: bigint,
+		preimage: Buffer
+	): void {
+		if (!this.profilePaymentsOn() || !sha256(preimage).equals(hash)) return;
+		const hashHex = hash.toString('hex');
+		const outKey = `${id.toString('hex')}:offered-${htlcId}`;
+		try {
+			if (
+				!this.commitMutations(
+					'final asset HTLC claimed',
+					[{ type: 'payment_preimage', paymentHash: hashHex, preimage }],
+					RecoveryCriticality.SafetyCritical
+				)
+			)
+				return;
+			this.preimages.set(hashHex, preimage);
+			// #2187 Step 6b (section 6): the host hears the chain end.
+			this.profileChainEnd(id, 'local', htlcId, hash, 'fulfilled');
+			const row = this.forwardRows()?.byOut(outKey);
+			if (row?.paymentHash.equals(hash))
+				this.endProfileOut(outKey, row, 'fulfilled', {
+					tell: true,
+					onChain: true
+				});
+			if (this.assetClaimsLogged.has(outKey)) return;
+			this.assetClaimsLogged.add(outKey);
+			this.emitStructuredLog('htlc', 'asset_htlc_claimed_on_chain', {
+				channelId: id.toString('hex'),
+				htlcId: htlcId.toString(),
+				paymentHash: hashHex
+			});
+		} catch (err) {
+			this.reportProfileFault(id, err);
+		}
+	}
+
+	/**
+	 * #2187 Step 6b (section 6 with v1.1 SHOULD-5): write the chain end of
+	 * an HTLC of a channel of the private splice profile, then tell it. The
+	 * manager's predicate (the switch and the host's version) is read here,
+	 * so no caller writes one with the switch off. False when written
+	 * already, not found or off. Kept off the manager's public surface.
+	 */
+	private profileChainEnd(
+		id: Buffer,
+		offeredBy: 'local' | 'peer',
+		htlcId: bigint,
+		paymentHash: Buffer,
+		outcome: 'fulfilled' | 'failed',
+		preimageRevealed?: true
+	): boolean {
+		const hex = id.toString('hex');
+		// Contained: a store fault here never skips what its caller does
+		// next (the leg's fail back, the out's fulfilled end, the row).
+		try {
+			if (!this.channelManager['assetPaymentsChannel'](hex)) return false;
+			const storage = (
+				this.channelManager['config'] as {
+					finalOpening?: { storage: SqliteStorage };
+				}
+			).finalOpening?.storage;
+			if (
+				!storage ||
+				!assetUpdateChainEnd(storage, hex, {
+					offeredBy,
+					htlcId,
+					paymentHash,
+					outcome,
+					...(preimageRevealed && { preimageRevealed })
+				})
+			)
+				return false;
+			this.channelManager['assetUpdates']?.deliver(hex);
+			return true;
+		} catch (err) {
+			this.reportProfileFault(id, err);
+			return false;
+		}
+	}
+
+	/**
+	 * #2187 Step 6b (section 5.4): a received asset HTLC of the profile
+	 * ended on the chain, 6 deep. A forward whose inbound it is ends that
+	 * leg exactly, told. Never throws.
+	 */
+	private finalAssetReceived(
+		id: Buffer,
+		hash: Buffer,
+		htlcId: bigint,
+		outcome: 'fulfilled' | 'failed'
+	): void {
+		if (!this.profilePaymentsOn() || !this.profileOutChannel(id)) return;
+		try {
+			// 5.4 step 1: the chain end, with preimageRevealed when it failed
+			// though the node decided it or this side's outbox fulfils it.
+			let revealed = false;
+			if (outcome === 'failed')
+				try {
+					revealed =
+						!!this.decidedProfilePreimage(id.toString('hex'), htlcId, hash) ||
+						this.channelManager.assetPaymentsReceivedHtlc(id, htlcId)
+							?.resolved === 'fulfill';
+				} catch {
+					// A read that throws reads as revealed, the conservative
+					// reading, and the end is still written.
+					revealed = true;
+				}
+			this.profileChainEnd(
+				id,
+				'peer',
+				htlcId,
+				hash,
+				outcome,
+				...(revealed ? [true as const] : [])
+			);
+			const row = this.forwardRows()?.get(`${id.toString('hex')}:${htlcId}`);
+			if (
+				row?.in &&
+				row.taken &&
+				!row.in.ended &&
+				row.paymentHash.equals(hash) &&
+				this.auxiliaryChannels?.onForwardLegResolved
+			)
+				this.endProfileIncoming({ ...row, in: row.in }, outcome, {
+					tell: true,
+					onChain: true
+				});
+		} catch (err) {
+			this.reportProfileFault(id, err);
+		}
+	}
+
+	/**
+	 * #2187 Step 1, section 3: a final outgoing leg's amount, the incoming
+	 * onion's amt_to_forward peeled again (a final out is cleartext only, so
+	 * that is the add's amount). Undefined when the channel is not final or
+	 * the peel throws.
+	 */
+	private peeledForwardAmount(
+		outChannelId: Buffer,
+		inHtlc: IHtlcEntry
+	): bigint | undefined {
+		if (!this.finalStatusOf(outChannelId.toString('hex'))) return undefined;
+		try {
+			return processOnionPacket(
+				decodeOnionPacket(inHtlc.onionRoutingPacket),
+				this.nodePrivkey,
+				inHtlc.paymentHash
+			).hopPayload.amountToForwardMsat;
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * Delete a final forward's committed link on its own (#2187 Step 1, MUST
+	 * 3), or with the forward's history row (`row`).
+	 */
+	private deleteFinalLink(
+		outKey: string,
+		row?: RecoveryMutation | null
+	): boolean {
+		return this.commitMutations(
+			'final channel forward link',
+			[{ type: 'delete_forwarded_htlc', outKey }, ...(row ? [row] : [])],
+			RecoveryCriticality.SafetyCritical
+		);
+	}
+
+	/**
+	 * Drop a final forward's link that has nothing left to drive, and log it
+	 * (#2187 Step 1, section 4 and MUST 3). The memory link goes once its
+	 * delete is on disk, with the history row of a forward that settled
+	 * (`ledger`), if one is given.
+	 */
+	private dropFinalLink(
+		outKey: string,
+		forward: { inChannelId: Buffer; inHtlcId: bigint },
+		reason: string,
+		ledger: ReturnType<LightningNode['buildForwardingEvent']> = null
+	): void {
+		if (!this.deleteFinalLink(outKey, ledger?.mutation)) return;
+		this.forwardedHtlcs.delete(outKey);
+		this.emitStructuredLog('htlc', 'forward_link_dropped', {
+			outKey,
+			inChannelId: forward.inChannelId.toString('hex'),
+			inHtlcId: Number(forward.inHtlcId),
+			reason
+		});
+		ledger?.emit();
+	}
+
+	/**
+	 * #2187 Step 1, MUST 3: a link at or above its final outgoing channel's
+	 * next id names nothing offered (the id moves only when an add is
+	 * staged), and would take the next add's fulfil. Each is dropped; a
+	 * status that throws keeps it.
+	 */
+	private dropUnofferedFinalLinks(restore = false): void {
+		for (const [outKey, forward] of [...this.forwardedHtlcs]) {
+			const [outHex, part] = outKey.split(':');
+			const status = this.finalStatusOf(outHex);
+			const next = status?.nextLocalHtlcId;
+			if (next !== undefined && BigInt(part.slice('offered-'.length)) >= next) {
+				this.dropFinalLink(outKey, forward, FINAL_FORWARD_TEXTS.neverOffered);
+				if (!restore && !this.forwardedHtlcs.has(outKey))
+					this.failDroppedProfileInbound(outKey, forward);
+			} else if (!status) {
+				// #2187 Step 5a (section 7): a link on a channel of the profile.
+				this.dropUnofferedProfileLink(outKey, forward, restore);
+			}
+		}
+	}
+
+	/**
+	 * #2187 Step 5b1 (section 5 with v1.1 MUST-1): a profile inbound whose
+	 * plain final link was dropped at a block, once the drop committed: its
+	 * out ended never offered, then failed back, as 5a's SHOULD-2 fails the
+	 * inbound of a dropped profile out. At restore the inbound is dispatched
+	 * again instead. Contained (P9).
+	 */
+	private failDroppedProfileInbound(
+		outKey: string,
+		forward: { inChannelId: Buffer; inHtlcId: bigint }
+	): void {
+		try {
+			if (!this.profileOutChannel(forward.inChannelId)) return;
+			this.endFinalOut(outKey, forward, 'never-offered');
+			this.failForwardUpstream(
+				outKey,
+				forward,
+				Buffer.from(outKey.split(':')[0], 'hex'),
+				BigInt(outKey.split(':offered-')[1]),
+				this.synthesizedForwardFailure(forward),
+				true
+			);
+		} catch (err) {
+			this.reportForwardRowFailed(outKey, err);
+		}
+	}
+
+	/**
+	 * #2187 Step 1, section 4: settle a forward's incoming HTLC on a plain
+	 * final channel. The final signer sends inside fulfillHtlc, so the
+	 * preimage is on disk first, and the link stays until the fulfil is
+	 * staged: a refusal is retried by the owed pass, and section 5's
+	 * deadline exit and claim take the preimage meanwhile.
+	 */
+	private settleFinalInbound(
+		outKey: string,
+		forward: { inChannelId: Buffer; inHtlcId: bigint },
+		preimage: Buffer,
+		preimageHash: Buffer
+	): boolean {
+		const entry = this.channelManager.finalReceivedHtlc(
+			forward.inChannelId,
+			forward.inHtlcId
+		);
+		if (!entry?.paymentHash.equals(preimageHash)) return false;
+		// #2187 Step 1, NIT 5: toward an away peer, nothing is written each
+		// block. A shutdown still settles its HTLCs off the chain (section 9,
+		// the diff review's MUST-2): the close waits for them.
+		const inState = this.channelManager.finalOpeningInfo(forward.inChannelId)[0]
+			?.state;
+		if (
+			inState !== ChannelState.NORMAL &&
+			inState !== ChannelState.SHUTTING_DOWN
+		)
+			return false;
+		const ledger = this.takeForwardingRow(outKey, forward);
+		if (
+			!this.commitMutations(
+				'final channel forward settlement',
+				[
+					{
+						type: 'payment_preimage',
+						paymentHash: preimageHash.toString('hex'),
+						preimage
+					}
+				],
+				RecoveryCriticality.SafetyCritical
+			)
+		)
+			return false;
+		if (
+			!this.channelManager.fulfillHtlc(
+				forward.inChannelId,
+				forward.inHtlcId,
+				preimage
+			).ok
+		)
+			return false;
+		// #2187 Step 5a (section 4): its own end, once its fulfil is staged.
+		this.recordFinalIncomingEnd(
+			forward.inChannelId,
+			forward.inHtlcId,
+			'fulfilled'
+		);
+		this.commitMutations('final channel forward settled', [
+			{ type: 'delete_forwarded_htlc', outKey },
+			...(ledger?.mutation ? [ledger.mutation] : [])
+		]);
+		this.forwardedHtlcs.delete(outKey);
+		this.retireForwardRowOf(forward);
+		this.cleanupHtlcSharedSecret(
+			`${forward.inChannelId.toString('hex')}:${forward.inHtlcId}`
+		);
+		ledger?.emit();
+		return true;
+	}
+
+	/**
+	 * #2187 Step 1, section 4: fail a forward's incoming HTLC on a plain
+	 * final channel back, with the reason, blinded role and wrapping of the
+	 * ordinary path. The fail goes first; the link's delete follows once the
+	 * channel took it.
+	 */
+	private failFinalInbound(
+		outKey: string,
+		forward: { inChannelId: Buffer; inHtlcId: bigint },
+		outChannelId: Buffer,
+		outHtlcId: bigint,
+		reason: Buffer,
+		preWrapped: boolean
+	): boolean {
+		if (
+			!this.channelManager.finalReceivedHtlc(
+				forward.inChannelId,
+				forward.inHtlcId
+			)
+		)
+			return false;
+		const secretKey = `${forward.inChannelId.toString('hex')}:${
+			forward.inHtlcId
+		}`;
+		const blindedRole = this.blindedRoleFor(
+			forward.inChannelId,
+			forward.inHtlcId
+		);
+		const sharedSecret = this.receivedHtlcSharedSecrets.get(secretKey);
+		const failed = blindedRole
+			? this.failBlindedIncomingHtlc(
+					forward.inChannelId,
+					forward.inHtlcId,
+					blindedRole
+			  )
+			: this.channelManager.failHtlc(
+					forward.inChannelId,
+					forward.inHtlcId,
+					preWrapped
+						? reason
+						: sharedSecret
+						? wrapFailureMessage(sharedSecret, reason)
+						: reason
+			  ).ok;
+		if (!failed) return false;
+		// #2187 Step 5a (section 4): its own end, once its fail is staged.
+		this.recordFinalIncomingEnd(
+			forward.inChannelId,
+			forward.inHtlcId,
+			'failed'
+		);
+		this.commitMutations('final channel forward failed', [
+			{ type: 'delete_forwarded_htlc', outKey }
+		]);
+		this.forwardedHtlcs.delete(outKey);
+		this.retireForwardRowOf(forward);
+		this.cleanupHtlcSharedSecret(secretKey);
+		this.emitStructuredLog('htlc', 'forward_failed', {
+			inChannelId: forward.inChannelId.toString('hex'),
+			inHtlcId: Number(forward.inHtlcId),
+			outChannelId: outChannelId.toString('hex'),
+			outHtlcId: Number(outHtlcId)
+		});
+		this.emit('htlc:forward-failed', {
+			inChannelId: forward.inChannelId,
+			outChannelId
+		});
+		return true;
+	}
+
+	/**
+	 * Issue #2098: settle or fail the incoming leg of a forward that came in
+	 * on an asset channel with `remove`, writing `mutations` (the delete of
+	 * the forward's link among them) only when the channel takes the
+	 * removal, as settleAuxiliaryPayment writes a settlement. A removal the
+	 * asset provider refuses leaves nothing of them written: the link stays,
+	 * and with it the retries of the forward (settleForwardsOwedUpstream,
+	 * retryAuxiliaryOwed) and the deadline it keeps (scanForwardTimeouts).
+	 */
+	private removeAssetIncomingLeg(
+		mutations: RecoveryMutation[],
+		remove: () => ChannelResult
+	): boolean {
+		let result: ChannelResult | undefined;
+		if (this.recovery) this.stagedMutations.push(...mutations);
+		try {
+			result = remove();
+		} finally {
+			if (this.recovery) {
+				if (!result?.ok) {
+					for (const mutation of mutations) {
+						const at = this.stagedMutations.indexOf(mutation);
+						if (at !== -1) this.stagedMutations.splice(at, 1);
+					}
+				}
+				this.flushStagedMutations();
+			}
+		}
+		return result?.ok === true;
+	}
+
+	/**
+	 * Whether `scid` is the real short channel id of a channel of this node.
+	 * One that is not in the forwarding map belongs to a channel whose type
+	 * has option_scid_alias, which BOLT 2 forbids forwarding over by that id:
+	 * it fails unknown_next_peer as it always did, and no host is asked.
+	 */
+	private isRealScidOfOwnChannel(scid: Buffer): boolean {
+		for (const channel of this.channelManager.listChannels()) {
+			if (channel.getFullState().shortChannelId?.equals(scid)) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Why the asset channel `channelId` takes no HTLC of a forward now, or
+	 * undefined when it takes one: it takes new HTLCs, and the node offers no
+	 * more asset HTLCs on it than its own bound (maxHtlcs) and none while its
+	 * host has not taken the outcomes of earlier ones, as for the node's own
+	 * payments. With `forwardCltv`, the channel's own checks of an add that
+	 * need no answer are made too, at the least carrier the channel takes
+	 * (the larger dust limit, and the peer's minimum): whatever carrier the
+	 * host makes is at least that, and every other check of the amount only
+	 * tightens as it grows, so an HTLC refused here would be refused at the
+	 * add (the peer's max_accepted_htlcs, its bound on value in flight, the
+	 * reserve, the expiry). The carrier the host makes, its records and the
+	 * units are the channel's own checks of the add.
+	 */
+	private assetForwardChannelRefusal(
+		channelId: Buffer,
+		forwardCltv?: number,
+		inChannelId?: Buffer
+	): string | undefined {
+		const channel = this.channelManager.getChannel(channelId);
+		// #2187 Step 5a (section 5): a channel of the private splice profile.
+		if (!channel && this.profileOutChannel(channelId))
+			return this.profileForwardChannelRefusal(
+				channelId,
+				forwardCltv,
+				inChannelId
+			);
+		const state = channel?.getFullState();
+		if (!channel || !state?.auxiliaryState) {
+			return 'the outgoing channel is not an asset channel of this node';
+		}
+		if (!channel.acceptsNewHtlcs()) {
+			return 'the outgoing asset channel takes no new HTLC now';
+		}
+		const offeredNow = countPendingHtlcs(state, HtlcDirection.OFFERED);
+		const offeredMost = auxiliaryMaxHtlcs(this.auxiliaryChannels?.maxHtlcs);
+		if (offeredNow >= offeredMost) {
+			return `the node has ${offeredNow} asset HTLCs open on the outgoing channel and offers no more than ${offeredMost} at once`;
+		}
+		const undelivered = state.auxiliaryState.resolvedHtlcs?.size ?? 0;
+		if (undelivered > ChannelManager.AUXILIARY_MAX_UNDELIVERED_OUTCOMES) {
+			return `the outgoing channel holds ${undelivered} outcomes of asset HTLCs that its host has not taken`;
+		}
+		if (this.forwardLegEndsFull(channelId)) {
+			return `the outgoing channel holds ${this.forwardLegEndsOn(
+				channelId
+			)} ends of forward legs that its host has not taken`;
+		}
+		if (isFixedAssetHtlcChannel(state.channelType)) {
+			const feeRefusal = this.assetForwardFeeRefusal(1);
+			if (feeRefusal) return feeRefusal;
+		}
+		if (forwardCltv !== undefined) {
+			const dustMsat =
+				(state.localConfig.dustLimitSatoshis >
+				state.remoteConfig.dustLimitSatoshis
+					? state.localConfig.dustLimitSatoshis
+					: state.remoteConfig.dustLimitSatoshis) * 1000n;
+			const leastCarrierMsat =
+				dustMsat > state.remoteConfig.htlcMinimumMsat
+					? dustMsat
+					: state.remoteConfig.htlcMinimumMsat;
+			const admission = channel.validateOutgoingHtlc(
+				leastCarrierMsat > 0n ? leastCarrierMsat : 1n,
+				forwardCltv
+			);
+			if (admission.length > 0) {
+				const first = admission[0] as { message?: string };
+				return `the outgoing asset channel does not take the HTLC: ${
+					first.message ?? 'refused'
+				}`;
+			}
+		}
+		return undefined;
+	}
+
+	/**
+	 * Issue #2098: tell the host that the outgoing leg of a forward it was
+	 * asked about was never offered (onForwardLegResolved), so that it can let
+	 * go of what it reserved for it. `channelId` is the channel the node found
+	 * or the host named, when there was one. Step 5: the end is kept with the
+	 * row of the channel the HTLC came in on and told until a call returns,
+	 * after a restart too, and the incoming leg's own end is told as well.
+	 */
+	private tellForwardNeverOffered(
+		paymentHash: Buffer,
+		inChannelId: Buffer,
+		inHtlcId: bigint,
+		channelId?: Buffer,
+		/**
+		 * Issue #2098, step 7: the next hop and the amount to forward the end
+		 * tells, given wherever the onion has been read. Without them the end
+		 * tells what the ask kept on the incoming HTLC.
+		 */
+		terms?: Pick<IHtlcForwardTerms, 'shortChannelId' | 'amountToForwardMsat'>
+	): void {
+		// #2187 Step 5a (section 4, v1.1 NIT-2): with the switch on, an
+		// inbound with no Channel keeps the end in its forward row.
+		if (
+			this.profilePaymentsOn() &&
+			!this.channelManager.getChannel(inChannelId)
+		) {
+			this.tellRowNeverOffered(
+				paymentHash,
+				inChannelId,
+				inHtlcId,
+				channelId,
+				terms
+			);
+			return;
+		}
+		this.channelManager.recordForwardNeverOffered(
+			inChannelId,
+			inHtlcId,
+			paymentHash,
+			channelId,
+			terms
+		);
+	}
+
+	/** Issue #2098, step 7: the next hop and the amount to forward of a forward being asked about. */
+	private askedTermsOf(ctx: {
+		shortChannelId: Buffer;
+		forwardAmountMsat: bigint;
+	}): Pick<IHtlcForwardTerms, 'shortChannelId' | 'amountToForwardMsat'> {
+		return {
+			shortChannelId: Buffer.from(ctx.shortChannelId),
+			amountToForwardMsat: ctx.forwardAmountMsat
+		};
+	}
+
+	/**
+	 * #2187 Step 5a (section 2 with v1.1 MUST-3 and NIT-3): the forward rows,
+	 * loaded on first use with the switch on. Undefined with the switch off,
+	 * before anything is read; without a store that scans and deletes; and
+	 * while a load throws, logged once (ledger_corrupt_row, the prefix) until
+	 * a load returns. Never throws.
+	 */
+	private forwardRows(): AssetForwardRows | undefined {
+		if (!this.profilePaymentsOn() || !this.assetForwardRows) return undefined;
+		if (this.assetForwardRows.isLoaded()) return this.assetForwardRows;
+		try {
+			this.assetForwardRows.load();
+		} catch (err) {
+			if (!this.assetForwardRowsUnread) {
+				this.logger.error(
+					`ledger row failed to decode: ${ASSET_FORWARD_LEDGER_PREFIX}`,
+					{ key: ASSET_FORWARD_LEDGER_PREFIX, error: describeThrown(err) }
+				);
+				this.emitStructuredLog('error', 'ledger_corrupt_row', {
+					key: ASSET_FORWARD_LEDGER_PREFIX
+				});
+			}
+			this.assetForwardRowsUnread = true;
+			return undefined;
+		}
+		this.assetForwardRowsUnread = false;
+		return this.assetForwardRows;
+	}
+
+	/** #2187 Step 5a (v1.1 MUST-3, P9): a row's read or write threw; the next pass tries again. */
+	private reportForwardRowFailed(row: string, err: unknown): void {
+		this.emitStructuredLog('htlc', 'asset_forward_row_failed', {
+			row,
+			error: err instanceof Error ? err.message : String(err)
+		});
+	}
+
+	/** #2187 Step 5a: whether a channel is of the private splice profile; a read that throws answers no. */
+	private profileOutChannel(channelId: Buffer): boolean {
+		try {
+			return this.profileChannel(channelId);
+		} catch {
+			return false;
+		}
+	}
+
+	/** #2187 Step 5a (section 5): as profileOutChannel, a read that throws answering yes. */
+	private profileOutOrThrows(channelId: Buffer): boolean {
+		try {
+			return this.profileChannel(channelId);
+		} catch {
+			return true;
+		}
+	}
+
+	/**
+	 * #2187 Step 5a (section 3): the channel of the private splice profile an
+	 * alias names, while it is one. Behind the switch, through the manager's
+	 * predicate; a read that throws names none.
+	 */
+	private profileForwardChannel(scidHex: string): Buffer | undefined {
+		const channelId = this.finalScidToChannelId.get(scidHex);
+		return channelId && this.profileOutChannel(channelId)
+			? channelId
+			: undefined;
+	}
+
+	/**
+	 * #2187 Step 5a (section 5): why a channel of the private splice profile
+	 * takes no HTLC of a forward now. The carrier against both dust limits
+	 * and the peer's minimum, its limits and the reserve are the admission's,
+	 * which writes nothing when it refuses.
+	 */
+	private profileForwardChannelRefusal(
+		channelId: Buffer,
+		forwardCltv?: number,
+		inChannelId?: Buffer
+	): string | undefined {
+		let info: IAuxiliaryChannelInfo | undefined;
+		try {
+			if (this.channelManager.assetPaymentsReceiving(channelId)?.now !== true)
+				return PROFILE_FORWARD_TEXTS.takesNone;
+			info = this.channelManager.assetPaymentsChannelInfo(channelId);
+		} catch {
+			return PROFILE_FORWARD_TEXTS.takesNone;
+		}
+		if (!info) return PROFILE_FORWARD_TEXTS.takesNone;
+		const offeredNow = LightningNode.profileOffered(info);
+		const offeredMost = auxiliaryMaxHtlcs(this.auxiliaryChannels?.maxHtlcs);
+		if (offeredNow >= offeredMost)
+			return `the node has ${offeredNow} asset HTLCs open on the outgoing channel and offers no more than ${offeredMost} at once`;
+		const undelivered = info.undeliveredOutcomes ?? 0;
+		if (undelivered > ChannelManager.AUXILIARY_MAX_UNDELIVERED_OUTCOMES)
+			return `the outgoing channel holds ${undelivered} outcomes of asset HTLCs that its host has not taken`;
+		if (this.forwardLegEndsFull(channelId))
+			return `the outgoing channel holds ${this.forwardLegEndsOn(
+				channelId
+			)} ends of forward legs that its host has not taken`;
+		if (
+			forwardCltv !== undefined &&
+			(forwardCltv <= this.currentBlockHeight + PROFILE_FORWARD_MIN_EXPIRY ||
+				forwardCltv > this.currentBlockHeight + PROFILE_FORWARD_MAX_EXPIRY ||
+				forwardCltv >= 500_000_000)
+		)
+			return PROFILE_FORWARD_TEXTS.expiry;
+		// #2187 Step 6c2 (2.2): last, the sponsor coins of this leg's 2 and
+		// a profile incoming leg's 2, on every node.
+		if (!this.profilePaymentsOn()) return undefined;
+		// #2187 Step 6c4 (5.3): with the anchor child's coins of this leg.
+		return inChannelId
+			? this.profileInLeg(inChannelId, 2, [channelId]).refusal
+			: this.profileSponsorShort(2, [channelId]);
+	}
+
+	/**
+	 * #2187 Step 6c2 (2.1, 2.2): whether `inChannelId` is of the private
+	 * splice profile, and T3 when the sponsor coins ready do not pay for a
+	 * forward adding `adding` coins and 2 more for such a leg (nothing to
+	 * count, no refusal). A read that throws counts as such a leg and
+	 * answers T4. Read only with the switch on. Never throws.
+	 */
+	private profileInLeg(
+		inChannelId: Buffer,
+		adding: number,
+		/** The legs of the profile `adding` counts (#2187 Step 6c4, 5.3). */
+		parts: readonly Buffer[] = []
+	): { profile: boolean; refusal?: string } {
+		let profile: boolean;
+		try {
+			profile = this.profileChannel(inChannelId);
+		} catch (err) {
+			return {
+				profile: true,
+				refusal: PROFILE_SPONSOR_TEXTS.unread + describeThrown(err)
+			};
+		}
+		const count = adding + (profile ? 2 : 0);
+		return {
+			profile,
+			refusal: count
+				? this.profileSponsorShort(
+						count,
+						profile ? [...parts, inChannelId] : parts
+				  )
+				: undefined
+		};
+	}
+
+	/** #2187 Step 5a (section 2): a forward row with nothing written in it yet. */
+	private static newForwardRow(
+		paymentHash: Buffer,
+		inChannelId: Buffer,
+		inHtlcId: bigint
+	): IAssetForwardRow {
+		return {
+			id: assetForwardRowId(inChannelId, inHtlcId),
+			state: 'open',
+			paymentHash: Buffer.from(paymentHash),
+			inChannelId: Buffer.from(inChannelId),
+			inHtlcId
+		};
+	}
+
+	/**
+	 * #2187 Step 5a (section 4): write, before the host is asked, that it is
+	 * asked: on the incoming Channel's row as before, or, with the switch on,
+	 * in a plain final inbound's forward row, or a profile inbound's with its
+	 * incoming leg (Step 5b1, section 3). False, with nothing kept, when none
+	 * can be written.
+	 */
+	private markForwardAsk(
+		inChannelId: Buffer,
+		inHtlcId: bigint,
+		paymentHash: Buffer,
+		terms: Pick<IHtlcForwardTerms, 'shortChannelId' | 'amountToForwardMsat'>,
+		incoming?: IAssetIncomingLeg & { wireAmountMsat: bigint }
+	): boolean {
+		if (this.channelManager.getChannel(inChannelId))
+			return this.channelManager.recordForwardAsk(inChannelId, inHtlcId, terms);
+		const profileIn = incoming?.kind === 'profile';
+		if (
+			!this.profilePaymentsOn() ||
+			!(profileIn
+				? this.profileOutChannel(inChannelId)
+				: this.finalStatusOf(inChannelId.toString('hex')))
+		)
+			return false;
+		const rows = this.forwardRows();
+		if (!rows) return false;
+		const row =
+			rows.get(assetForwardRowId(inChannelId, inHtlcId)) ??
+			LightningNode.newForwardRow(paymentHash, inChannelId, inHtlcId);
+		if (row.ask) return true;
+		try {
+			rows.put({
+				...row,
+				ask: {
+					shortChannelId: Buffer.from(terms.shortChannelId),
+					amountToForwardMsat: terms.amountToForwardMsat
+				},
+				...(profileIn && {
+					in: {
+						wireAmountMsat: incoming.wireAmountMsat,
+						allocations: (incoming.allocations ?? []).map(
+							(a): IAssetUpdateAmount => ({
+								assetId: a.assetId,
+								units: a.units
+							})
+						),
+						...(incoming.hostRecord && {
+							hostRecord: Buffer.from(incoming.hostRecord)
+						})
+					}
+				})
+			});
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * #2187 Step 5a (section 4): write that the host answered with terms, so
+	 * both legs' ends are told: on the incoming Channel's row as before, or
+	 * in a plain final or profile inbound's forward row. A host without
+	 * onForwardLegResolved is kept nothing (true) but a profile inbound's
+	 * worth.
+	 */
+	private markForwardTaken(
+		inChannelId: Buffer,
+		inHtlcId: bigint,
+		terms: IHtlcForwardTerms
+	): boolean {
+		if (this.channelManager.getChannel(inChannelId))
+			return this.channelManager.recordForwardTaken(
+				inChannelId,
+				inHtlcId,
+				terms
+			);
+		const takes = !!this.auxiliaryChannels?.onForwardLegResolved;
+		const rows = this.forwardRows();
+		const row = rows?.get(assetForwardRowId(inChannelId, inHtlcId));
+		// #2187 Step 5b1 (section 3 with v1.1 MUST-1): a profile inbound keeps
+		// the worth whatever the hooks, and a new answer clears an earlier
+		// try's plain final out end and its untold never-offered end.
+		let inLeg: IAssetForwardIn | undefined;
+		if (row?.in) {
+			inLeg = {
+				...row.in,
+				...(terms.incomingValueMsat !== undefined && {
+					valueMsat: terms.incomingValueMsat
+				})
+			};
+			delete inLeg.outEnded;
+		} else if (!takes) return true;
+		if (!rows || !row) return false;
+		const ends = { ...row.ends };
+		if (inLeg && ends.outgoing?.outcome === 'never-offered')
+			delete ends.outgoing;
+		try {
+			rows.put({
+				...row,
+				...(inLeg && { in: inLeg, ends }),
+				...(takes && {
+					taken: {
+						...(terms.incomingValueMsat !== undefined && {
+							incomingValueMsat: terms.incomingValueMsat
+						})
+					}
+				})
+			});
+		} catch {
+			return false;
+		}
+		if (inLeg) this.forwardRowEndsUnwritten.delete(row.id);
+		return true;
+	}
+
+	/**
+	 * #2187 Step 5b1 (section 3): write the decision to fail an incoming
+	 * leg before its fail is admitted: with its Channel's row, or in a
+	 * profile inbound's forward row, best effort (P9). The fail goes on
+	 * whatever this writes: a linked inbound's fail waits for the outgoing
+	 * leg's terminal read, and an unlinked one offered nothing.
+	 */
+	private markForwardFailed(inChannelId: Buffer, inHtlcId: bigint): void {
+		if (this.channelManager.getChannel(inChannelId)) {
+			this.channelManager.recordForwardDecision(inChannelId, inHtlcId, 'fail');
+			return;
+		}
+		const rows = this.forwardRows();
+		const id = assetForwardRowId(inChannelId, inHtlcId);
+		const row = rows?.get(id);
+		if (!rows || !row?.in || row.in.decision) return;
+		try {
+			rows.put({ ...row, in: { ...row.in, decision: 'fail' } });
+		} catch (err) {
+			this.reportForwardRowFailed(id, err);
+		}
+	}
+
+	/** #2187 Step 5a (section 4): whether the node wrote that it asks its host about this received HTLC. */
+	private forwardAskedOf(inChannelId: Buffer, inHtlcId: bigint): boolean {
+		if (this.channelManager.getChannel(inChannelId))
+			return this.channelManager.forwardAsked(inChannelId, inHtlcId);
+		return (
+			this.forwardRows()?.get(assetForwardRowId(inChannelId, inHtlcId))?.ask !==
+			undefined
+		);
+	}
+
+	/**
+	 * #2187 Step 5a (section 4 with v1.1 NIT-8): an inbound with no Channel
+	 * keeps that its outgoing leg was never offered in its forward row, with
+	 * `taken` so that its own end is kept too. An end whose row cannot be
+	 * written now is kept in memory until the next row write, as the overlay
+	 * keeps its own. A host without onForwardLegResolved is kept nothing.
+	 */
+	private tellRowNeverOffered(
+		paymentHash: Buffer,
+		inChannelId: Buffer,
+		inHtlcId: bigint,
+		channelId?: Buffer,
+		terms?: Pick<IHtlcForwardTerms, 'shortChannelId' | 'amountToForwardMsat'>
+	): void {
+		if (!this.auxiliaryChannels?.onForwardLegResolved) return;
+		const id = assetForwardRowId(inChannelId, inHtlcId);
+		const base =
+			this.forwardRows()?.get(id) ??
+			LightningNode.newForwardRow(paymentHash, inChannelId, inHtlcId);
+		const kept = terms ?? base.ask;
+		this.forwardRowEndsUnwritten.set(id, {
+			base,
+			end: {
+				paymentHash: Buffer.from(paymentHash),
+				incomingChannelId: Buffer.from(inChannelId),
+				incomingHtlcId: inHtlcId,
+				leg: 'outgoing',
+				...(channelId && { channelId: Buffer.from(channelId) }),
+				outcome: 'never-offered',
+				onChain: false,
+				customRecords: new Map(),
+				...(kept && {
+					shortChannelId: Buffer.from(kept.shortChannelId),
+					valueMsat: kept.amountToForwardMsat
+				})
+			}
+		});
+		this.writeUnwrittenRowEnds();
+		this.tellForwardLegEnds([id]);
+	}
+
+	/** #2187 Step 5a (v1.1 NIT-8): the never-offered ends kept in memory, written once their rows can be. Never throws. */
+	private writeUnwrittenRowEnds(): void {
+		if (this.forwardRowEndsUnwritten.size === 0) return;
+		const rows = this.forwardRows();
+		if (!rows) return;
+		for (const [id, { base, end }] of [...this.forwardRowEndsUnwritten]) {
+			try {
+				const row = rows.get(id) ?? base;
+				// One end a leg for one try: one held already stands.
+				rows.put({
+					...row,
+					taken: row.taken ?? {},
+					ends: { ...row.ends, outgoing: row.ends?.outgoing ?? end }
+				});
+				this.forwardRowEndsUnwritten.delete(id);
+			} catch (err) {
+				this.reportForwardRowFailed(id, err);
+			}
+		}
+	}
+
+	/**
+	 * #2187 Step 5a (section 4 with v1.1 MUST-5): a plain final inbound's own
+	 * end, when the node stages its fulfil or fail (that channel delivers no
+	 * end of the node's own removals). Only for a row the host took, once.
+	 * Best effort: never throws.
+	 */
+	private recordFinalIncomingEnd(
+		inChannelId: Buffer,
+		inHtlcId: bigint,
+		outcome: 'fulfilled' | 'failed'
+	): void {
+		if (
+			!this.auxiliaryChannels?.onForwardLegResolved ||
+			this.channelManager.getChannel(inChannelId)
+		)
+			return;
+		const rows = this.forwardRows();
+		if (!rows) return;
+		const id = assetForwardRowId(inChannelId, inHtlcId);
+		try {
+			const row = rows.get(id);
+			// A profile inbound's own end comes once its removal is
+			// irrevocable (#2187 Step 5b1, section 6).
+			if (!row?.taken || row.ends?.incoming || row.in) return;
+			const scid = row.ask?.shortChannelId ?? row.out?.shortChannelId;
+			const valueMsat =
+				row.taken.incomingValueMsat ?? row.out?.incomingValueMsat;
+			rows.put({
+				...row,
+				ends: {
+					...row.ends,
+					incoming: {
+						paymentHash: Buffer.from(row.paymentHash),
+						incomingChannelId: Buffer.from(inChannelId),
+						incomingHtlcId: inHtlcId,
+						leg: 'incoming',
+						channelId: Buffer.from(inChannelId),
+						htlcId: inHtlcId,
+						outcome,
+						onChain: false,
+						customRecords: new Map(),
+						...(scid && { shortChannelId: Buffer.from(scid) }),
+						...(valueMsat !== undefined && { valueMsat })
+					}
+				}
+			});
+		} catch (err) {
+			this.reportForwardRowFailed(id, err);
+			return;
+		}
+		this.tellForwardLegEnds([id]);
+	}
+
+	/**
+	 * #2187 Step 5b1 (v1.1 SHOULD-1): what this node admitted for a profile
+	 * inbound the host took, so its end is exact once the removal turns
+	 * irrevocable. Best effort: a write that throws is logged (P9) and kept
+	 * in memory for the close pass. Never throws.
+	 */
+	private recordProfileResolution(
+		inChannelId: Buffer,
+		inHtlcId: bigint,
+		resolution: 'fulfill' | 'fail'
+	): void {
+		if (!this.auxiliaryChannels?.onForwardLegResolved) return;
+		const rows = this.forwardRows();
+		const id = assetForwardRowId(inChannelId, inHtlcId);
+		const row = rows?.get(id);
+		if (!rows || !row?.in || !row.taken || row.in.resolution) return;
+		try {
+			rows.put({ ...row, in: { ...row.in, resolution } });
+			this.forwardRowResolutionsUnwritten.delete(id);
+		} catch (err) {
+			this.forwardRowResolutionsUnwritten.set(id, resolution);
+			this.reportForwardRowFailed(id, err);
+		}
+	}
+
+	/**
+	 * #2187 Step 5b1 (section 6 with v1.1 SHOULD-1): a profile inbound's own
+	 * end, once the manager no longer lists it (its removal is irrevocable),
+	 * for a row the host took: one put with `in.ended` and the end, told
+	 * unless at restore. A write that throws is logged (P9) and the close
+	 * pass tries again. Never throws.
+	 */
+	private endProfileIncoming(
+		row: IAssetForwardRow & { in: IAssetForwardIn },
+		outcome: 'fulfilled' | 'failed',
+		o: { tell: boolean; onChain?: boolean }
+	): void {
+		const rows = this.forwardRows();
+		// #2187 Step 5b2 (section 4): written over the row as stored, never
+		// the close pass's copy, whose out an end in the same pass changed.
+		const kept = rows?.get(row.id);
+		if (!rows || !kept?.in || kept.in.ended || kept.ends?.incoming) return;
+		const inLeg = kept.in;
+		try {
+			rows.put({
+				...kept,
+				in: { ...inLeg, ended: outcome },
+				ends: {
+					...kept.ends,
+					incoming: {
+						paymentHash: Buffer.from(kept.paymentHash),
+						incomingChannelId: Buffer.from(kept.inChannelId),
+						incomingHtlcId: kept.inHtlcId,
+						leg: 'incoming',
+						channelId: Buffer.from(kept.inChannelId),
+						htlcId: kept.inHtlcId,
+						outcome,
+						onChain: o.onChain === true,
+						auxiliaryAmount: inLeg.allocations.reduce(
+							(sum, a): bigint => sum + a.units,
+							0n
+						),
+						allocations: inLeg.allocations.map(
+							(a): IAssetUpdateAmount => ({
+								assetId: a.assetId,
+								units: a.units
+							})
+						),
+						customRecords: new Map(),
+						...(kept.ask && {
+							shortChannelId: Buffer.from(kept.ask.shortChannelId)
+						}),
+						...(inLeg.valueMsat !== undefined && {
+							valueMsat: inLeg.valueMsat
+						})
+					}
+				}
+			});
+		} catch (err) {
+			this.reportForwardRowFailed(row.id, err);
+			return;
+		}
+		this.forwardRowResolutionsUnwritten.delete(row.id);
+		if (o.tell) this.tellForwardLegEnds([row.id]);
+	}
+
+	/**
+	 * #2187 Step 5b1 (section 4 with v1.1 MUST-1): how a profile inbound's
+	 * plain final outgoing leg ended, whatever the hooks, with its end for a
+	 * host that took the forward, told at once. One end a leg for one try:
+	 * a recorded `in.outEnded` stands, so a re-drive, the block's drop and a
+	 * standing preimage tell nothing again. Best effort (P9); never throws.
+	 */
+	private endFinalOut(
+		outKey: string,
+		forward: { inChannelId: Buffer; inHtlcId: bigint },
+		outcome: AssetForwardEnded
+	): void {
+		const rows = this.forwardRows();
+		const id = assetForwardRowId(forward.inChannelId, forward.inHtlcId);
+		const row = rows?.get(id);
+		const [outHex, part] = outKey.split(':');
+		if (!rows || !row?.in || row.in.outEnded || !this.finalStatusOf(outHex))
+			return;
+		const end: IAuxiliaryForwardLegResolution | undefined =
+			row.taken && this.auxiliaryChannels?.onForwardLegResolved
+				? {
+						paymentHash: Buffer.from(row.paymentHash),
+						incomingChannelId: Buffer.from(row.inChannelId),
+						incomingHtlcId: row.inHtlcId,
+						leg: 'outgoing',
+						channelId: Buffer.from(outHex, 'hex'),
+						...(outcome !== 'never-offered' && {
+							htlcId: BigInt(part.slice('offered-'.length))
+						}),
+						outcome,
+						onChain: false,
+						customRecords: new Map(),
+						...(row.ask && {
+							shortChannelId: Buffer.from(row.ask.shortChannelId),
+							valueMsat: row.ask.amountToForwardMsat
+						})
+				  }
+				: undefined;
+		try {
+			rows.put({
+				...row,
+				in: { ...row.in, outEnded: outcome },
+				...(end && { ends: { ...row.ends, outgoing: end } })
+			});
+		} catch (err) {
+			this.reportForwardRowFailed(id, err);
+			return;
+		}
+		if (end) this.tellForwardLegEnds([id]);
+	}
+
+	/**
+	 * #2187 Step 5b1 (section 4 with v1.1 SHOULD-1 and SHOULD-3): settle a
+	 * forward's profile inbound through the outbox. The decision first (the
+	 * preimage, the link kept), then the fulfil's admission, then the link's
+	 * delete with the history row: a stop between any two is the owed
+	 * pass's. A fulfil already admitted is not admitted again, a fail of ours
+	 * stands, and a history fault never holds the fulfil back. Never throws.
+	 */
+	private settleProfileInbound(
+		outKey: string,
+		forward: { inChannelId: Buffer; inHtlcId: bigint },
+		preimage: Buffer,
+		preimageHash: Buffer
+	): boolean {
+		const rowId = assetForwardRowId(forward.inChannelId, forward.inHtlcId);
+		let resolved: 'fulfill' | 'fail' | undefined;
+		try {
+			const read = this.channelManager.assetPaymentsReceivedHtlc(
+				forward.inChannelId,
+				forward.inHtlcId
+			);
+			if (!read?.paymentHash.equals(preimageHash)) return false;
+			resolved = read.resolved;
+		} catch {
+			return false;
+		}
+		if (resolved === 'fail') return false;
+		let ledger: ReturnType<LightningNode['buildForwardingEvent']> = null;
+		try {
+			ledger = this.takeForwardingRow(outKey, forward);
+		} catch (err) {
+			this.reportForwardRowFailed(rowId, err);
+		}
+		if (
+			!this.commitMutations(
+				'final channel forward settlement',
+				[
+					{
+						type: 'payment_preimage',
+						paymentHash: preimageHash.toString('hex'),
+						preimage
+					}
+				],
+				RecoveryCriticality.SafetyCritical
+			)
+		)
+			return false;
+		if (resolved !== 'fulfill') {
+			let error: string | undefined;
+			try {
+				const result = this.channelManager.fulfillHtlc(
+					forward.inChannelId,
+					forward.inHtlcId,
+					preimage
+				);
+				if (!result.ok) error = result.error ?? 'refused';
+			} catch (err) {
+				error = describeThrown(err);
+			}
+			if (error !== undefined) {
+				// 4b's log: the link stays, and the owed pass tries again.
+				this.emitStructuredLog('htlc', 'asset_fulfill_not_admitted', {
+					paymentHash: preimageHash.toString('hex'),
+					channelId: forward.inChannelId.toString('hex'),
+					htlcId: forward.inHtlcId.toString(),
+					error
+				});
+				return false;
+			}
+		}
+		this.recordProfileResolution(
+			forward.inChannelId,
+			forward.inHtlcId,
+			'fulfill'
+		);
+		this.commitMutations('final channel forward settled', [
+			{ type: 'delete_forwarded_htlc', outKey },
+			...(ledger?.mutation ? [ledger.mutation] : [])
+		]);
+		this.forwardedHtlcs.delete(outKey);
+		this.retireForwardRowOf(forward);
+		this.cleanupHtlcSharedSecret(
+			`${forward.inChannelId.toString('hex')}:${forward.inHtlcId}`
+		);
+		ledger?.emit();
+		return true;
+	}
+
+	/**
+	 * #2187 Step 5b1 (section 4 with v1.1 SHOULD-1): fail a forward's
+	 * profile inbound back through the outbox, only while its outgoing leg
+	 * reads failed (judged here: not every caller judges it, and an ordinary
+	 * out's fail is not irrevocable when it arrives) and never after a
+	 * fulfil of ours. The link's delete follows the admission, as Step 1's.
+	 * Never throws.
+	 */
+	private failProfileInbound(
+		outKey: string,
+		forward: { inChannelId: Buffer; inHtlcId: bigint },
+		outChannelId: Buffer,
+		outHtlcId: bigint,
+		reason: Buffer,
+		preWrapped: boolean,
+		dropped: boolean
+	): boolean {
+		const secretKey = `${forward.inChannelId.toString('hex')}:${
+			forward.inHtlcId
+		}`;
+		try {
+			const read = this.channelManager.assetPaymentsReceivedHtlc(
+				forward.inChannelId,
+				forward.inHtlcId
+			);
+			if (
+				!read ||
+				read.resolved === 'fulfill' ||
+				(!this.isOutgoingLegTerminallyFailed(outKey, read.paymentHash) &&
+					// #2187 Step 5b2 (section 5): the block's drop of a profile
+					// out, its link's delete committed, reads failed too: no add of
+					// that id and hash was offered and no preimage is held.
+					!(
+						dropped &&
+						!this.forwardedHtlcs.has(outKey) &&
+						!this.preimages.has(read.paymentHash.toString('hex')) &&
+						this.channelManager.assetPaymentsOfferedEnd(
+							outChannelId,
+							outHtlcId,
+							read.paymentHash
+						)?.end === 'none'
+					))
+			)
+				return false;
+			const sharedSecret = this.receivedHtlcSharedSecrets.get(secretKey);
+			if (
+				read.resolved !== 'fail' &&
+				!this.channelManager.failHtlc(
+					forward.inChannelId,
+					forward.inHtlcId,
+					preWrapped || !sharedSecret
+						? reason
+						: wrapFailureMessage(sharedSecret, reason)
+				).ok
+			)
+				return false;
+		} catch {
+			return false;
+		}
+		this.recordProfileResolution(forward.inChannelId, forward.inHtlcId, 'fail');
+		this.commitMutations('final channel forward failed', [
+			{ type: 'delete_forwarded_htlc', outKey }
+		]);
+		this.forwardedHtlcs.delete(outKey);
+		this.retireForwardRowOf(forward);
+		this.cleanupHtlcSharedSecret(secretKey);
+		this.emitStructuredLog('htlc', 'forward_failed', {
+			inChannelId: forward.inChannelId.toString('hex'),
+			inHtlcId: Number(forward.inHtlcId),
+			outChannelId: outChannelId.toString('hex'),
+			outHtlcId: Number(outHtlcId)
+		});
+		this.emit('htlc:forward-failed', {
+			inChannelId: forward.inChannelId,
+			outChannelId
+		});
+		return true;
+	}
+
+	/** #2187 Step 5b1 (section 5): an incoming leg on an asset channel of the overlay or of the profile; FFOR holds neither. */
+	private assetOrProfileIn(forward: { inChannelId: Buffer }): boolean {
+		return (
+			this.isAssetIncomingLeg(forward) ||
+			this.profileOutChannel(forward.inChannelId)
+		);
+	}
+
+	/**
+	 * #2187 Step 5a (section 7 with v1.1 MUST-1 and MUST-5): write how the
+	 * outgoing leg on a channel of the profile at `outKey` ended, whatever
+	 * the hooks, with its end for a host that takes them. One end a leg for
+	 * one try: a leg already ended stands. Best effort: a missing row
+	 * records nothing, and a write that throws is logged (P9) and left to the
+	 * restore and block pass. Never throws.
+	 */
+	private endProfileOut(
+		outKey: string,
+		forward: { inChannelId: Buffer; inHtlcId: bigint },
+		ended: AssetForwardEnded,
+		o: { tell: boolean; onChain?: boolean }
+	): void {
+		const rows = this.forwardRows();
+		if (!rows) return;
+		let id = outKey;
+		try {
+			const row = rows.ofLink(outKey, forward);
+			if (!row?.out || row.out.ended) return;
+			id = row.id;
+			const out = row.out;
+			const offered = ended !== 'never-offered';
+			const end: IAuxiliaryForwardLegResolution | undefined = this
+				.auxiliaryChannels?.onForwardLegResolved
+				? {
+						paymentHash: Buffer.from(row.paymentHash),
+						incomingChannelId: Buffer.from(row.inChannelId),
+						incomingHtlcId: row.inHtlcId,
+						leg: 'outgoing',
+						channelId: Buffer.from(out.channelId),
+						...(offered && { htlcId: out.htlcId }),
+						outcome: ended,
+						onChain: o.onChain === true,
+						...(offered && {
+							auxiliaryAmount: out.allocations.reduce(
+								(sum, a): bigint => sum + a.units,
+								0n
+							),
+							allocations: out.allocations.map(
+								(a): IAssetUpdateAmount => ({
+									assetId: a.assetId,
+									units: a.units
+								})
+							)
+						}),
+						customRecords: new Map(),
+						shortChannelId: Buffer.from(out.shortChannelId),
+						valueMsat: out.amountToForwardMsat
+				  }
+				: undefined;
+			rows.put({
+				...row,
+				out: { ...out, ended },
+				...(end && { ends: { ...row.ends, outgoing: end } })
+			});
+		} catch (err) {
+			this.reportForwardRowFailed(id, err);
+			return;
+		}
+		if (o.tell) this.tellForwardLegEnds([id]);
+		this.retireAssetForwardRow(id);
+	}
+
+	/**
+	 * #2187 Step 5a (v1.1 MUST-1): before a forward's inbound is failed, the
+	 * outgoing leg on a channel of the profile is ended by the manager's
+	 * read: 'failed', or never offered for 'closed' or 'none'. Never throws.
+	 */
+	private endProfileOutFailed(
+		outKey: string,
+		forward: { inChannelId: Buffer; inHtlcId: bigint }
+	): void {
+		const rows = this.forwardRows();
+		const row = rows?.ofLink(outKey, forward);
+		if (!row?.out || row.out.ended) return;
+		let end: string | undefined;
+		try {
+			end = this.channelManager.assetPaymentsOfferedEnd(
+				row.out.channelId,
+				row.out.htlcId,
+				row.paymentHash
+			)?.end;
+		} catch (err) {
+			this.reportForwardRowFailed(row.id, err);
+			return;
+		}
+		if (end === 'failed' || end === 'timed-out')
+			this.endProfileOut(outKey, forward, 'failed', {
+				tell: true,
+				onChain: end === 'timed-out'
+			});
+		else if (end === 'closed' || end === 'none')
+			this.endProfileOut(outKey, forward, 'never-offered', { tell: true });
+	}
+
+	/**
+	 * #2187 Before Step 6, the ends PR (section 2 with v1.1 MUST-2): at a
+	 * settle, the outgoing leg's end, written only for the forward's own
+	 * hash, by its channel's read: another hash's preimage (one learned on
+	 * the chain) or a stored preimage of the hash is no end of the leg. A
+	 * profile out ends as the manager reads it, and one still offered is
+	 * left to the close pass. A profile inbound's plain final out ends failed
+	 * when it reads failed, else fulfilled. A read or write that throws is
+	 * logged (P9) and ends nothing; never throws.
+	 */
+	private endOutSettled(
+		outKey: string,
+		forward: { inChannelId: Buffer; inHtlcId: bigint },
+		hash: Buffer
+	): void {
+		const rows = this.forwardRows();
+		if (!rows) return;
+		const id = assetForwardRowId(forward.inChannelId, forward.inHtlcId);
+		try {
+			const row = rows.get(id);
+			if (!row?.paymentHash.equals(hash)) return;
+			const [outHex, part] = outKey.split(':');
+			const out = rows.ofLink(outKey, forward)?.out;
+			if (out) {
+				if (out.ended) return;
+				const end = this.channelManager.assetPaymentsOfferedEnd(
+					out.channelId,
+					out.htlcId,
+					row.paymentHash
+				)?.end;
+				const ended: AssetForwardEnded | undefined =
+					end === 'fulfilled' || end === 'fulfil-undelivered'
+						? 'fulfilled'
+						: end === 'failed' || end === 'timed-out'
+						? 'failed'
+						: end === 'closed' || end === 'none'
+						? 'never-offered'
+						: undefined;
+				if (ended)
+					this.endProfileOut(outKey, forward, ended, {
+						tell: true,
+						onChain: end === 'timed-out'
+					});
+			} else if (row.in && !row.in.outEnded && this.finalStatusOf(outHex)) {
+				// Uncontained: a read that throws ends nothing (P9 below).
+				const failed = this.finalOutFailed(
+					outHex,
+					BigInt(part.slice('offered-'.length)),
+					row.paymentHash,
+					false
+				);
+				this.endFinalOut(outKey, forward, failed ? 'failed' : 'fulfilled');
+			}
+		} catch (err) {
+			this.reportForwardRowFailed(id, err);
+		}
+	}
+
+	/**
+	 * #2187 Step 5a (section 2 with v1.1 MUST-1): whether a row has nothing
+	 * left to keep. A row with an ask mark or one the host took stays while
+	 * its inbound is held: the mark is what tells a dispatch after a stop
+	 * that the host was asked (section 4), and a refusal that tells
+	 * never-offered before the inbound's fail is staged leaves that end owed.
+	 */
+	private forwardRowRetires(row: IAssetForwardRow): boolean {
+		return (
+			!row.ends?.incoming &&
+			!row.ends?.outgoing &&
+			(!row.out || row.out.ended !== undefined) &&
+			// #2187 Step 5b1 (section 3): a profile inbound the host took also
+			// waits for its own end.
+			!(
+				row.in &&
+				row.taken &&
+				!row.in.ended &&
+				this.auxiliaryChannels?.onForwardLegResolved
+			) &&
+			!this.linkedForward(row.inChannelId, row.inHtlcId) &&
+			((!row.ask && !row.taken) ||
+				// A profile inbound is read itself, so a read that throws keeps
+				// the row (v1.1 SHOULD-2).
+				(row.in
+					? this.profileInboundGone(row, row.in)
+					: this.receivedEntryOf(row.inChannelId, row.inHtlcId) === undefined))
+		);
+	}
+
+	/**
+	 * A profile inbound no longer listed (its removal irrevocable), or, on a
+	 * closing channel, whose end is recorded, or for a row the host did not
+	 * take, whose resolution by this node is known (#2187 Step 6a, section
+	 * 6). Throws what the read throws.
+	 */
+	private profileInboundGone(
+		row: IAssetForwardRow,
+		inLeg: IAssetForwardIn
+	): boolean {
+		const read = this.channelManager.assetPaymentsReceivedHtlc(
+			row.inChannelId,
+			row.inHtlcId
+		);
+		return (
+			read === undefined ||
+			(!!read.onChain &&
+				(inLeg.ended !== undefined ||
+					(!row.taken && (inLeg.resolution ?? read.resolved) !== undefined)))
+		);
+	}
+
+	/**
+	 * #2187 Step 5a (section 2 with v1.1 MUST-1): delete a row once it has no
+	 * ends, no link names its incoming HTLC, and its outgoing leg is absent
+	 * or ended. Never throws: a delete that throws is logged (P9).
+	 */
+	private retireAssetForwardRow(id: string): void {
+		const rows = this.forwardRows();
+		if (!rows) return;
+		try {
+			const row = rows.get(id);
+			if (row && this.forwardRowRetires(row)) rows.delete(id);
+		} catch (err) {
+			this.reportForwardRowFailed(id, err);
+		}
+	}
+
+	/** #2187 Step 5a: retire the row of a forward whose link just went. */
+	private retireForwardRowOf(forward: {
+		inChannelId: Buffer;
+		inHtlcId: bigint;
+	}): void {
+		this.retireAssetForwardRow(
+			assetForwardRowId(forward.inChannelId, forward.inHtlcId)
+		);
+	}
+
+	/**
+	 * #2187 Step 5a (section 8 with v1.1 SHOULD-3): tell the host the ends the
+	 * rows hold (`ids`, or all), each outside any transaction until a call
+	 * returns; the end then leaves its row, or the row retires. An end being
+	 * told is skipped. Eight refusals stop a pass, the next starting behind
+	 * the last end tried, and a pass with a refusal is logged once (P8).
+	 * Never throws.
+	 */
+	private tellForwardLegEnds(ids?: readonly string[]): void {
+		try {
+			this.writeUnwrittenRowEnds();
+			const callback = this.auxiliaryChannels?.onForwardLegResolved;
+			const rows = this.forwardRows();
+			if (!callback || !rows) return;
+			const pending: { id: string; leg: 'incoming' | 'outgoing' }[] = [];
+			for (const row of ids
+				? ids.map((id): IAssetForwardRow | undefined => rows.get(id))
+				: rows.all())
+				for (const leg of ['incoming', 'outgoing'] as const)
+					if (row?.ends?.[leg]) pending.push({ id: row.id, leg });
+			if (pending.length === 0) return;
+			const identity = (p: { id: string; leg: string }): string =>
+				`${p.id}/${p.leg}`;
+			const triedLast = ids ? undefined : this.forwardRowEndsTriedLast;
+			const start =
+				triedLast === undefined
+					? 0
+					: pending.findIndex((p): boolean => identity(p) === triedLast) + 1;
+			if (!ids) this.forwardRowEndsTriedLast = undefined;
+			let refused = 0;
+			let firstRefusal = '';
+			for (let tried = 0; tried < pending.length; tried++) {
+				const p = pending[(start + tried) % pending.length];
+				const key = identity(p);
+				if (this.forwardRowEndsInFlight.has(key)) continue;
+				const end = rows.get(p.id)?.ends?.[p.leg];
+				if (!end) continue;
+				this.forwardRowEndsInFlight.add(key);
+				let taken = false;
+				try {
+					callback(end);
+					taken = true;
+				} catch (error) {
+					if (refused++ === 0) firstRefusal = describeThrown(error);
+				} finally {
+					this.forwardRowEndsInFlight.delete(key);
+				}
+				if (taken) this.takeRowEnd(p.id, p.leg, end);
+				if (refused >= 8) {
+					if (!ids && tried + 1 < pending.length)
+						this.forwardRowEndsTriedLast = key;
+					break;
+				}
+			}
+			if (refused > 0) {
+				let held = 0;
+				for (const row of rows.peek())
+					held += (row.ends?.incoming ? 1 : 0) + (row.ends?.outgoing ? 1 : 0);
+				this.emitStructuredLog('htlc', 'forward_leg_end_refused', {
+					held,
+					error: firstRefusal
+				});
+			}
+		} catch (err) {
+			this.reportForwardRowFailed(ASSET_FORWARD_LEDGER_PREFIX, err);
+		}
+	}
+
+	/** #2187 Step 5a (section 8): an end the host took leaves its row, or the row retires. */
+	private takeRowEnd(
+		id: string,
+		leg: 'incoming' | 'outgoing',
+		told: IAuxiliaryForwardLegResolution
+	): void {
+		const rows = this.forwardRows();
+		if (!rows) return;
+		try {
+			const row = rows.get(id);
+			const held = row?.ends?.[leg];
+			// A call that changed the row's end meanwhile leaves the new one.
+			if (
+				!row ||
+				!held ||
+				held.outcome !== told.outcome ||
+				held.htlcId !== told.htlcId ||
+				!sameOptionalBuffer(held.channelId, told.channelId)
+			)
+				return;
+			const ends = { ...row.ends };
+			delete ends[leg];
+			const next: IAssetForwardRow = { ...row, ends };
+			if (this.forwardRowRetires(next)) rows.delete(id);
+			else rows.put(next);
+		} catch (err) {
+			this.reportForwardRowFailed(id, err);
+		}
+	}
+
+	/** #2187 Step 5a (section 8): the rows' ends whose channel is this one, not yet taken. */
+	private rowLegEndsOn(channelId: Buffer): number {
+		const rows = this.forwardRows();
+		if (!rows) return 0;
+		let n = 0;
+		for (const row of rows.peek())
+			for (const leg of ['incoming', 'outgoing'] as const)
+				if (row.ends?.[leg]?.channelId?.equals(channelId)) n++;
+		return n;
+	}
+
+	/**
+	 * #2187 Step 5a (section 2 with v1.1 MUST-1 and MUST-3): at restore and at
+	 * each block, a row whose outgoing leg has no end and no link is ended by
+	 * the manager's read alone (#2187 Before Step 6, the ends PR, section
+	 * 2): 'offered' and 'fulfil-undelivered' keep it; 'fulfilled' gives
+	 * 'fulfilled', 'failed' 'failed', 'closed' and 'none' never offered.
+	 * Then every row that has nothing left to keep retires. Ends recorded at
+	 * restore are told at a block (v1.1 MUST-2). Each row is contained (P9);
+	 * never throws. With `inChannelId`, only the rows whose inbound is that
+	 * channel, at its round's end (#2187 Step 7, 7c, section 3).
+	 */
+	private closeAssetForwardRows(restore: boolean, inChannelId?: Buffer): void {
+		const rows = this.forwardRows();
+		if (!rows) return;
+		for (const row of rows.all()) {
+			try {
+				if (inChannelId && !row.inChannelId.equals(inChannelId)) continue;
+				const out = row.out;
+				const outKey = out && outKeyOf(out);
+				// The link at its key, if any, is this forward's: an id is reused
+				// after a close.
+				const link = outKey ? this.forwardedHtlcs.get(outKey) : undefined;
+				const linked =
+					!!link &&
+					link.inChannelId.equals(row.inChannelId) &&
+					link.inHtlcId === row.inHtlcId;
+				if (out && outKey && !out.ended && !linked) {
+					const read = this.channelManager.assetPaymentsOfferedEnd(
+						out.channelId,
+						out.htlcId,
+						row.paymentHash
+					)?.end;
+					// A stored preimage of the hash is no end of this leg (#2187
+					// Before Step 6, the ends PR, section 2).
+					const ended: AssetForwardEnded | undefined =
+						read === undefined ||
+						read === 'offered' ||
+						read === 'fulfil-undelivered'
+							? undefined
+							: read === 'fulfilled'
+							? 'fulfilled'
+							: read === 'failed' || read === 'timed-out'
+							? 'failed'
+							: 'never-offered';
+					if (ended)
+						this.endProfileOut(outKey, row, ended, {
+							tell: !restore,
+							onChain: read === 'timed-out'
+						});
+				}
+				// #2187 Step 5b1 (section 6 with v1.1 SHOULD-1): a profile
+				// inbound the host took ends once the manager no longer lists
+				// it, as this node resolved it, else by a stored preimage (the
+				// fulfil is admitted only after the preimage commits).
+				const inLeg = row.in;
+				if (
+					inLeg &&
+					row.taken &&
+					!inLeg.ended &&
+					this.auxiliaryChannels?.onForwardLegResolved
+				) {
+					const read = this.channelManager.assetPaymentsReceivedHtlc(
+						row.inChannelId,
+						row.inHtlcId
+					);
+					const kept =
+						inLeg.resolution ?? this.forwardRowResolutionsUnwritten.get(row.id);
+					// #2187 Step 6b (section 5.5): on a closing channel the
+					// removal never comes, so the row waits for the inbound's
+					// exact chain end (finalAssetReceived), not its resolution.
+					if (read?.resolved && !inLeg.resolution)
+						this.recordProfileResolution(
+							row.inChannelId,
+							row.inHtlcId,
+							read.resolved
+						);
+					else if (!read)
+						this.endProfileIncoming(
+							{ ...row, in: inLeg },
+							kept === 'fulfill' ||
+								(kept === undefined &&
+									this.preimages.has(row.paymentHash.toString('hex')))
+								? 'fulfilled'
+								: 'failed',
+							{ tell: !restore }
+						);
+				}
+				this.retireAssetForwardRow(row.id);
+			} catch (err) {
+				this.reportForwardRowFailed(row.id, err);
+			}
+		}
+	}
+
+	/**
+	 * #2187 Step 5a (section 7 with v1.1 SHOULD-1, SHOULD-2 and MUST-3): a
+	 * link on a channel of the private splice profile with no add of its
+	 * inbound's hash at its id is dropped, and its row's outgoing leg ended
+	 * never offered. At restore its inbound is dispatched or delivered again
+	 * (as Step 1's); at a block it is failed back, once the drop committed.
+	 * A read that throws keeps the link (P9); never throws.
+	 */
+	private dropUnofferedProfileLink(
+		outKey: string,
+		forward: { inChannelId: Buffer; inHtlcId: bigint },
+		restore: boolean
+	): void {
+		if (!this.profilePaymentsOn()) return;
+		const [outHex, part] = outKey.split(':');
+		const outChannelId = Buffer.from(outHex, 'hex');
+		if (
+			!part?.startsWith('offered-') ||
+			this.channelManager.getChannel(outChannelId)
+		)
+			return;
+		try {
+			if (!this.profileChannel(outChannelId)) return;
+			const outHtlcId = BigInt(part.slice('offered-'.length));
+			const hash =
+				this.forwardPaymentHash(forward) ??
+				this.forwardRows()?.ofLink(outKey, forward)?.paymentHash;
+			if (!hash) return;
+			if (
+				this.channelManager.assetPaymentsOfferedEnd(
+					outChannelId,
+					outHtlcId,
+					hash
+				)?.end !== 'none'
+			)
+				return;
+			this.dropFinalLink(outKey, forward, FINAL_FORWARD_TEXTS.neverOffered);
+			// A delete that did not commit keeps the link, and the id, for the
+			// next pass.
+			if (this.forwardedHtlcs.has(outKey)) return;
+			this.endProfileOut(outKey, forward, 'never-offered', { tell: !restore });
+			// A profile inbound reads this drop as its out failed (#2187 Step
+			// 5b2, section 5).
+			if (!restore)
+				this.failForwardUpstream(
+					outKey,
+					forward,
+					outChannelId,
+					outHtlcId,
+					this.synthesizedForwardFailure(forward),
+					true,
+					true
+				);
+		} catch (err) {
+			this.reportForwardRowFailed(outKey, err);
+		}
+	}
+
+	/**
+	 * The owed pass's own failure for a forward's inbound, under its shared
+	 * secret: temporary_channel_failure with the UPDATE flag's empty
+	 * channel_update, or zeroes when the secret is gone.
+	 */
+	private synthesizedForwardFailure(forward: {
+		inChannelId: Buffer;
+		inHtlcId: bigint;
+	}): Buffer {
+		const sharedSecret = this.receivedHtlcSharedSecrets.get(
+			`${forward.inChannelId.toString('hex')}:${forward.inHtlcId}`
+		);
+		return sharedSecret
+			? createFailureMessage(
+					sharedSecret,
+					TEMPORARY_CHANNEL_FAILURE,
+					this.updateFlaggedFailureData(TEMPORARY_CHANNEL_FAILURE)
+			  )
+			: Buffer.alloc(FAILURE_MESSAGE_LENGTH);
+	}
+
+	/**
+	 * #2187 Step 5a (section 7): an add of a forward on a channel of the
+	 * private splice profile that ended before it was offered. With a link
+	 * at its key, the row's outgoing leg is ended never offered (best
+	 * effort), then the inbound fails back; a refused fail leaves the link,
+	 * which the owed pass fails at the next block, as the leg reads closed.
+	 */
+	private endProfileForwardNeverOffered(
+		channelId: Buffer,
+		htlcId: bigint
+	): void {
+		const outKey = `${channelId.toString('hex')}:offered-${htlcId}`;
+		const forward = this.forwardedHtlcs.get(outKey);
+		if (!forward) return;
+		this.endProfileOut(outKey, forward, 'never-offered', { tell: true });
+		this.failForwardUpstream(
+			outKey,
+			forward,
+			channelId,
+			htlcId,
+			this.synthesizedForwardFailure(forward),
+			true
+		);
+	}
+
+	/**
+	 * #2187 Step 5a (section 7 with v1.1 MUST-4): the preimage of a forward's
+	 * outgoing leg whose channel shows the peer's fulfil, once it is
+	 * committed (payment_preimage, safety critical), for a preimage that
+	 * missed the disk: on a channel of the profile, from its round; on a
+	 * plain final channel, from its ledger's history (#2187 Before Step 6,
+	 * the ends PR, section 1), only once the offer has left the ledger and
+	 * no fulfil waits for its delivery. Those gates keep the history read off
+	 * every link in flight at each block, and leave a locked fulfil to its
+	 * delivery. Undefined otherwise, and when a read throws or the commit
+	 * does not hold.
+	 */
+	private fulfilPreimageOf(outKey: string, hash: Buffer): Buffer | undefined {
+		const [outHex, part] = outKey.split(':');
+		const outChannelId = Buffer.from(outHex, 'hex');
+		if (
+			!part?.startsWith('offered-') ||
+			this.channelManager.getChannel(outChannelId)
+		)
+			return undefined;
+		const outHtlcId = BigInt(part.slice('offered-'.length));
+		let preimage: Buffer | undefined;
+		try {
+			// Off the profile the read answers undefined before any read.
+			const read = this.profilePaymentsOn()
+				? this.channelManager.assetPaymentsOfferedEnd(
+						outChannelId,
+						outHtlcId,
+						hash
+				  )
+				: undefined;
+			if (read) preimage = read.end === 'fulfilled' ? read.preimage : undefined;
+			else if (
+				this.finalStatusOf(outHex) &&
+				!this.channelManager.finalOfferedHtlc(outHex, outHtlcId, hash) &&
+				!this.channelManager.finalFulfilUndelivered(outHex, outHtlcId)
+			)
+				preimage = this.channelManager.finalLedgerPreimage(outHex, hash);
+		} catch {
+			return undefined;
+		}
+		if (!preimage || !sha256(preimage).equals(hash)) return undefined;
+		const hashHex = hash.toString('hex');
+		if (
+			!this.commitMutations(
+				'savePreimage',
+				[{ type: 'payment_preimage', paymentHash: hashHex, preimage }],
+				RecoveryCriticality.SafetyCritical
+			)
+		)
+			return undefined;
+		this.preimages.set(hashHex, preimage);
+		return preimage;
+	}
+
+	/**
+	 * #2187 Step 5a (section 6): add the outgoing HTLC of a forward over a
+	 * channel of the private splice profile. What lets value leave is on
+	 * disk first: the forward's row, then its link, committed on its own,
+	 * then the outbox add under the view's next id, with the host's
+	 * allocations and record. A journaled commit cannot join an outer
+	 * transaction, so the row and the link are two writes; a stop between
+	 * them leaves a row with no link, which the restore and block pass ends
+	 * as never offered.
+	 */
+	private addForwardOverProfileChannel(
+		ctx: Parameters<LightningNode['addForwardOverAssetChannel']>[0],
+		terms: {
+			outChannelId: Buffer;
+			wireAmountMsat: bigint;
+			incomingValueMsat: bigint;
+			allocations: IAssetUpdateAmount[];
+			hostRecord?: Buffer;
+		}
+	): void {
+		const outChannelId = terms.outChannelId;
+		const part: IHeldJitPart = {
+			inChannelId: ctx.inChannelId,
+			inHtlcId: ctx.inHtlcId,
+			paymentHash: ctx.paymentHash,
+			forwardAmountMsat: ctx.forwardAmountMsat,
+			incomingAmountMsat: ctx.incomingAmountMsat,
+			forwardCltv: ctx.forwardCltv,
+			incomingCltvExpiry: ctx.incomingCltvExpiry,
+			nextPacket: ctx.nextPacket,
+			failIncoming: (code: number): boolean => ctx.failIncoming(code)
+		};
+		const failBack = (): void => {
+			if (!ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE))
+				this.jitReceiveManager?.owedUpstreamFailure(part);
+		};
+		const tell = (): void =>
+			this.tellForwardNeverOffered(
+				ctx.paymentHash,
+				ctx.inChannelId,
+				ctx.inHtlcId,
+				outChannelId,
+				this.askedTermsOf(ctx)
+			);
+		const declined = (reason: string): void => {
+			this.emitStructuredLog('htlc', 'asset_forward_declined', {
+				paymentHash: ctx.paymentHash.toString('hex'),
+				inChannelId: ctx.inChannelId.toString('hex'),
+				inHtlcId: Number(ctx.inHtlcId),
+				outChannelId: outChannelId.toString('hex'),
+				reason
+			});
+			failBack();
+			tell();
+		};
+		const refused = (result: ChannelResult): void => {
+			failBack();
+			this.reportForwardRefused(outChannelId, part, result, true);
+			tell();
+		};
+		// Steps 1 and 2: the id is the view's, never a Channel's or the plain
+		// final ledger's.
+		let offered: ReturnType<ChannelManager['assetPaymentsOffered']>;
+		try {
+			offered = this.channelManager.assetPaymentsOffered(outChannelId);
+		} catch {
+			offered = undefined;
+		}
+		if (!offered) {
+			declined(PROFILE_FORWARD_TEXTS.takesNone);
+			return;
+		}
+		const outHtlcId = offered.nextLocalHtlcId;
+		const outKey = `${outChannelId.toString('hex')}:offered-${outHtlcId}`;
+		const rows = this.forwardRows();
+		if (!rows) {
+			declined(PROFILE_FORWARD_TEXTS.notKept);
+			return;
+		}
+		// Step 3: an id held by a link, a mapping, a never-sent report or an
+		// unended row of an earlier forward (v1.1 MUST-1).
+		if (this.assetPartIdHeld(outKey) || rows.byOut(outKey)) {
+			refused({ ok: false, actions: [], error: FINAL_FORWARD_TEXTS.idLinked });
+			return;
+		}
+		// Step 4: the row's outgoing leg. An end of an earlier try not yet
+		// told (never offered) is not told: the host answered this ask
+		// (v1.1 MUST-2).
+		const id = assetForwardRowId(ctx.inChannelId, ctx.inHtlcId);
+		const before =
+			rows.get(id) ??
+			LightningNode.newForwardRow(
+				ctx.paymentHash,
+				ctx.inChannelId,
+				ctx.inHtlcId
+			);
+		const ends = { ...before.ends };
+		if (ends.outgoing?.outcome === 'never-offered') delete ends.outgoing;
+		try {
+			rows.put({
+				...before,
+				ends,
+				out: {
+					channelId: Buffer.from(outChannelId),
+					htlcId: outHtlcId,
+					shortChannelId: Buffer.from(ctx.shortChannelId),
+					amountToForwardMsat: ctx.forwardAmountMsat,
+					incomingValueMsat: terms.incomingValueMsat,
+					wireAmountMsat: terms.wireAmountMsat,
+					allocations: terms.allocations.map(
+						(a): IAssetUpdateAmount => ({ assetId: a.assetId, units: a.units })
+					),
+					...(terms.hostRecord && { hostRecord: Buffer.from(terms.hostRecord) })
+				}
+			});
+		} catch {
+			declined(PROFILE_FORWARD_TEXTS.notKept);
+			return;
+		}
+		// An earlier try's never-offered end kept in memory because its write
+		// failed is not told either (the diff review's NOTE-1).
+		this.forwardRowEndsUnwritten.delete(id);
+		// Step 5: the link, committed on its own, as Step 1's.
+		const link: RecoveryMutation = {
+			type: 'forwarded_htlc',
+			outKey,
+			inChannelId: ctx.inChannelId,
+			inHtlcId: ctx.inHtlcId
+		};
+		this.forwardedHtlcs.set(outKey, {
+			inChannelId: ctx.inChannelId,
+			inHtlcId: ctx.inHtlcId
+		});
+		if (
+			!this.commitMutations(
+				'final channel forward link',
+				[link],
+				RecoveryCriticality.SafetyCritical
+			)
+		) {
+			this.forwardedHtlcs.delete(outKey);
+			this.removeProfileOut(id, outKey);
+			refused({
+				ok: false,
+				actions: [],
+				error: FINAL_FORWARD_TEXTS.linkNotRetained
+			});
+			return;
+		}
+		// Step 6.
+		this.pushForwardTimeoutDeadlines();
+		// #2187 Step 6c2 (1.6): the link is counted; the coins kept now.
+		this.renewSponsorCoins(outChannelId);
+		// Step 7: admission checks the id, every limit, the reserve, a
+		// conversion's refusal or hold, an exit and the pair.
+		let result: ChannelResult;
+		try {
+			result = this.channelManager.addHtlc(
+				outChannelId,
+				terms.wireAmountMsat,
+				ctx.paymentHash,
+				ctx.forwardCltv,
+				encodeOnionPacket(ctx.nextPacket),
+				undefined,
+				undefined,
+				{
+					emitRefusal: false,
+					expectedHtlcId: outHtlcId,
+					allocations: terms.allocations,
+					...(terms.hostRecord && { hostRecord: terms.hostRecord })
+				}
+			);
+		} catch (err) {
+			// Step 8: nothing was offered. The memory link goes once its
+			// delete commits; kept, it holds the id until the block pass.
+			if (this.deleteFinalLink(outKey)) this.forwardedHtlcs.delete(outKey);
+			this.removeProfileOut(id, outKey);
+			throw err;
+		}
+		if (!result.ok) {
+			// Step 9.
+			if (this.deleteFinalLink(outKey)) this.forwardedHtlcs.delete(outKey);
+			this.removeProfileOut(id, outKey);
+			refused(result);
+			return;
+		}
+		// Step 10.
+		// #2187 Step 6c2 (diff review MUST-1): the out leg's add and a
+		// profile incoming leg's link, now where the count reads them; an
+		// incoming read that throws counts, as profileInLeg's.
+		this.sponsorTaken(outChannelId, 2);
+		let inProfile = true;
+		try {
+			inProfile = this.profileChannel(ctx.inChannelId);
+		} catch {
+			// Counted.
+		}
+		if (inProfile) this.sponsorTaken(ctx.inChannelId, 2);
+		this.emit(
+			'htlc:forward',
+			ctx.inChannelId,
+			outChannelId,
+			ctx.forwardAmountMsat,
+			ctx.paymentHash
+		);
+	}
+
+	/**
+	 * #2187 Step 5a (section 6): take back a row's outgoing leg that was
+	 * never offered, and retire the row if nothing else is kept. A throw is
+	 * logged (P9) and the restore and block pass closes the row.
+	 */
+	private removeProfileOut(id: string, outKey: string): void {
+		const rows = this.forwardRows();
+		if (!rows) return;
+		try {
+			const row = rows.get(id);
+			if (!row?.out || row.out.ended || outKeyOf(row.out) !== outKey) return;
+			const next: IAssetForwardRow = { ...row };
+			delete next.out;
+			if (this.forwardRowRetires(next)) rows.delete(id);
+			else rows.put(next);
+		} catch (err) {
+			this.reportForwardRowFailed(id, err);
+		}
+	}
+
+	/**
+	 * Issue #2098, step 5: the incoming HTLC a forward's outgoing leg is kept
+	 * with (IHtlcEntry.forwardOf), for a host that is told how each leg ends.
+	 */
+	private forwardOfFor(ctx: {
+		inChannelId: Buffer;
+		inHtlcId: bigint;
+	}): { channelId: Buffer; htlcId: bigint } | undefined {
+		return typeof this.auxiliaryChannels?.onForwardLegResolved === 'function'
+			? { channelId: Buffer.from(ctx.inChannelId), htlcId: ctx.inHtlcId }
+			: undefined;
+	}
+
+	/**
+	 * Issue #2098, steps 5 and 6: a look at the fee coin pool before a
+	 * forward with an asset leg on a channel of the fixed mode pays out.
+	 * Undefined when the fee coins ready pay, each spend with whole coins at
+	 * the node's rate, for every spend with a deadline the node may have to
+	 * fund on the chain (ChannelManager.fixedOutputFeeNeed: each asset HTLC
+	 * of a channel of that mode, the forward's incoming HTLC among them when
+	 * it came in on one, and each such spend of a channel already on the
+	 * chain) and for the `adding` HTLCs the forward is about to offer on
+	 * such a channel, and when the budget has room for all of them at the
+	 * size of a kept coin plus one action's cap. Else why not, and when
+	 * there is no pool, the wallet refused the policy, or its state cannot be
+	 * read synchronously or does not say what its coins are worth. A split
+	 * not yet made counts for nothing: the node prepares its coins ahead
+	 * (prepareFixedOutputFeeCoins). It reads the pool and reserves nothing:
+	 * every path runs from this look to the add in one synchronous turn.
+	 */
+	private assetForwardFeeRefusal(adding: number): string | undefined {
+		const provider = this.fundingProvider;
+		if (typeof provider?.getFixedOutputFeeStatus !== 'function') {
+			return 'the node keeps no fee coin pool';
+		}
+		let status: ReturnType<
+			NonNullable<IFundingProvider['getFixedOutputFeeStatus']>
+		>;
+		try {
+			status = provider.getFixedOutputFeeStatus();
+		} catch (err) {
+			return `the fee coin pool could not be read: ${
+				err instanceof Error ? err.message : String(err)
+			}`;
+		}
+		if (
+			status !== undefined &&
+			status !== null &&
+			typeof (status as { then?: unknown }).then === 'function'
+		) {
+			(status as unknown as Promise<unknown>).catch?.(() => undefined);
+			return 'the fee coin pool answered with a promise';
+		}
+		if (!status) return 'the node keeps no fee coin pool';
+		if (status.available !== true) {
+			return 'the wallet refused the fee policy, so there is no fee coin pool';
+		}
+		const reserve = this.fixedOutputReserveOf(status);
+		if (!reserve) {
+			return 'the fee coin pool does not say what its ready coins are worth';
+		}
+		const covering = reserve.need + adding;
+		if (reserve.fundable < covering) {
+			return `the fee coins ready pay for ${reserve.fundable} spends on the chain and the forward would leave the node with ${covering} to pay for`;
+		}
+		const room =
+			BigInt(covering + reserve.revoked) * reserve.coinSatoshis +
+			status.policy!.maxFeeSatoshis;
+		if (status.budget.remainingSatoshis < room) {
+			return `the fee budget has ${status.budget.remainingSatoshis} sat left, under the ${room} sat its spends on the chain could take`;
+		}
+		return undefined;
+	}
+
+	/**
+	 * Issue #2098, step 6: the rate the fee coins kept for spends with a
+	 * deadline are sized and counted at: the node's latest fee estimate, the
+	 * one its monitors are given, or without one the rate they fall back to.
+	 */
+	private fixedOutputReserveRate(): number {
+		const live = this.feeAdvisor.getCurrentRate();
+		return live > 0 ? live : FORCE_CLOSE_DEFAULT_SAT_PER_VBYTE;
+	}
+
+	/**
+	 * Issue #2098, step 6: the fee coins kept for spends with a deadline as
+	 * they stand, from the pool's status: the size of such a coin at the
+	 * node's rate (never under the policy's own rate), what the coins must
+	 * cover, and how many of those spends the coins ready pay for. Undefined
+	 * for a status that does not say what its coins are worth.
+	 */
+	private fixedOutputReserveOf(
+		status: ReturnType<NonNullable<IFundingProvider['getFixedOutputFeeStatus']>>
+	):
+		| {
+				coinSatoshis: bigint;
+				ratePerVbyte: number;
+				need: number;
+				revoked: number;
+				fundable: number;
+				shortfall: number;
+		  }
+		| undefined {
+		if (
+			!status ||
+			status.available !== true ||
+			!status.policy ||
+			!status.feeCoins.readyCoinSatoshis
+		) {
+			return undefined;
+		}
+		const ratePerVbyte = Math.max(
+			this.fixedOutputReserveRate(),
+			status.policy.preparationFeeRatePerVbyte
+		);
+		const need = this.channelManager.fixedOutputFeeNeed();
+		let fundable: number;
+		try {
+			fundable = fundableDeadlineSpends(
+				status.feeCoins.readyCoinSatoshis.map((value) => BigInt(value)),
+				ratePerVbyte,
+				BigInt(status.policy.maxFeeSatoshis)
+			);
+		} catch {
+			// A provider's status this node cannot count with.
+			return undefined;
+		}
+		return {
+			coinSatoshis: reserveCoinSatoshis(ratePerVbyte),
+			ratePerVbyte,
+			need: need.spends,
+			revoked: need.revoked,
+			fundable,
+			shortfall: Math.max(0, need.spends - fundable)
+		};
+	}
+
+	/** Issue #2098, step 6: the fee coins kept for spends with a deadline, read now. */
+	private fixedOutputReserve():
+		| ReturnType<LightningNode['fixedOutputReserveOf']>
+		| undefined {
+		const provider = this.fundingProvider;
+		if (typeof provider?.getFixedOutputFeeStatus !== 'function')
+			return undefined;
+		try {
+			const status = provider.getFixedOutputFeeStatus();
+			if (
+				status !== undefined &&
+				status !== null &&
+				typeof (status as { then?: unknown }).then === 'function'
+			) {
+				(status as unknown as Promise<unknown>).catch?.(() => undefined);
+				return undefined;
+			}
+			return this.fixedOutputReserveOf(status);
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * Issue #2098, step 6: whether an asset HTLC that ends at this node on
+	 * `channelId` is refused at its settle, for a host that asked for it
+	 * (requireFeeCoinsToSettle). Two arms: on a channel of the private
+	 * splice profile, with the switch on, the sponsor coins ready do not
+	 * pay for every spend with a deadline once `adding` more are counted
+	 * (#2187 Step 6c2, 1.2); on a node that forwards, a channel of the
+	 * fixed mode whose fee coins ready do not pay to claim on the chain
+	 * every spend with a deadline the node may have to fund, this HTLC's
+	 * among them. A channel or pool whose state cannot be read refuses.
+	 */
+	private feeCoinsShortForSettle(
+		channelId: Buffer,
+		adding = 2,
+		/** One entry a part of the profile (#2187 Step 6c4, 5.3). */
+		parts: readonly Buffer[] = [channelId]
+	): boolean {
+		if (this.auxiliaryChannels?.requireFeeCoinsToSettle !== true) return false;
+		// #2187 Step 6c2 (1.2): ahead of the overlay's gate, which a node
+		// with no fee coin pool fails.
+		if (this.profilePaymentsOn()) {
+			let profile: boolean;
+			try {
+				profile = this.profileChannel(channelId);
+			} catch {
+				return true;
+			}
+			if (profile) return this.profileSponsorShort(adding, parts) !== undefined;
+		}
+		if (!this.keepsFixedOutputFeeReserve()) return false;
+		const state = this.channelManager.getChannel(channelId)?.getFullState();
+		if (
+			state?.auxiliaryState === undefined ||
+			!isFixedAssetHtlcChannel(state.channelType)
+		) {
+			return false;
+		}
+		const reserve = this.fixedOutputReserve();
+		return !reserve || reserve.fundable < reserve.need;
+	}
+
+	/**
+	 * Issue #2098, step 6: on a node that forwards, the refusal of a new
+	 * asset channel, opened or accepted, whose HTLC bound the fee policy
+	 * cannot cover, for a host that set maxHtlcs above 8. A coin kept for a spend with a deadline must fit
+	 * the cap of one fee action, and the budget left must hold that channel
+	 * full on the chain: twice maxHtlcs such spends at the size of a kept
+	 * coin, and one action's cap. Undefined at 8 or below, and for a node
+	 * whose pool's status does not say its policy. Never asked at start: a
+	 * node that holds channels has to start to defend them.
+	 */
+	private auxiliaryOpenFeeRefusal(): FixedOutputFeeError | undefined {
+		// A node that does not forward opens and accepts as before.
+		if (!this.keepsFixedOutputFeeReserve()) return undefined;
+		let most: number;
+		try {
+			most = auxiliaryMaxHtlcs(this.auxiliaryChannels?.maxHtlcs);
+		} catch {
+			return undefined;
+		}
+		if (most <= DEFAULT_AUXILIARY_MAX_HTLCS) return undefined;
+		const provider = this.fundingProvider;
+		if (typeof provider?.getFixedOutputFeeStatus !== 'function')
+			return undefined;
+		let status: ReturnType<
+			NonNullable<IFundingProvider['getFixedOutputFeeStatus']>
+		>;
+		try {
+			status = provider.getFixedOutputFeeStatus();
+		} catch {
+			return undefined;
+		}
+		if (status?.available !== true || !status.policy) return undefined;
+		const ratePerVbyte = Math.max(
+			this.fixedOutputReserveRate(),
+			status.policy.preparationFeeRatePerVbyte
+		);
+		const coin = reserveCoinSatoshis(ratePerVbyte);
+		if (coin > status.policy.maxFeeSatoshis) {
+			return new FixedOutputFeeError(
+				'FEE_ACTION_CAP_EXHAUSTED',
+				'operator',
+				`An asset channel of ${most} HTLCs each way needs fee coins of ${coin} sats at ${ratePerVbyte} sat/vB, over maxFeeSatoshis (${status.policy.maxFeeSatoshis})`
+			);
+		}
+		const needed = BigInt(2 * most) * coin + status.policy.maxFeeSatoshis;
+		if (status.budget.remainingSatoshis < needed) {
+			return new FixedOutputFeeBudgetExhaustedError(status.budget, needed);
+		}
+		return undefined;
+	}
+
+	/** Issue #2098, step 6: a preparation of fee coins is under way. */
+	private feeCoinsPreparing = false;
+	/** What the last preparation said, so that a shortfall is said once. */
+	private feeCoinsPreparationSaid?: string;
+
+	/**
+	 * Issue #2098, step 6: on a node that forwards asset HTLCs, prepare its
+	 * fee coins ahead of any claim, on each block: as many coins of the size
+	 * kept for a spend with a deadline as those spends need now, plus the
+	 * policy's feeCoinCount. Only while it has an asset channel of the fixed
+	 * mode or something of one on the chain, and never while a spend is
+	 * being given coins or waits for one: a claim near its deadline may need
+	 * a split of its own. While a kept coin would be over maxFeeSatoshis it
+	 * prepares none: no fee action could spend it. It logs what it made, and
+	 * once for each reason why it cannot keep up. It never throws into the
+	 * block's other work.
+	 */
+	private prepareFixedOutputFeeCoins(blockHeight: number): void {
+		try {
+			this.prepareFixedOutputFeeCoinsNow(blockHeight);
+		} catch (err) {
+			// Never in the way of the block's other work.
+			this.feeCoinsPreparing = false;
+			this.emitStructuredLog('fee', 'fee_coins_preparation_failed', {
+				message: err instanceof Error ? err.message : String(err)
+			});
+		}
+	}
+
+	private prepareFixedOutputFeeCoinsNow(blockHeight: number): void {
+		if (!this.keepsFixedOutputFeeReserve() || this.feeCoinsPreparing) return;
+		const provider = this.fundingProvider;
+		if (typeof provider?.prepareFixedOutputFees !== 'function') return;
+		if (this.channelManager.fixedOutputFeesWaiting()) return;
+		let status: ReturnType<
+			NonNullable<IFundingProvider['getFixedOutputFeeStatus']>
+		>;
+		try {
+			status = provider.getFixedOutputFeeStatus?.();
+		} catch {
+			return;
+		}
+		const reserve = this.fixedOutputReserveOf(status);
+		if (!reserve || status?.available !== true || !status.policy) return;
+		const fixedChannel = this.channelManager.listChannels().some((channel) => {
+			const state = channel.getFullState();
+			return (
+				state.auxiliaryState !== undefined &&
+				isFixedAssetHtlcChannel(state.channelType) &&
+				state.state !== ChannelState.CLOSED
+			);
+		});
+		if (!fixedChannel && reserve.need === 0) return;
+		const coins = reserve.need + status.policy.feeCoinCount;
+		const say = (
+			action: string,
+			reason: string,
+			data: Record<string, unknown>
+		): void => {
+			const said = `${action}:${reason}`;
+			if (this.feeCoinsPreparationSaid === said) return;
+			this.feeCoinsPreparationSaid = said;
+			this.emitStructuredLog('fee', action, data);
+		};
+		// A kept coin over the cap of one fee action could pay for no spend:
+		// none is prepared while the rate puts it there.
+		if (reserve.coinSatoshis > status.policy.maxFeeSatoshis) {
+			say('fee_coins_short', 'FEE_ACTION_CAP_EXHAUSTED', {
+				code: 'FEE_ACTION_CAP_EXHAUSTED',
+				coinSatoshis: reserve.coinSatoshis.toString(),
+				maxFeeSatoshis: status.policy.maxFeeSatoshis.toString()
+			});
+			return;
+		}
+		this.feeCoinsPreparing = true;
+		void Promise.resolve()
+			.then(() =>
+				provider.prepareFixedOutputFees!({
+					coinSatoshis: reserve.coinSatoshis,
+					coins,
+					feeratePerKw: satPerVbyteToSatPerKw(reserve.ratePerVbyte),
+					blockHeight
+				})
+			)
+			.then((answer) => {
+				if (!answer) return;
+				if (answer.split) {
+					this.feeCoinsPreparationSaid = undefined;
+					this.emitStructuredLog('fee', 'fee_coins_prepared', {
+						transactionId: answer.split.transactionId,
+						feeCoins: answer.split.feeCoins,
+						feeCoinSatoshis: answer.split.feeCoinSatoshis.toString(),
+						coins: answer.coins,
+						wanted: coins
+					});
+				} else if (
+					answer.waiting !== undefined &&
+					answer.waiting !== 'FEE_PREPARATION_PENDING'
+				) {
+					say('fee_coins_short', answer.waiting, {
+						code: answer.waiting,
+						coins: answer.coins,
+						wanted: coins,
+						coinSatoshis: reserve.coinSatoshis.toString()
+					});
+				}
+			})
+			.catch((err: unknown) => {
+				const message = err instanceof Error ? err.message : String(err);
+				say('fee_coins_preparation_failed', message, { message });
+			})
+			.finally(() => {
+				this.feeCoinsPreparing = false;
+			});
+	}
+
+	/**
+	 * Issue #2098, step 5: whether a channel holds as many ends of forward
+	 * legs its host has not taken as the node keeps for one channel: a
+	 * forward with an asset leg over or from it is then refused.
+	 */
+	private forwardLegEndsFull(channelId: Buffer): boolean {
+		return (
+			this.forwardLegEndsOn(channelId) >=
+			ChannelManager.AUXILIARY_MAX_UNDELIVERED_OUTCOMES
+		);
+	}
+
+	/**
+	 * The ends of forward legs a channel holds that its host has not taken:
+	 * its `Channel`'s and the forward rows' (#2187 Step 5a, section 8).
+	 */
+	private forwardLegEndsOn(channelId: Buffer): number {
+		return (
+			this.channelManager.undeliveredForwardLegEnds(channelId) +
+			this.rowLegEndsOn(channelId)
+		);
+	}
+
+	/**
+	 * The host's answer to a forward, read as the contract says: exactly the
+	 * fields the forward's legs call for and no other. An incoming asset leg
+	 * calls for `incomingValueMsat`, above zero and within a u64. An outgoing
+	 * asset leg calls for `outgoingHtlc`, and for `outgoingChannel` too when
+	 * the request has no `outgoing` (`named`): an asset channel of this node
+	 * with the peer it names. A bitcoin leg calls for neither of its own.
+	 * Returns the outgoing channel with what the legs called for, or the
+	 * reason the terms are refused. An answer that throws while it is read
+	 * (a getter, a proxy) is terms the node cannot read, refused as any
+	 * malformed terms are: the host answered, so it is told.
+	 */
+	private readForwardTerms(
+		answer: IAuxiliaryForwardTerms,
+		legs: { named?: Buffer; incomingAsset: boolean; outgoingAsset: boolean }
+	): IForwardTermsRead {
+		try {
+			return this.readForwardTermsOf(answer, legs);
+		} catch (err) {
+			return {
+				refused: `the terms could not be read: ${
+					err instanceof Error ? err.message : String(err)
+				}`,
+				channelId: legs.named
+			};
+		}
+	}
+
+	private readForwardTermsOf(
+		answer: IAuxiliaryForwardTerms,
+		legs: { named?: Buffer; incomingAsset: boolean; outgoingAsset: boolean }
+	): IForwardTermsRead {
+		const named = legs.named;
+		if (answer === null || typeof answer !== 'object') {
+			return { refused: 'the answer is not terms', channelId: named };
+		}
+		const allowed = [
+			...(legs.outgoingAsset && !named ? ['outgoingChannel'] : []),
+			...(legs.incomingAsset ? ['incomingValueMsat'] : []),
+			...(legs.outgoingAsset ? ['outgoingHtlc'] : [])
+		];
+		const fields = Object.keys(answer);
+		if (
+			fields.some((field) => !allowed.includes(field)) ||
+			allowed.some(
+				(field) => (answer as Record<string, unknown>)[field] === undefined
+			)
+		) {
+			return {
+				refused: `the terms carry ${
+					fields.join(', ') || 'nothing'
+				}, where the forward calls for ${allowed.join(' and ')}`,
+				channelId: named
+			};
+		}
+		let outChannelId = named;
+		if (!named) {
+			const out = answer.outgoingChannel;
+			if (
+				!out ||
+				!Buffer.isBuffer(out.channelId) ||
+				out.channelId.length !== 32 ||
+				typeof out.peerPubkey !== 'string'
+			) {
+				return { refused: 'outgoingChannel is not a channel and its peer' };
+			}
+			outChannelId = Buffer.from(out.channelId);
+			const state = this.channelManager
+				.getChannel(outChannelId)
+				?.getFullState();
+			// #2187 Step 5a (section 3): or a channel of the private splice
+			// profile of this node with the peer it names.
+			if (
+				(!state?.auxiliaryState &&
+					(state !== undefined || !this.profileOutChannel(outChannelId))) ||
+				this.channelManager.getPeerForChannel(outChannelId) !== out.peerPubkey
+			) {
+				return {
+					refused:
+						'outgoingChannel is not an asset channel of this node with the peer it names',
+					channelId: outChannelId
+				};
+			}
+		}
+		let incomingValueMsat: bigint | undefined;
+		if (legs.incomingAsset) {
+			const value: unknown = answer.incomingValueMsat;
+			if (typeof value !== 'bigint' || value <= 0n || value > U64_MAX) {
+				return {
+					refused: 'incomingValueMsat is not an amount above zero within a u64',
+					channelId: outChannelId
+				};
+			}
+			incomingValueMsat = value;
+		}
+		if (!legs.outgoingAsset) {
+			return { outChannelId: outChannelId!, incomingValueMsat };
+		}
+		const htlc = answer.outgoingHtlc;
+		// #2187 Step 5a (section 3 with v1.1 SHOULD-4): read by the outgoing
+		// channel's kind. A leg of the private splice profile carries
+		// allocations, an optional record and an empty or absent map.
+		if (
+			!this.channelManager.getChannel(outChannelId!) &&
+			this.profileOutChannel(outChannelId!)
+		) {
+			const form =
+				htlc &&
+				LightningNode.profileForm({
+					allocations: htlc.allocations,
+					hostRecord: htlc.hostRecord,
+					customRecords: htlc.customRecords
+				} as IAuxiliaryPayment);
+			if (
+				!htlc ||
+				!form ||
+				typeof htlc.wireAmountMsat !== 'bigint' ||
+				htlc.wireAmountMsat <= 0n ||
+				htlc.wireAmountMsat > U64_MAX
+			) {
+				return {
+					refused: PROFILE_FORWARD_TEXTS.terms,
+					channelId: outChannelId
+				};
+			}
+			return {
+				outChannelId: outChannelId!,
+				outgoingHtlc: {
+					wireAmountMsat: htlc.wireAmountMsat,
+					allocations: form.allocations,
+					...(form.hostRecord && { hostRecord: form.hostRecord })
+				},
+				...(incomingValueMsat !== undefined ? { incomingValueMsat } : {})
+			};
+		}
+		// An overlay leg takes custom records only; with the switch off the
+		// answer is read as before.
+		if (
+			htlc &&
+			this.profilePaymentsOn() &&
+			(htlc.allocations !== undefined || htlc.hostRecord !== undefined)
+		) {
+			return {
+				refused: PROFILE_FORWARD_TEXTS.overlayTerms,
+				channelId: outChannelId
+			};
+		}
+		let customRecords: Map<bigint, Buffer> | undefined;
+		try {
+			customRecords =
+				htlc && htlc.customRecords instanceof Map
+					? copyCustomRecords(htlc.customRecords)
+					: undefined;
+		} catch {
+			customRecords = undefined;
+		}
+		if (
+			!htlc ||
+			!customRecords ||
+			customRecords.size === 0 ||
+			typeof htlc.wireAmountMsat !== 'bigint' ||
+			htlc.wireAmountMsat <= 0n ||
+			htlc.wireAmountMsat > 0xffffffffffffffffn
+		) {
+			return {
+				refused:
+					'outgoingHtlc does not carry custom records of types at or above 65536 and a carrier above zero',
+				channelId: outChannelId
+			};
+		}
+		return {
+			outChannelId: outChannelId!,
+			outgoingHtlc: { customRecords, wireAmountMsat: htlc.wireAmountMsat },
+			...(incomingValueMsat !== undefined ? { incomingValueMsat } : {})
+		};
+	}
+
+	/**
+	 * Issue #2098, step 2: forward a bitcoin HTLC out over an asset channel,
+	 * with the records its host made. `named` is the asset channel the onion
+	 * names; absent, the onion names a short channel id this node has no
+	 * channel for, which the host may claim as one of its quotes, naming the
+	 * asset channel it stands for.
+	 *
+	 * The checks that need no answer come first. Then the node writes that it
+	 * asks, with the incoming channel's row, asks once, outside any storage
+	 * transaction, and reads the answer as the contract says. The forward then
+	 * passes every check of an ordinary one (the policy of the outgoing
+	 * channel, its HTLC limits, the reserve, the carrier against both dust
+	 * limits, the provider's records and the units this node holds), and the
+	 * outgoing HTLC is added with the link to the incoming one, in one staged
+	 * write. A host that answered with terms is told when the forward is
+	 * refused after that; one that threw or answered undefined is told
+	 * nothing.
+	 */
+	private forwardOverAssetChannel(ctx: {
+		inChannelId: Buffer;
+		inHtlcId: bigint;
+		paymentHash: Buffer;
+		incomingAmountMsat: bigint;
+		incomingCltvExpiry: number;
+		forwardAmountMsat: bigint;
+		forwardCltv: number;
+		shortChannelId: Buffer;
+		named?: Buffer;
+		nextPacket: IHeldJitPart['nextPacket'];
+		failIncoming: (
+			failureCode: number,
+			fields?: { htlcMsat?: bigint; cltvExpiry?: number }
+		) => boolean;
+		/** Called as the host is asked: what happens after is the ask's own. */
+		onAsk: () => void;
+	}): void {
+		const log = (reason: string): void => {
+			this.emitStructuredLog('htlc', 'asset_forward_declined', {
+				paymentHash: ctx.paymentHash.toString('hex'),
+				inChannelId: ctx.inChannelId.toString('hex'),
+				inHtlcId: Number(ctx.inHtlcId),
+				...(ctx.named ? { outChannelId: ctx.named.toString('hex') } : {}),
+				reason
+			});
+		};
+		// #2187 Step 5a (sections 4 and 10, v1.1 NIT-2): with the switch on,
+		// an inbound with no Channel is a plain final one, which goes on only
+		// over the profile; and a channel of the profile the onion names.
+		const plainFinalIn =
+			this.profilePaymentsOn() &&
+			!this.channelManager.getChannel(ctx.inChannelId);
+		const namedProfile =
+			ctx.named !== undefined &&
+			!this.channelManager.getChannel(ctx.named) &&
+			this.profileOutChannel(ctx.named);
+		if (ctx.named) {
+			// v1.1 MUST-3: without the rows nothing over the profile is kept.
+			if (namedProfile && !this.forwardRows()) {
+				log(PROFILE_FORWARD_TEXTS.notKept);
+				ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+				return;
+			}
+			if (plainFinalIn && !namedProfile) {
+				log(PROFILE_FORWARD_TEXTS.plainFinal);
+				ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+				return;
+			}
+			const refusal = this.assetForwardChannelRefusal(
+				ctx.named,
+				ctx.forwardCltv,
+				ctx.inChannelId
+			);
+			if (refusal) {
+				log(refusal);
+				ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+				return;
+			}
+		}
+		if (
+			!this.markForwardAsk(ctx.inChannelId, ctx.inHtlcId, ctx.paymentHash, {
+				shortChannelId: ctx.shortChannelId,
+				amountToForwardMsat: ctx.forwardAmountMsat
+			})
+		) {
+			log('the incoming channel could not write that its host is asked');
+			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			return;
+		}
+		const request: IAuxiliaryForwardRequest = {
+			paymentHash: Buffer.from(ctx.paymentHash),
+			incoming: {
+				channelId: Buffer.from(ctx.inChannelId),
+				peerPubkey:
+					this.channelManager.getPeerForChannel(ctx.inChannelId) ?? '',
+				htlcId: ctx.inHtlcId,
+				wireAmountMsat: ctx.incomingAmountMsat,
+				cltvExpiry: ctx.incomingCltvExpiry,
+				customRecords: new Map(),
+				auxiliaryChannel: false
+			},
+			shortChannelId: Buffer.from(ctx.shortChannelId),
+			amountToForwardMsat: ctx.forwardAmountMsat,
+			outgoingCltvExpiry: ctx.forwardCltv,
+			...(ctx.named
+				? {
+						outgoing: {
+							channelId: Buffer.from(ctx.named),
+							peerPubkey:
+								this.channelManager.getPeerForChannel(ctx.named) ?? '',
+							auxiliaryChannel: true,
+							// #2187 Step 5a (section 3): absent on the overlay.
+							...(namedProfile && { kind: 'profile' as const })
+						}
+				  }
+				: {})
+		};
+		ctx.onAsk();
+		let answer: IAuxiliaryForwardTerms | undefined;
+		try {
+			answer = this.auxiliaryChannels!.prepareForward!(request);
+		} catch (err) {
+			log(`the host refused the forward: ${describeThrown(err)}`);
+			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			return;
+		}
+		if (
+			answer !== undefined &&
+			answer !== null &&
+			typeof (answer as { then?: unknown }).then === 'function'
+		) {
+			// The hook is synchronous: a promise is refused as a throw is.
+			(answer as unknown as Promise<unknown>).catch?.(() => undefined);
+			log('the host answered with a promise');
+			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			return;
+		}
+		if (answer === undefined) {
+			// Not the host's: a short channel id it does not know fails as
+			// any unknown one does, and a forward over an asset channel the
+			// onion names is refused.
+			if (ctx.named) {
+				log('the host does not take the forward');
+				ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			} else {
+				ctx.failIncoming(UNKNOWN_NEXT_PEER);
+			}
+			return;
+		}
+		// Step 7: the terms are read first, which writes nothing, so that the
+		// mark carries what the incoming leg is worth.
+		const read = this.readForwardTerms(answer, {
+			named: ctx.named,
+			incomingAsset: false,
+			outgoingAsset: true
+		});
+		// Issue #2098, step 5: the host answered with terms, and is told how
+		// each leg of the forward ends from here on (onForwardLegResolved),
+		// also when the node refuses them. Written before anything is offered.
+		if (
+			!this.markForwardTaken(ctx.inChannelId, ctx.inHtlcId, {
+				shortChannelId: ctx.shortChannelId,
+				amountToForwardMsat: ctx.forwardAmountMsat,
+				incomingValueMsat: ctx.incomingAmountMsat
+			})
+		) {
+			// The host answered with terms, so it is told that the outgoing leg
+			// was never offered, as after any refusal of its answer. Told before
+			// the failure, so that the incoming HTLC carries the mark by which
+			// its own end is kept; a row that still cannot be written keeps the
+			// end in memory, to ride the channel's next write.
+			log('the row of the incoming channel could not be written');
+			this.tellForwardNeverOffered(
+				ctx.paymentHash,
+				ctx.inChannelId,
+				ctx.inHtlcId,
+				ctx.named,
+				this.askedTermsOf(ctx)
+			);
+			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			return;
+		}
+		if ('refused' in read) {
+			log(`the terms are refused: ${read.refused}`);
+			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			this.tellForwardNeverOffered(
+				ctx.paymentHash,
+				ctx.inChannelId,
+				ctx.inHtlcId,
+				read.channelId,
+				this.askedTermsOf(ctx)
+			);
+			return;
+		}
+		const terms = {
+			outChannelId: read.outChannelId,
+			...read.outgoingHtlc!,
+			// A bitcoin incoming leg is worth what it carries.
+			incomingValueMsat: ctx.incomingAmountMsat
+		};
+		const refuseAfterTerms = (
+			reason: string,
+			failureCode: number,
+			fields?: { htlcMsat?: bigint; cltvExpiry?: number }
+		): void => {
+			log(reason);
+			ctx.failIncoming(failureCode, fields);
+			this.tellForwardNeverOffered(
+				ctx.paymentHash,
+				ctx.inChannelId,
+				ctx.inHtlcId,
+				terms.outChannelId,
+				this.askedTermsOf(ctx)
+			);
+		};
+		if (!ctx.named) {
+			// #2187 Step 5a (section 4): a plain final inbound goes on only
+			// over the profile; the host, which answered, is told.
+			if (plainFinalIn && !terms.allocations) {
+				refuseAfterTerms(
+					PROFILE_FORWARD_TEXTS.plainFinal,
+					TEMPORARY_CHANNEL_FAILURE
+				);
+				return;
+			}
+			// The policy of the channel the host named, as for any forward:
+			// a quote cannot lower the CLTV delta, and the incoming leg pays
+			// the node's fee on the amount to forward.
+			const refusal = this.assetForwardChannelRefusal(
+				terms.outChannelId,
+				ctx.forwardCltv,
+				ctx.inChannelId
+			);
+			if (refusal) {
+				refuseAfterTerms(refusal, TEMPORARY_CHANNEL_FAILURE);
+				return;
+			}
+			const outPolicy = this.getForwardingPolicyForChannel(terms.outChannelId);
+			if (
+				ctx.incomingCltvExpiry <
+				ctx.forwardCltv + outPolicy.cltvExpiryDelta
+			) {
+				refuseAfterTerms(
+					"the incoming expiry is short of the outgoing channel's CLTV delta",
+					INCORRECT_CLTV_EXPIRY,
+					{ cltvExpiry: ctx.forwardCltv }
+				);
+				return;
+			}
+			const requiredFee = LightningNode.requiredForwardingFeeMsat(
+				outPolicy,
+				ctx.forwardAmountMsat
+			);
+			if (ctx.incomingAmountMsat < ctx.forwardAmountMsat + requiredFee) {
+				refuseAfterTerms(
+					"the incoming HTLC does not pay the outgoing channel's fee",
+					FEE_INSUFFICIENT,
+					{ htlcMsat: ctx.incomingAmountMsat }
+				);
+				return;
+			}
+		}
+		this.addForwardOverAssetChannel(ctx, terms);
+	}
+
+	/**
+	 * Issue #2098: add the outgoing HTLC of a forward over an asset channel,
+	 * with the host's records and carrier and the link to the incoming HTLC,
+	 * once every check before it has passed (forwardOverAssetChannel, step
+	 * 2; forwardAssetIntoAsset, step 4).
+	 *
+	 * The link and the add are one write: the link is staged beside the add
+	 * and commits with it. A refused add takes the staged link back before
+	 * anything is flushed, so no link row is ever written for an HTLC id the
+	 * channel did not use, for a later HTLC of that id to inherit. Only when
+	 * a write inside the add took the link already is its delete staged with
+	 * the failure. Then the incoming HTLC fails back, and the host, which
+	 * answered with terms, is told the outgoing leg was never offered. A
+	 * profile incoming leg's sponsor coins are counted only once the add
+	 * answered ok (#2187 Step 7, section 1.6).
+	 */
+	private addForwardOverAssetChannel(
+		ctx: {
+			inChannelId: Buffer;
+			inHtlcId: bigint;
+			paymentHash: Buffer;
+			incomingAmountMsat: bigint;
+			incomingCltvExpiry: number;
+			forwardAmountMsat: bigint;
+			forwardCltv: number;
+			/** The next hop the onion names. */
+			shortChannelId: Buffer;
+			nextPacket: IHeldJitPart['nextPacket'];
+			failIncoming: (
+				failureCode: number,
+				fields?: { htlcMsat?: bigint; cltvExpiry?: number }
+			) => boolean;
+			/** An asset incoming leg's (forwardAssetIntoAsset). */
+			incoming?: IAssetIncomingLeg;
+		},
+		terms: {
+			outChannelId: Buffer;
+			/** An overlay leg's (#2187 Step 5a, section 3). */
+			customRecords?: Map<bigint, Buffer>;
+			wireAmountMsat: bigint;
+			/** What the incoming leg is worth (IHtlcForwardTerms). */
+			incomingValueMsat: bigint;
+			/** A leg of the private splice profile's (#2187 Step 5a, section 3). */
+			allocations?: IAssetUpdateAmount[];
+			hostRecord?: Buffer;
+		}
+	): void {
+		const outChannelId = terms.outChannelId;
+		// Issue #2098, step 7: whoever wraps the node may refuse the forward
+		// now, before anything of it is offered or linked. Refused, it fails
+		// back as a refused add does, and its host is told. A profile inbound
+		// has no Channel, so its units and kind are passed, as toward bitcoin
+		// (#2187 Step 5b2, section 3).
+		if (
+			this.forwardGateRefuses(ctx, {
+				channelId: outChannelId,
+				wireAmountMsat: terms.wireAmountMsat,
+				incomingValueMsat: terms.incomingValueMsat,
+				profile: terms.allocations !== undefined,
+				...(ctx.incoming?.kind === 'profile' && {
+					incomingUnits: ctx.incoming.auxiliaryAmount,
+					incomingProfile: true
+				})
+			})
+		) {
+			if (!ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE)) {
+				this.jitReceiveManager?.owedUpstreamFailure({
+					inChannelId: ctx.inChannelId,
+					inHtlcId: ctx.inHtlcId,
+					paymentHash: ctx.paymentHash,
+					forwardAmountMsat: ctx.forwardAmountMsat,
+					incomingAmountMsat: ctx.incomingAmountMsat,
+					forwardCltv: ctx.forwardCltv,
+					incomingCltvExpiry: ctx.incomingCltvExpiry,
+					nextPacket: ctx.nextPacket,
+					failIncoming: (code) => ctx.failIncoming(code)
+				});
+			}
+			this.tellForwardNeverOffered(
+				ctx.paymentHash,
+				ctx.inChannelId,
+				ctx.inHtlcId,
+				outChannelId,
+				this.askedTermsOf(ctx)
+			);
+			return;
+		}
+		// #2187 Step 5a (section 6): a channel of the private splice profile.
+		if (terms.allocations) {
+			this.addForwardOverProfileChannel(ctx, {
+				...terms,
+				allocations: terms.allocations
+			});
+			return;
+		}
+		const outChannel = this.channelManager.getChannel(outChannelId)!;
+		const outHtlcId = outChannel.getFullState().localHtlcCounter;
+		const outKey = `${outChannelId.toString('hex')}:offered-${outHtlcId}`;
+		this.forwardedHtlcs.set(outKey, {
+			inChannelId: ctx.inChannelId,
+			inHtlcId: ctx.inHtlcId
+		});
+		// Issue #2098, step 6: its timeout has a deadline from now on.
+		this.pushForwardTimeoutDeadlines();
+		// The host's records and carrier stay with the outgoing HTLC, which
+		// the link ties to the incoming one.
+		const link: RecoveryMutation = {
+			type: 'forwarded_htlc',
+			outKey,
+			inChannelId: ctx.inChannelId,
+			inHtlcId: ctx.inHtlcId
+		};
+		let result: ChannelResult | null = null;
+		let linkWritten = !!this.recovery;
+		if (linkWritten) this.stagedMutations.push(link);
+		try {
+			result = this.channelManager.addHtlc(
+				outChannelId,
+				terms.wireAmountMsat,
+				ctx.paymentHash,
+				ctx.forwardCltv,
+				encodeOnionPacket(ctx.nextPacket),
+				undefined,
+				undefined,
+				{
+					emitRefusal: false,
+					customRecords: terms.customRecords!,
+					expectedHtlcId: outHtlcId,
+					forwardOf: this.forwardOfFor(ctx),
+					// Issue #2098, step 7: kept with the add, whatever hooks the
+					// host supplies.
+					forwardTerms: {
+						shortChannelId: Buffer.from(ctx.shortChannelId),
+						amountToForwardMsat: ctx.forwardAmountMsat,
+						incomingValueMsat: terms.incomingValueMsat
+					}
+				}
+			);
+		} catch (err) {
+			// Nothing was offered: the in-memory link goes too.
+			this.forwardedHtlcs.delete(outKey);
+			throw err;
+		} finally {
+			if (linkWritten) {
+				if (!result?.ok) {
+					const at = this.stagedMutations.indexOf(link);
+					if (at !== -1) {
+						this.stagedMutations.splice(at, 1);
+						linkWritten = false;
+					}
+				}
+				this.flushStagedMutations();
+			}
+		}
+		const part: IHeldJitPart = {
+			inChannelId: ctx.inChannelId,
+			inHtlcId: ctx.inHtlcId,
+			paymentHash: ctx.paymentHash,
+			forwardAmountMsat: ctx.forwardAmountMsat,
+			incomingAmountMsat: ctx.incomingAmountMsat,
+			forwardCltv: ctx.forwardCltv,
+			incomingCltvExpiry: ctx.incomingCltvExpiry,
+			nextPacket: ctx.nextPacket,
+			failIncoming: (code) => ctx.failIncoming(code)
+		};
+		if (!result || !(result as ChannelResult).ok) {
+			// Refused by the channel: nothing was offered. The link goes with
+			// it, the incoming HTLC fails back, and the host hears of it.
+			this.forwardedHtlcs.delete(outKey);
+			const failBack = (): void => {
+				if (!ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE)) {
+					this.jitReceiveManager?.owedUpstreamFailure(part);
+				}
+			};
+			if (linkWritten) {
+				this.withStagedMutations(
+					[{ type: 'delete_forwarded_htlc', outKey }],
+					failBack
+				);
+			} else {
+				failBack();
+			}
+			this.reportForwardRefused(
+				outChannelId,
+				part,
+				result as ChannelResult | null,
+				true
+			);
+			this.tellForwardNeverOffered(
+				ctx.paymentHash,
+				ctx.inChannelId,
+				ctx.inHtlcId,
+				outChannelId,
+				this.askedTermsOf(ctx)
+			);
+			return;
+		}
+		// #2187 Step 6c2 (1.6): a profile incoming leg's link is counted; the
+		// coins kept now. Only after the add answered ok, as the profile
+		// branch counts, since a throw or a refusal above offers nothing
+		// (#2187 Step 7, section 1.6).
+		if (ctx.incoming?.kind === 'profile') {
+			this.sponsorTaken(ctx.inChannelId, 2);
+			this.renewSponsorCoins(ctx.inChannelId);
+		}
+		this.emit(
+			'htlc:forward',
+			ctx.inChannelId,
+			outChannelId,
+			ctx.forwardAmountMsat,
+			ctx.paymentHash
+		);
+	}
+
+	/**
+	 * Issue #2098, step 4: forward an HTLC that came in on an asset channel
+	 * carrying units over another asset channel of this node, with the
+	 * records and carrier its host made, when the host values the incoming
+	 * HTLC at no less than the amount to forward and this node's fee on it.
+	 * `named` is the asset channel the onion names; absent, the onion names
+	 * a short channel id this node has no channel for, which the host may
+	 * claim as one of its quotes, naming the asset channel it stands for.
+	 * Neither carrier is taken for what its HTLC is worth: a value short of
+	 * the fee answers temporary_channel_failure, never fee_insufficient.
+	 *
+	 * The checks that need no answer come first (for a named channel, those
+	 * of assetForwardChannelRefusal; the CLTV delta was judged before). Then
+	 * the node writes that it asks, with the incoming asset channel's row,
+	 * asks once, outside any storage transaction, and reads the answer as the
+	 * contract says: exactly incomingValueMsat and outgoingHtlc, with
+	 * outgoingChannel for a quote. A quote may not lead back over the channel
+	 * the HTLC came in on. The outgoing HTLC is then added with the link to
+	 * the incoming one in one write (addForwardOverAssetChannel). A host that
+	 * answered with terms is told when the forward is refused after that; one
+	 * that threw or answered undefined is told nothing. A profile incoming leg
+	 * goes on over another channel of the profile (#2187 Step 5b2) or of the
+	 * overlay, and an overlay incoming leg over a channel of the profile
+	 * (#2187 Step 7, sections 1.2 and 1.3).
+	 */
+	private forwardAssetIntoAsset(ctx: {
+		inChannelId: Buffer;
+		inHtlcId: bigint;
+		paymentHash: Buffer;
+		/** The incoming HTLC's carrier. */
+		incomingAmountMsat: bigint;
+		incomingCltvExpiry: number;
+		incoming: IAssetIncomingLeg;
+		forwardAmountMsat: bigint;
+		forwardCltv: number;
+		shortChannelId: Buffer;
+		named?: Buffer;
+		nextPacket: IHeldJitPart['nextPacket'];
+		failIncoming: (
+			failureCode: number,
+			fields?: { htlcMsat?: bigint; cltvExpiry?: number }
+		) => boolean;
+		/** Called once the incoming HTLC's row says the node asks. */
+		onMarked: () => void;
+		/** Called as the host is asked: what happens after is the ask's own. */
+		onAsk: () => void;
+	}): void {
+		const log = (reason: string, outChannelId = ctx.named): void => {
+			this.emitStructuredLog('htlc', 'asset_forward_declined', {
+				paymentHash: ctx.paymentHash.toString('hex'),
+				inChannelId: ctx.inChannelId.toString('hex'),
+				inHtlcId: Number(ctx.inHtlcId),
+				...(outChannelId ? { outChannelId: outChannelId.toString('hex') } : {}),
+				reason
+			});
+		};
+		// #2187 Step 7 (section 1.2): a profile inbound named onto the
+		// overlay takes the overlay's pre-check, as an overlay inbound does;
+		// its sponsor coins were counted before the ask. One named onto the
+		// profile takes 5a's pre-check below (#2187 Step 5b2, section 2).
+		if (ctx.named) {
+			const refusal = this.assetForwardChannelRefusal(
+				ctx.named,
+				ctx.forwardCltv,
+				ctx.inChannelId
+			);
+			if (refusal) {
+				log(refusal);
+				ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+				return;
+			}
+		}
+		if (
+			!this.markForwardAsk(
+				ctx.inChannelId,
+				ctx.inHtlcId,
+				ctx.paymentHash,
+				this.askedTermsOf(ctx),
+				{ ...ctx.incoming, wireAmountMsat: ctx.incomingAmountMsat }
+			)
+		) {
+			log('the incoming channel could not write that its host is asked');
+			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			return;
+		}
+		ctx.onMarked();
+		// #2187 Step 5b2 (section 2): a named channel of the profile, as 5a
+		// asks it. A read that throws answers no; the pre-check above, which
+		// makes the same read, has then refused already.
+		const namedProfile =
+			ctx.named !== undefined &&
+			!this.channelManager.getChannel(ctx.named) &&
+			this.profileOutChannel(ctx.named);
+		const request: IAuxiliaryForwardRequest = {
+			paymentHash: Buffer.from(ctx.paymentHash),
+			incoming: this.forwardIncomingOf(ctx),
+			shortChannelId: Buffer.from(ctx.shortChannelId),
+			amountToForwardMsat: ctx.forwardAmountMsat,
+			outgoingCltvExpiry: ctx.forwardCltv,
+			...(ctx.named
+				? {
+						outgoing: {
+							channelId: Buffer.from(ctx.named),
+							peerPubkey:
+								this.channelManager.getPeerForChannel(ctx.named) ?? '',
+							auxiliaryChannel: true,
+							...(namedProfile && { kind: 'profile' as const })
+						}
+				  }
+				: {})
+		};
+		ctx.onAsk();
+		let answer: IAuxiliaryForwardTerms | undefined;
+		try {
+			answer = this.auxiliaryChannels!.prepareForward!(request);
+		} catch (err) {
+			log(`the host refused the forward: ${describeThrown(err)}`);
+			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			return;
+		}
+		if (
+			answer !== undefined &&
+			answer !== null &&
+			typeof (answer as { then?: unknown }).then === 'function'
+		) {
+			// The hook is synchronous: a promise is refused as a throw is.
+			(answer as unknown as Promise<unknown>).catch?.(() => undefined);
+			log('the host answered with a promise');
+			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			return;
+		}
+		if (answer === undefined) {
+			// Not the host's: a forward with an asset leg is refused, also to
+			// a short channel id the host does not know.
+			log('the host does not take the forward');
+			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			return;
+		}
+		// Step 7: the terms are read first, which writes nothing, so that the
+		// mark carries the host's value of the incoming leg.
+		const read = this.readForwardTerms(answer, {
+			named: ctx.named,
+			incomingAsset: true,
+			outgoingAsset: true
+		});
+		// Issue #2098, step 5: the host answered with terms, and is told how
+		// each leg of the forward ends from here on (onForwardLegResolved),
+		// also when the node refuses them. Written before anything is offered.
+		if (
+			!this.markForwardTaken(ctx.inChannelId, ctx.inHtlcId, {
+				shortChannelId: ctx.shortChannelId,
+				amountToForwardMsat: ctx.forwardAmountMsat,
+				...('refused' in read
+					? {}
+					: { incomingValueMsat: read.incomingValueMsat })
+			})
+		) {
+			// The host answered with terms, so it is told that the outgoing leg
+			// was never offered, as after any refusal of its answer. Told before
+			// the failure, so that the incoming HTLC carries the mark by which
+			// its own end is kept; a row that still cannot be written keeps the
+			// end in memory, to ride the channel's next write.
+			log('the row of the incoming channel could not be written');
+			this.tellForwardNeverOffered(
+				ctx.paymentHash,
+				ctx.inChannelId,
+				ctx.inHtlcId,
+				ctx.named,
+				this.askedTermsOf(ctx)
+			);
+			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			return;
+		}
+		if ('refused' in read) {
+			log(`the terms are refused: ${read.refused}`, read.channelId);
+			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			this.tellForwardNeverOffered(
+				ctx.paymentHash,
+				ctx.inChannelId,
+				ctx.inHtlcId,
+				read.channelId,
+				this.askedTermsOf(ctx)
+			);
+			return;
+		}
+		const outChannelId = read.outChannelId;
+		const refuseAfterTerms = (
+			reason: string,
+			failureCode: number,
+			fields?: { htlcMsat?: bigint; cltvExpiry?: number }
+		): void => {
+			log(reason, outChannelId);
+			ctx.failIncoming(failureCode, fields);
+			this.tellForwardNeverOffered(
+				ctx.paymentHash,
+				ctx.inChannelId,
+				ctx.inHtlcId,
+				outChannelId,
+				this.askedTermsOf(ctx)
+			);
+		};
+		const outPolicy = this.getForwardingPolicyForChannel(outChannelId);
+		if (!ctx.named) {
+			// A quote leads to another asset channel of this node, never back
+			// over the one the HTLC came in on, and the forward passes the
+			// policy of the channel the host named, as any forward does. From
+			// #2187 Step 7 (section 1.3) a quote of either kind of inbound may
+			// name either kind of channel, so this is the profile inbound's
+			// refusal of its own channel too.
+			if (outChannelId.equals(ctx.inChannelId)) {
+				refuseAfterTerms(
+					'outgoingChannel is the asset channel the HTLC came in on',
+					TEMPORARY_CHANNEL_FAILURE
+				);
+				return;
+			}
+			const refusal = this.assetForwardChannelRefusal(
+				outChannelId,
+				ctx.forwardCltv,
+				ctx.inChannelId
+			);
+			if (refusal) {
+				refuseAfterTerms(refusal, TEMPORARY_CHANNEL_FAILURE);
+				return;
+			}
+			if (
+				ctx.incomingCltvExpiry <
+				ctx.forwardCltv + outPolicy.cltvExpiryDelta
+			) {
+				refuseAfterTerms(
+					"the incoming expiry is short of the outgoing channel's CLTV delta",
+					INCORRECT_CLTV_EXPIRY,
+					{ cltvExpiry: ctx.forwardCltv }
+				);
+				return;
+			}
+		}
+		// The incoming leg is worth what its host values it at, never its
+		// carrier, and the outgoing leg the amount to forward, whatever it
+		// carries on the wire.
+		const requiredFee = LightningNode.requiredForwardingFeeMsat(
+			outPolicy,
+			ctx.forwardAmountMsat
+		);
+		if (
+			read.incomingValueMsat === undefined ||
+			read.incomingValueMsat < ctx.forwardAmountMsat + requiredFee
+		) {
+			refuseAfterTerms(
+				"the incoming HTLC's value does not cover the amount to forward and the outgoing channel's fee",
+				TEMPORARY_CHANNEL_FAILURE
+			);
+			return;
+		}
+		if (!read.outgoingHtlc) {
+			refuseAfterTerms(
+				'the terms carry no outgoing HTLC',
+				TEMPORARY_CHANNEL_FAILURE
+			);
+			return;
+		}
+		this.addForwardOverAssetChannel(ctx, {
+			outChannelId,
+			...read.outgoingHtlc,
+			incomingValueMsat: read.incomingValueMsat
+		});
+	}
+
+	/**
+	 * Issue #2098, step 3: forward an HTLC that came in on an asset channel
+	 * carrying units over the ordinary channel the onion names, when the host
+	 * values it at no less than the amount to forward and this node's fee on
+	 * it. The carrier the incoming HTLC has on the wire is never taken for
+	 * what it is worth: a value short of the fee answers
+	 * temporary_channel_failure, where fee_insufficient would quote it.
+	 *
+	 * The checks that need no answer come first: the outgoing channel takes
+	 * a new HTLC and admits this one (the peer's minimum and bounds, the
+	 * reserve, the commitment fee, dust). Then the node writes that it asks,
+	 * with the incoming channel's row, asks once, outside any storage
+	 * transaction, and reads the answer as the contract says: exactly
+	 * incomingValueMsat. The outgoing HTLC is an ordinary one of the amount
+	 * to forward, added with the link to the incoming one in one staged
+	 * write. A host that answered with terms is told when the forward is
+	 * refused after that; one that threw or answered undefined is told
+	 * nothing.
+	 */
+	private forwardAssetIntoBitcoin(ctx: {
+		inChannelId: Buffer;
+		inHtlcId: bigint;
+		paymentHash: Buffer;
+		/** The incoming HTLC's carrier. */
+		incomingAmountMsat: bigint;
+		incomingCltvExpiry: number;
+		incoming: IAssetIncomingLeg;
+		forwardAmountMsat: bigint;
+		forwardCltv: number;
+		shortChannelId: Buffer;
+		/** The ordinary channel the onion names. */
+		outChannelId: Buffer;
+		/** The outgoing channel's fee on the amount to forward. */
+		requiredFeeMsat: bigint;
+		nextPacket: IHeldJitPart['nextPacket'];
+		failIncoming: (
+			failureCode: number,
+			fields?: { htlcMsat?: bigint; cltvExpiry?: number }
+		) => boolean;
+		/** Called once the incoming HTLC's row says the node asks. */
+		onMarked: () => void;
+		/** Called as the host is asked: what happens after is the ask's own. */
+		onAsk: () => void;
+	}): void {
+		const log = (reason: string): void => {
+			this.emitStructuredLog('htlc', 'asset_forward_declined', {
+				paymentHash: ctx.paymentHash.toString('hex'),
+				inChannelId: ctx.inChannelId.toString('hex'),
+				inHtlcId: Number(ctx.inHtlcId),
+				outChannelId: ctx.outChannelId.toString('hex'),
+				reason
+			});
+		};
+		const outChannel = this.channelManager.getChannel(ctx.outChannelId);
+		// #2187 Step 5b1 (section 2): a profile inbound goes out over a plain
+		// final channel too. Its add's admission checks the carrier, the id
+		// and the bounds after the terms, so the host is told of a refusal.
+		const finalOut =
+			!outChannel &&
+			ctx.incoming.kind === 'profile' &&
+			!!this.finalStatusOf(ctx.outChannelId.toString('hex'));
+		if (
+			!finalOut &&
+			(!outChannel || outChannel.getFullState().auxiliaryState)
+		) {
+			log('the outgoing channel is not an ordinary channel of this node');
+			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			return;
+		}
+		if (
+			outChannel
+				? !outChannel.acceptsNewHtlcs()
+				: !this.finalUsable(ctx.outChannelId)
+		) {
+			log('the outgoing channel takes no new HTLC now');
+			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			return;
+		}
+		const admission =
+			outChannel?.validateOutgoingHtlc(
+				ctx.forwardAmountMsat,
+				ctx.forwardCltv
+			) ?? [];
+		if (admission.length > 0) {
+			const first = admission[0] as { message?: string };
+			log(
+				`the outgoing channel does not take the HTLC: ${
+					first.message ?? 'refused'
+				}`
+			);
+			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			return;
+		}
+		if (
+			!this.markForwardAsk(
+				ctx.inChannelId,
+				ctx.inHtlcId,
+				ctx.paymentHash,
+				this.askedTermsOf(ctx),
+				{ ...ctx.incoming, wireAmountMsat: ctx.incomingAmountMsat }
+			)
+		) {
+			log('the incoming channel could not write that its host is asked');
+			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			return;
+		}
+		ctx.onMarked();
+		const request: IAuxiliaryForwardRequest = {
+			paymentHash: Buffer.from(ctx.paymentHash),
+			incoming: this.forwardIncomingOf(ctx),
+			shortChannelId: Buffer.from(ctx.shortChannelId),
+			amountToForwardMsat: ctx.forwardAmountMsat,
+			outgoingCltvExpiry: ctx.forwardCltv,
+			outgoing: {
+				channelId: Buffer.from(ctx.outChannelId),
+				peerPubkey:
+					this.channelManager.getPeerForChannel(ctx.outChannelId) ?? '',
+				auxiliaryChannel: false
+			}
+		};
+		ctx.onAsk();
+		let answer: IAuxiliaryForwardTerms | undefined;
+		try {
+			answer = this.auxiliaryChannels!.prepareForward!(request);
+		} catch (err) {
+			log(`the host refused the forward: ${describeThrown(err)}`);
+			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			return;
+		}
+		if (
+			answer !== undefined &&
+			answer !== null &&
+			typeof (answer as { then?: unknown }).then === 'function'
+		) {
+			// The hook is synchronous: a promise is refused as a throw is.
+			(answer as unknown as Promise<unknown>).catch?.(() => undefined);
+			log('the host answered with a promise');
+			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			return;
+		}
+		if (answer === undefined) {
+			// Not the host's: a forward with an asset leg is refused.
+			log('the host does not take the forward');
+			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			return;
+		}
+		// Step 7: the terms are read first, which writes nothing, so that the
+		// mark carries the host's value of the incoming leg.
+		const terms = this.readForwardTerms(answer, {
+			named: ctx.outChannelId,
+			incomingAsset: true,
+			outgoingAsset: false
+		});
+		// Issue #2098, step 5: the host answered with terms, and is told how
+		// each leg of the forward ends from here on (onForwardLegResolved),
+		// also when the node refuses them. Written before anything is offered.
+		if (
+			!this.markForwardTaken(ctx.inChannelId, ctx.inHtlcId, {
+				shortChannelId: ctx.shortChannelId,
+				amountToForwardMsat: ctx.forwardAmountMsat,
+				...('refused' in terms
+					? {}
+					: { incomingValueMsat: terms.incomingValueMsat })
+			})
+		) {
+			// The host answered with terms, so it is told that the outgoing leg
+			// was never offered, as after any refusal of its answer. Told before
+			// the failure, so that the incoming HTLC carries the mark by which
+			// its own end is kept; a row that still cannot be written keeps the
+			// end in memory, to ride the channel's next write.
+			log('the row of the incoming channel could not be written');
+			this.tellForwardNeverOffered(
+				ctx.paymentHash,
+				ctx.inChannelId,
+				ctx.inHtlcId,
+				ctx.outChannelId,
+				this.askedTermsOf(ctx)
+			);
+			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			return;
+		}
+		const tell = (): void =>
+			this.tellForwardNeverOffered(
+				ctx.paymentHash,
+				ctx.inChannelId,
+				ctx.inHtlcId,
+				ctx.outChannelId,
+				this.askedTermsOf(ctx)
+			);
+		if ('refused' in terms) {
+			log(`the terms are refused: ${terms.refused}`);
+			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			tell();
+			return;
+		}
+		if (
+			terms.incomingValueMsat! <
+			ctx.forwardAmountMsat + ctx.requiredFeeMsat
+		) {
+			log(
+				"the incoming HTLC's value does not cover the amount to forward and the outgoing channel's fee"
+			);
+			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			tell();
+			return;
+		}
+		// Issue #2098, step 7: whoever wraps the node may refuse the forward
+		// now, before anything of it is offered or linked. Refused, it fails
+		// back as a value short of the fee does.
+		if (
+			this.forwardGateRefuses(ctx, {
+				channelId: ctx.outChannelId,
+				wireAmountMsat: ctx.forwardAmountMsat,
+				incomingValueMsat: terms.incomingValueMsat!,
+				...(ctx.incoming.kind === 'profile' && {
+					incomingUnits: ctx.incoming.auxiliaryAmount,
+					incomingProfile: true
+				})
+			})
+		) {
+			ctx.failIncoming(TEMPORARY_CHANNEL_FAILURE);
+			tell();
+			return;
+		}
+		const placement = this.forwardHtlcOnto(
+			ctx.outChannelId,
+			{
+				inChannelId: ctx.inChannelId,
+				inHtlcId: ctx.inHtlcId,
+				paymentHash: ctx.paymentHash,
+				forwardAmountMsat: ctx.forwardAmountMsat,
+				incomingAmountMsat: ctx.incomingAmountMsat,
+				forwardCltv: ctx.forwardCltv,
+				incomingCltvExpiry: ctx.incomingCltvExpiry,
+				nextPacket: ctx.nextPacket,
+				failIncoming: (code) => ctx.failIncoming(code)
+			},
+			'engine',
+			{
+				incomingAssetLeg: true,
+				forwardTerms: {
+					shortChannelId: Buffer.from(ctx.shortChannelId),
+					amountToForwardMsat: ctx.forwardAmountMsat,
+					incomingValueMsat: terms.incomingValueMsat!
+				}
+			}
+		);
+		if (placement !== 'forwarded') tell();
+	}
+
+	/**
 	 * Place one forward onto an outgoing channel. Shared by the normal
 	 * forwarding path, async-payment releases, and JIT releases, where the
 	 * outgoing channel did not exist when the HTLC arrived.
@@ -26102,7 +39541,18 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private forwardHtlcOnto(
 		outChannelId: Buffer,
 		part: IHeldJitPart,
-		refundOwner: 'engine' | 'caller' = 'engine'
+		refundOwner: 'engine' | 'caller' = 'engine',
+		/**
+		 * `incomingAssetLeg`: the part came in on an asset channel and its
+		 * host valued it (forwardAssetIntoBitcoin, issue #2098 step 3). Only
+		 * then does an incoming asset channel take this path, and such a part
+		 * is never held for a JIT splice.
+		 */
+		options: {
+			incomingAssetLeg?: boolean;
+			/** Issue #2098, step 7: kept on the outgoing HTLC of such a part. */
+			forwardTerms?: IHtlcForwardTerms;
+		} = {}
 	): ForwardPlacement {
 		// The tip may have moved since the forward was judged (issue #1009): a
 		// JIT part held for a splice, a held forward its receiver releases and
@@ -26132,92 +39582,251 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 		const nextOnionBuf = encodeOnionPacket(part.nextPacket);
 		const outChannel = this.channelManager.getChannel(outChannelId);
-		const outHtlcId = outChannel
+		// #2187 Step 1, section 2: a plain final channel's next id is its
+		// ledger's, read once here and checked again by the add.
+		const finalStatus = outChannel
+			? null
+			: this.channelManager.finalUpdateStatus(outChannelId.toString('hex'));
+		const final = !!finalStatus;
+		const outHtlcId = finalStatus
+			? finalStatus.nextLocalHtlcId
+			: outChannel
 			? outChannel.getFullState().localHtlcCounter
 			: 0n;
+
+		// Asset channels. Nothing is forwarded out over an asset channel here,
+		// and nothing that arrived on one is forwarded but what its host
+		// valued. A node without a provider has no asset channel and takes
+		// none of this. A bitcoin HTLC goes out over an asset channel only
+		// through forwardOverAssetChannel, with the switch for asset forwards
+		// on and the records its host made (issue #2098, step 2), never
+		// through here; an HTLC that came in on an asset channel comes here
+		// only from forwardAssetIntoBitcoin, with that switch on and its
+		// host's value of it covering the forward and the fee (step 3). One
+		// that goes on over another asset channel takes
+		// addForwardOverAssetChannel, never this method (step 4).
+		if (
+			outChannel?.getFullState().auxiliaryState ||
+			// #2187 Step 5a (section 5): nor over a channel of the private
+			// splice profile, a read that throws counting as one.
+			(!outChannel && !finalStatus && this.profileOutOrThrows(outChannelId)) ||
+			(this.channelManager.getChannel(part.inChannelId)?.getFullState()
+				.auxiliaryState &&
+				options.incomingAssetLeg !== true)
+		) {
+			this.emitStructuredLog('htlc', 'asset_forward_declined', {
+				paymentHash: part.paymentHash.toString('hex'),
+				outChannelId: outChannelId.toString('hex'),
+				reason: 'nothing is forwarded over an asset channel'
+			});
+			if (
+				!part.failIncoming(TEMPORARY_CHANNEL_FAILURE) &&
+				refundOwner === 'engine'
+			) {
+				this.jitReceiveManager?.owedUpstreamFailure(part);
+			}
+			return 'refused';
+		}
+
+		// #2187 Step 6c2 (2.1 with v1.1 SHOULD-4): a profile incoming leg is
+		// judged again at its placement, so a forward the async receive hold
+		// parked is judged on the count at its release.
+		const inLeg = this.profilePaymentsOn()
+			? this.profileInLeg(part.inChannelId, 0)
+			: undefined;
+		if (inLeg?.refusal) {
+			this.emitStructuredLog('htlc', 'asset_forward_declined', {
+				paymentHash: part.paymentHash.toString('hex'),
+				inChannelId: part.inChannelId.toString('hex'),
+				inHtlcId: Number(part.inHtlcId),
+				reason: inLeg.refusal
+			});
+			if (
+				!part.failIncoming(TEMPORARY_CHANNEL_FAILURE) &&
+				refundOwner === 'engine'
+			) {
+				this.jitReceiveManager?.owedUpstreamFailure(part);
+			}
+			return 'refused';
+		}
 		const outKey = `${outChannelId.toString('hex')}:offered-${outHtlcId}`;
+		// MUST 3: a link held at a final channel's next id names nothing
+		// offered yet, and would take this forward's fulfil. Refused before
+		// any link of its own, until the block pass drops the held one.
+		if (final && this.forwardedHtlcs.has(outKey)) {
+			if (
+				!part.failIncoming(TEMPORARY_CHANNEL_FAILURE) &&
+				refundOwner === 'engine'
+			) {
+				this.jitReceiveManager?.owedUpstreamFailure(part);
+			}
+			this.reportForwardRefused(outChannelId, part, {
+				ok: false,
+				actions: [],
+				error: FINAL_FORWARD_TEXTS.idLinked
+			});
+			return 'refused';
+		}
 		this.forwardedHtlcs.set(outKey, {
 			inChannelId: part.inChannelId,
 			inHtlcId: part.inHtlcId
 		});
 
-		let result: ChannelResult | null = null;
-		this.withStagedMutations(
-			[
-				{
-					type: 'forwarded_htlc',
-					outKey,
-					inChannelId: part.inChannelId,
-					inHtlcId: part.inHtlcId
-				}
-			],
-			() => {
-				// For a blinded forward, hand the next hop its blinding point and
-				// use the payment_relay-derived amount/CLTV.
-				result = this.channelManager.addHtlc(
-					outChannelId,
-					part.forwardAmountMsat,
-					part.paymentHash,
-					part.forwardCltv,
-					nextOnionBuf,
-					part.nextBlindingPoint,
-					part.skimmedFeeMsat,
-					// Reported below as htlc:forward-refused. As a node:error it
-					// read exactly like a refused send of the user's own.
-					{ emitRefusal: false }
-				);
-			}
-		);
-
-		if (!result || !(result as ChannelResult).ok) {
-			// Forward failed — fail the incoming HTLC back. Drop the persisted
-			// row too, not just the in-memory one: the outgoing id was read off
-			// localHtlcCounter before the add, and a refused add does not consume
-			// it, so a surviving row maps an id a later unrelated HTLC will take
-			// onto this inbound leg and would settle it against the wrong payment.
+		// The linkage and the add are one write: the link is staged beside the
+		// add and commits with it. A refused add takes the staged link back
+		// before anything is flushed, so no row ever maps an id the channel
+		// did not use (a later unrelated HTLC takes that id, and would be
+		// settled against this inbound leg). Only when a write inside the add
+		// took the link already is its delete staged with the fail back.
+		const link: RecoveryMutation = {
+			type: 'forwarded_htlc',
+			outKey,
+			inChannelId: part.inChannelId,
+			inHtlcId: part.inHtlcId
+		};
+		// Section 2 step 4: a final add writes its own journal and sends inside
+		// addHtlc, so no transition of the node can carry the link with it. The
+		// link is committed on its own first; refused, nothing is offered.
+		if (
+			final &&
+			!this.commitMutations(
+				'final channel forward link',
+				[link],
+				RecoveryCriticality.SafetyCritical
+			)
+		) {
 			this.forwardedHtlcs.delete(outKey);
-			let placement: ForwardPlacement = 'refused';
-			this.withStagedMutations(
-				[{ type: 'delete_forwarded_htlc', outKey }],
-				() => {
-					// JIT receive: for a channel whose peer is a JIT client this
-					// refusal is a liquidity shortfall, not a dead end. Hold the
-					// part, splice our own funds in, and retry the forward once.
-					// The hook sits INSIDE the staged transition, after the
-					// linkage rollback, because a held-for-splice part is a
-					// forward whose linkage was deliberately rolled back and is
-					// re-registered when the retry re-enters this method.
-					if (this.jitReceiveManager?.tryHoldForSplice(outChannelId, part)) {
-						this.emitStructuredLog('htlc', 'jit_held_for_splice', {
-							channelId: outChannelId.toString('hex'),
-							paymentHash: part.paymentHash.toString('hex'),
-							amountMsat: Number(part.forwardAmountMsat)
-						});
-						placement = 'held';
-						return;
-					}
-					// A refund the inbound channel cannot carry right now (it is
-					// reestablishing) must not evaporate: its one owner retries
-					// it on every block. The engine owes it unless the caller
-					// said it would (the held-forward driver keeps its own).
-					if (
-						!part.failIncoming(TEMPORARY_CHANNEL_FAILURE) &&
-						refundOwner === 'engine'
-					) {
-						this.jitReceiveManager?.owedUpstreamFailure(part);
-					}
+			if (
+				!part.failIncoming(TEMPORARY_CHANNEL_FAILURE) &&
+				refundOwner === 'engine'
+			) {
+				this.jitReceiveManager?.owedUpstreamFailure(part);
+			}
+			this.reportForwardRefused(outChannelId, part, {
+				ok: false,
+				actions: [],
+				error: FINAL_FORWARD_TEXTS.linkNotRetained
+			});
+			return 'refused';
+		}
+		// #2187 Step 6c2 (1.6): a profile incoming leg's link is counted; the
+		// coins kept now.
+		if (inLeg?.profile) this.renewSponsorCoins(part.inChannelId);
+		let result: ChannelResult | null = null;
+		let linkWritten = !!this.recovery;
+		if (linkWritten && !final) this.stagedMutations.push(link);
+		try {
+			// For a blinded forward, hand the next hop its blinding point and
+			// use the payment_relay-derived amount/CLTV.
+			result = this.channelManager.addHtlc(
+				outChannelId,
+				part.forwardAmountMsat,
+				part.paymentHash,
+				part.forwardCltv,
+				nextOnionBuf,
+				part.nextBlindingPoint,
+				part.skimmedFeeMsat,
+				// Reported below as htlc:forward-refused. As a node:error it
+				// read exactly like a refused send of the user's own. A final
+				// add is refused if its next id moved since it was read.
+				{
+					emitRefusal: false,
+					...(final ? { expectedHtlcId: outHtlcId } : {}),
+					// A final add refuses them (#2187 Step 5b1, section 2): the
+					// row keeps a plain final out's terms and its end.
+					...(options.incomingAssetLeg && !final
+						? {
+								forwardOf: this.forwardOfFor(part),
+								...(options.forwardTerms
+									? { forwardTerms: options.forwardTerms }
+									: {})
+						  }
+						: {})
 				}
 			);
+		} catch (err) {
+			// Nothing was offered: the in-memory link goes too, a final one
+			// only once its committed link is deleted (MUST 3).
+			if (!final || this.deleteFinalLink(outKey))
+				this.forwardedHtlcs.delete(outKey);
+			throw err;
+		} finally {
+			if (linkWritten) {
+				if (!result?.ok) {
+					const at = this.stagedMutations.indexOf(link);
+					if (at !== -1) {
+						this.stagedMutations.splice(at, 1);
+						linkWritten = false;
+					}
+				}
+				this.flushStagedMutations();
+			}
+		}
+
+		if (!result || !(result as ChannelResult).ok) {
+			// Forward failed: fail the incoming HTLC back. The in-memory link
+			// goes; the stored one was never written, or its delete rides the
+			// fail back below. A final link was committed on its own, and its
+			// delete is too, before the fail back (MUST 3); kept in memory
+			// while that delete is not on disk, it holds the id until the
+			// block pass drops it.
+			if (!final || this.deleteFinalLink(outKey))
+				this.forwardedHtlcs.delete(outKey);
+			let placement: ForwardPlacement = 'refused';
+			const onRefused = (): void => {
+				// JIT receive: for a channel whose peer is a JIT client this
+				// refusal is a liquidity shortfall, not a dead end. Hold the
+				// part, splice our own funds in, and retry the forward once.
+				// A held-for-splice part is a forward whose linkage is rolled
+				// back here and registered again when the retry re-enters
+				// this method.
+				// A JIT splice acts on ordinary channels, never a final one.
+				if (
+					options.incomingAssetLeg !== true &&
+					!final &&
+					this.jitReceiveManager?.tryHoldForSplice(outChannelId, part)
+				) {
+					this.emitStructuredLog('htlc', 'jit_held_for_splice', {
+						channelId: outChannelId.toString('hex'),
+						paymentHash: part.paymentHash.toString('hex'),
+						amountMsat: Number(part.forwardAmountMsat)
+					});
+					placement = 'held';
+					return;
+				}
+				// A refund the inbound channel cannot carry right now (it is
+				// reestablishing) must not evaporate: its one owner retries
+				// it on every block. The engine owes it unless the caller
+				// said it would (the held-forward driver keeps its own).
+				if (
+					!part.failIncoming(TEMPORARY_CHANNEL_FAILURE) &&
+					refundOwner === 'engine'
+				) {
+					this.jitReceiveManager?.owedUpstreamFailure(part);
+				}
+			};
+			if (linkWritten && !final) {
+				this.withStagedMutations(
+					[{ type: 'delete_forwarded_htlc', outKey }],
+					onRefused
+				);
+			} else {
+				onRefused();
+			}
 			if (placement === 'refused') {
 				this.reportForwardRefused(
 					outChannelId,
 					part,
-					result as ChannelResult | null
+					result as ChannelResult | null,
+					options.incomingAssetLeg === true
 				);
 			}
 			return placement;
 		}
 
+		// #2187 Step 6c2 (diff review MUST-1): a profile incoming leg's link,
+		// once its add is taken, so a refused add counts nothing.
+		if (inLeg?.profile) this.sponsorTaken(part.inChannelId, 2);
 		this.emit(
 			'htlc:forward',
 			part.inChannelId,
@@ -26236,7 +39845,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private reportForwardRefused(
 		outChannelId: Buffer,
 		part: IHeldJitPart,
-		result: ChannelResult | null
+		result: ChannelResult | null,
+		/** Issue #2098, step 7: the forward has an asset leg. */
+		auxiliary = false
 	): void {
 		const reason = result?.error ?? 'outgoing add refused';
 		this.emitStructuredLog('htlc', 'forward_refused', {
@@ -26246,7 +39857,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			outChannelId: outChannelId.toString('hex'),
 			amountMsat: part.forwardAmountMsat.toString(),
 			reason,
-			...(result?.code !== undefined ? { channelErrorCode: result.code } : {})
+			...(result?.code !== undefined ? { channelErrorCode: result.code } : {}),
+			...(auxiliary ? { auxiliary: true } : {})
 		});
 		this.emit('htlc:forward-refused', {
 			inChannelId: part.inChannelId,
@@ -26254,7 +39866,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			amountMsat: part.forwardAmountMsat,
 			paymentHash: part.paymentHash,
 			reason,
-			...(result?.code !== undefined ? { channelErrorCode: result.code } : {})
+			...(result?.code !== undefined ? { channelErrorCode: result.code } : {}),
+			...(auxiliary ? { auxiliary: true as const } : {})
 		});
 	}
 
@@ -26307,6 +39920,22 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				)
 					continue;
 				if (!htlc.paymentHash.equals(paymentHash)) continue;
+				// Issue #2098: the incoming leg of a forward that came in on an
+				// asset channel is settled by the forward's own path: its
+				// decision written first, and its link kept until the channel
+				// takes the fulfil (settleForwardUpstream).
+				if (channel.getFullState().auxiliaryState !== undefined) {
+					const linked = this.linkedForward(cid, htlc.id);
+					if (linked) {
+						this.settleForwardUpstream(
+							linked.outKey,
+							linked.forward,
+							preimage,
+							paymentHash
+						);
+						continue;
+					}
+				}
 				// The gate that keeps the linkage delete below honest, same
 				// discipline as settleForwardUpstream: a channel that cannot
 				// carry the fulfill refuses it without throwing, and consuming
@@ -26342,6 +39971,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				});
 			}
 		}
+		// #2187 Step 1, section 4: a forward in over a plain final channel is
+		// settled by its own path; its gate takes only an entry of this hash.
+		for (const [outKey, forward] of [...this.forwardedHtlcs]) {
+			if (this.channelManager.getChannel(forward.inChannelId)) continue;
+			this.settleForwardUpstream(outKey, forward, preimage, paymentHash);
+		}
 
 		this.emit('preimage:learned', paymentHash, preimage);
 	}
@@ -26374,6 +40009,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				`${channelId.toString('hex')}:offered-${htlcId}`
 			) === hashHex
 		) {
+			// Issue #2098, step 9: a part of an asset payment sent in parts
+			// that the chain took back to this node is marked failed before its
+			// end is told, so whoever hears the end reads it from the record.
+			// The part's onion secrets are not needed any more.
+			this.endAssetPartOnChain(paymentHash, channelId, htlcId);
+			this.assetPartSends.delete(
+				`${channelId.toString('hex')}:offered-${htlcId}`
+			);
 			this.emitHtlcResolved(paymentHash, channelId, htlcId, 'onchain-resolved');
 			// With no preimage the timeout path won for this HTLC (a preimage
 			// resolution is handleOnChainPreimageLearned's). Nothing else
@@ -26403,8 +40046,34 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			)
 				continue;
 			const inChannel = this.channelManager.getChannel(forward.inChannelId);
+			// #2187 Step 1, section 4: a forward in over a plain final channel
+			// fails back by its own path.
+			if (!inChannel) {
+				// A profile inbound's entry too (#2187 Step 5b1, section 5).
+				if (
+					!this.receivedEntryOf(
+						forward.inChannelId,
+						forward.inHtlcId
+					)?.paymentHash.equals(paymentHash)
+				)
+					continue;
+				const sharedSecret = this.receivedHtlcSharedSecrets.get(
+					`${forward.inChannelId.toString('hex')}:${forward.inHtlcId}`
+				);
+				this.failForwardUpstream(
+					outKey,
+					forward,
+					channelId,
+					BigInt(outKey.split(':offered-')[1]),
+					sharedSecret
+						? createFailureMessage(sharedSecret, PERMANENT_CHANNEL_FAILURE)
+						: Buffer.alloc(FAILURE_MESSAGE_LENGTH),
+					true
+				);
+				break;
+			}
 			const inHtlc = inChannel
-				?.getFullState()
+				.getFullState()
 				.htlcs.get(`received-${forward.inHtlcId}`);
 			if (!inHtlc || !inHtlc.paymentHash.equals(paymentHash)) continue;
 			if (
@@ -26412,6 +40081,26 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				inHtlc.state !== HtlcState.COMMITTED
 			)
 				continue;
+			// Issue #2098: the incoming leg of a forward that came in on an
+			// asset channel is failed by the forward's own path: its decision
+			// written first, and its link kept until the channel takes the fail
+			// (failForwardUpstream). The reason is made here, as below.
+			if (this.isAssetIncomingLeg(forward)) {
+				const sharedSecret = this.receivedHtlcSharedSecrets.get(
+					`${forward.inChannelId.toString('hex')}:${forward.inHtlcId}`
+				);
+				this.failForwardUpstream(
+					outKey,
+					forward,
+					channelId,
+					BigInt(outKey.split(':offered-')[1]),
+					sharedSecret
+						? createFailureMessage(sharedSecret, PERMANENT_CHANNEL_FAILURE)
+						: Buffer.alloc(FAILURE_MESSAGE_LENGTH),
+					true
+				);
+				break;
+			}
 			// Same discipline as failForwardUpstream (issue 297): a refusal must
 			// be established BEFORE the shared-secret cleanup and the linkage
 			// delete below, or a quiescence-deferred fail leaves the durable
@@ -26488,11 +40177,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			if (
 				this.preimages.has(hashHex) &&
 				!this.forwardedHtlcs.has(outKey) &&
+				// Issue #2240: its forward settled upstream, its row is owed yet.
+				typeof this.channelManager.forwardRowOwed(channelId, htlcId) !==
+					'object' &&
 				!(
 					owed &&
 					owed.direction === PaymentDirection.OUTGOING &&
 					(owed.status === PaymentStatus.PENDING ||
 						owed.status === PaymentStatus.FAILED)
+				) &&
+				// Issue #2098, step 9: a part of an asset payment sent in parts
+				// whose mapping a stop left behind still has it released.
+				!(
+					this.htlcPaymentMap.get(outKey) === hashHex &&
+					this.isAssetPartOf(owed, outKey)
 				)
 			) {
 				this.retriesAwaitingRemoval.delete(outKey);
@@ -26520,19 +40218,39 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// before our revocation rolled the fail back, and the peer
 		// retransmitted a fulfil). The payment completes below, no retry.
 		this.retriesAwaitingRemoval.delete(outKey);
+		// Issue #2240: before the settle below, which the incoming channel may
+		// refuse again: the row kept goes with this HTLC, gone by the next try.
+		const rowKept = this.writeForwardRowOwed(channelId, htlcId, preimageHash);
 		const forward = this.forwardedHtlcs.get(outKey);
 		if (forward) {
+			// Issue #2098: the incoming leg of a forward that came in on an
+			// asset channel has its decision to settle written with that
+			// channel as soon as the preimage is learned, before anything is
+			// offered to its monitor, which takes a preimage only for an HTLC
+			// whose settle is decided. FFOR never holds such a forward
+			// (assetInForwardable), so its witness is not asked.
+			const assetIn = this.isAssetIncomingLeg(forward);
+			if (assetIn) {
+				this.channelManager.recordForwardDecision(
+					forward.inChannelId,
+					forward.inHtlcId,
+					'settle',
+					preimage
+				);
+			}
 			// FFOR receipt witness (section 9.6.5): a delegated fulfil is
 			// recorded durably BEFORE the upstream update_fulfill_htlc leaves;
 			// a held one is propagated by the service's release.
-			const intercept = this.witnessIntercept(
-				outKey,
-				forward,
-				channelId,
-				htlcId,
-				preimage,
-				preimageHash
-			);
+			const intercept = this.assetOrProfileIn(forward)
+				? 'none'
+				: this.witnessIntercept(
+						outKey,
+						forward,
+						channelId,
+						htlcId,
+						preimage,
+						preimageHash
+				  );
 			if (intercept === 'held') {
 				this.persistChannel(channelId);
 				return true;
@@ -26541,6 +40259,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			this.persistChannel(channelId);
 			return true;
 		}
+		if (rowKept) return true;
 
 		// Hash preimage to find the payment
 		const paymentHash = sha256(preimage);
@@ -26554,8 +40273,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				payment.status === PaymentStatus.FAILED)
 		) {
 			payment.status = PaymentStatus.COMPLETED;
+			delete payment.unresolved;
 			payment.preimage = preimage;
 			payment.completedAt = Date.now();
+			this.clearAssetPartsFailure(payment);
 			// Preserve invoice string for payment proof before deleting retry context
 			const retryCtx = this.paymentRetryContexts.get(hashHex);
 			if (retryCtx?.invoiceStr) {
@@ -26564,9 +40285,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			}
 			this.paymentRetryContexts.delete(hashHex);
 			this.outboundMppPayments.delete(hashHex);
-			// Record success in MissionControl
-			if (payment.route) {
-				for (const hop of payment.route.hops) {
+			// Record success in MissionControl, over the route of the part
+			// that settled when it is a part of an asset payment sent in parts.
+			const settledRoute =
+				this.assetPartSends.get(outKey)?.route ?? payment.route;
+			this.assetPartSends.delete(outKey);
+			if (settledRoute) {
+				for (const hop of settledRoute.hops) {
 					this.missionControl.recordSuccess(hop.shortChannelId.toString('hex'));
 				}
 			}
@@ -26590,6 +40315,29 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				amountMsat: Number(payment.amountMsat),
 				status: payment.status
 			});
+		} else if (
+			payment &&
+			payment.direction === PaymentDirection.OUTGOING &&
+			this.htlcPaymentMap.get(outKey) === hashHex &&
+			this.isAssetPartOf(payment, outKey)
+		) {
+			// Issue #2098, step 9: a later part of an asset payment sent in
+			// parts settled after the payment completed. Its mapping goes, with
+			// the channel's write; the record says what it said.
+			const partRoute = this.assetPartSends.get(outKey)?.route;
+			this.assetPartSends.delete(outKey);
+			if (partRoute) {
+				for (const hop of partRoute.hops) {
+					this.missionControl.recordSuccess(hop.shortChannelId.toString('hex'));
+				}
+			}
+			this.htlcPaymentMap.delete(outKey);
+			this.withStagedMutations(
+				[{ type: 'delete_htlc_payment_mapping', htlcKey: outKey }],
+				() => {
+					this.persistChannel(channelId);
+				}
+			);
 		}
 		// Every fulfilled part reports, not only the one that flipped the
 		// record, and whether or not a record exists: past the forward check
@@ -26655,8 +40403,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			payment.status === PaymentStatus.FAILED
 		) {
 			payment.status = PaymentStatus.COMPLETED;
+			delete payment.unresolved;
 			payment.preimage = preimage;
 			payment.completedAt = Date.now();
+			this.clearAssetPartsFailure(payment);
 			const retryCtx = this.paymentRetryContexts.get(hashHex);
 			if (retryCtx?.invoiceStr) {
 				if (!payment.metadata) payment.metadata = {};
@@ -26762,6 +40512,24 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		preimage: Buffer,
 		preimageHash: Buffer
 	): boolean {
+		// #2187 Before Step 6, the ends PR (section 2): the outgoing leg's
+		// end first, for the forward's own hash only, by its channel's read,
+		// best effort.
+		this.endOutSettled(outKey, forward, preimageHash);
+		// Issue #2098: an incoming leg that came in on an asset channel has its
+		// decision to settle written first (again, when handleHtlcFulfilled
+		// wrote it: the same decision stands). Its monitor takes the preimage
+		// below only for an HTLC whose settle is decided, and its claim on the
+		// chain is made by that decision and by nothing else.
+		const assetIn = this.isAssetIncomingLeg(forward);
+		if (assetIn) {
+			this.channelManager.recordForwardDecision(
+				forward.inChannelId,
+				forward.inHtlcId,
+				'settle',
+				preimage
+			);
+		}
 		// Deliver the preimage to the chain monitors before settling the
 		// incoming leg. We learned this preimage from the downstream fulfill;
 		// if the incoming channel force-closes before our upstream fulfill
@@ -26775,16 +40543,19 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// commits inside the callback, on its own. A refusal must therefore
 		// be established BEFORE staging, not discovered after.
 		const inChannel = this.channelManager.getChannel(forward.inChannelId);
-		if (!inChannel || !inChannel.canFulfillHtlc(forward.inHtlcId)) {
+		// #2187 Step 5b1 (section 4): an incoming HTLC of the profile.
+		if (!inChannel && this.profileOutChannel(forward.inChannelId))
+			return this.settleProfileInbound(outKey, forward, preimage, preimageHash);
+		// #2187 Step 1, section 4: an incoming HTLC on a plain final channel.
+		if (!inChannel)
+			return this.settleFinalInbound(outKey, forward, preimage, preimageHash);
+		if (!inChannel.canFulfillHtlc(forward.inHtlcId)) {
 			return false;
 		}
 
 		// Both legs of the forward settle here: build the ledger entry now,
 		// while both HTLC entries still exist (they are dropped on revoke).
-		const outParts = outKey.split(':');
-		const outChannelId = Buffer.from(outParts[0], 'hex');
-		const outHtlcId = BigInt(outParts[1].replace('offered-', ''));
-		const ledger = this.buildForwardingEvent(outChannelId, outHtlcId, forward);
+		const ledger = this.takeForwardingRow(outKey, forward);
 
 		// The preimage, the closed-out linkage, the ledger row and the
 		// upstream fulfill are ONE transition: this is the preimage that lets
@@ -26799,14 +40570,34 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			{ type: 'delete_forwarded_htlc', outKey }
 		];
 		if (ledger?.mutation) mutations.push(ledger.mutation);
-		this.withStagedMutations(mutations, () => {
-			this.channelManager.fulfillHtlc(
-				forward.inChannelId,
-				forward.inHtlcId,
-				preimage
-			);
-		});
+		if (assetIn) {
+			// An asset channel's provider may refuse the settlement's
+			// commitment. Then nothing of this is written and the link stays:
+			// the fulfil is retried from it (settleForwardsOwedUpstream, and
+			// retryAuxiliaryOwed on each block), a restart does not dispatch
+			// the HTLC again, and the forward keeps its deadline.
+			if (
+				!this.removeAssetIncomingLeg(mutations, () =>
+					this.channelManager.fulfillHtlc(
+						forward.inChannelId,
+						forward.inHtlcId,
+						preimage
+					)
+				)
+			) {
+				return false;
+			}
+		} else {
+			this.withStagedMutations(mutations, () => {
+				this.channelManager.fulfillHtlc(
+					forward.inChannelId,
+					forward.inHtlcId,
+					preimage
+				);
+			});
+		}
 		this.forwardedHtlcs.delete(outKey);
+		this.retireForwardRowOf(forward);
 		this.cleanupHtlcSharedSecret(
 			`${forward.inChannelId.toString('hex')}:${forward.inHtlcId}`
 		);
@@ -26831,27 +40622,74 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 */
 	private settleForwardsOwedUpstream(inChannelId: Buffer): void {
 		const channel = this.channelManager.getChannel(inChannelId);
-		if (!channel) return;
-		const state = channel.getFullState();
+		// #2187 Step 1, section 4: a plain final inbound is read off its
+		// ledger; one with no update status (a copy device) is skipped. A
+		// profile inbound is read off its channel (Step 5b1, section 5).
+		const final = !channel && !!this.finalStatusOf(inChannelId.toString('hex'));
+		const profile = !channel && !final && this.profileOutChannel(inChannelId);
+		if (!channel && !final && !profile) return;
+		const state = channel?.getFullState();
 		for (const [outKey, forward] of [...this.forwardedHtlcs]) {
 			if (!forward.inChannelId.equals(inChannelId)) continue;
-			const entry = state.htlcs.get(`received-${forward.inHtlcId}`);
+			const entry = state
+				? state.htlcs.get(`received-${forward.inHtlcId}`)
+				: this.receivedEntryOf(inChannelId, forward.inHtlcId);
+			// Only our own fulfil or fail of it, finalized before the link's
+			// delete reached disk, takes a received HTLC off a final ledger:
+			// the link has nothing left to drive.
+			if (!state && !entry) {
+				// A profile inbound's link goes only on a read that answers
+				// none: a store fault keeps it (Step 5b1, section 5, P9).
+				let ledger: ReturnType<LightningNode['buildForwardingEvent']> = null;
+				if (profile)
+					try {
+						if (
+							this.channelManager.assetPaymentsReceivedHtlc(
+								inChannelId,
+								forward.inHtlcId
+							)
+						)
+							continue;
+						ledger = this.forwardingRowOfSettled(outKey, forward);
+					} catch (err) {
+						this.reportForwardRowFailed(outKey, err);
+						continue;
+					}
+				this.dropFinalLink(
+					outKey,
+					forward,
+					FINAL_FORWARD_TEXTS.incomingLeft,
+					ledger
+				);
+				continue;
+			}
 			if (!entry || entry.state !== HtlcState.COMMITTED) continue;
-			const preimage = this.preimages.get(entry.paymentHash.toString('hex'));
+			// #2187 Step 5a (section 7 with v1.1 MUST-4): a fulfil on a channel
+			// of the profile whose preimage missed the disk is read from its
+			// round, committed, then settled; one on a plain final channel
+			// from its ledger's history (#2187 Before Step 6, the ends PR,
+			// section 1), so it is never read as a fail.
+			const preimage =
+				this.preimages.get(entry.paymentHash.toString('hex')) ??
+				this.fulfilPreimageOf(outKey, entry.paymentHash);
 			if (preimage) {
 				// A forward the witness barrier holds is released only by the
 				// service; one it has not recorded yet (a crash before step
 				// 3 of section 9.6.5) is recorded first, then settled.
 				if (this.fforWitness?.isHeld(outKey)) continue;
 				const [outHex, outPart] = outKey.split(':');
-				const intercept = this.witnessIntercept(
-					outKey,
-					forward,
-					Buffer.from(outHex, 'hex'),
-					BigInt(outPart.replace('offered-', '')),
-					preimage,
-					entry.paymentHash
-				);
+				// Issue #2098: FFOR never holds a forward whose incoming leg
+				// came in on an asset channel (assetInForwardable).
+				const intercept = this.assetOrProfileIn(forward)
+					? 'none'
+					: this.witnessIntercept(
+							outKey,
+							forward,
+							Buffer.from(outHex, 'hex'),
+							BigInt(outPart.replace('offered-', '')),
+							preimage,
+							entry.paymentHash
+					  );
 				if (intercept === 'held') continue;
 				this.settleForwardUpstream(
 					outKey,
@@ -26863,9 +40701,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			}
 			// The fail side of the same debt (issue 297): the outgoing leg
 			// failed durably, but the fail owed upstream never became durable
-			// (killed process, the inbound peer was disconnected when the
-			// downstream fail arrived, or the fail was held back until the
-			// downstream removal round finished, issue #623).
+			// (killed process, the inbound refused the fail when the downstream
+			// fail arrived, for one of the reasons handleHtlcFailed lists, or
+			// the fail was held back until the downstream removal round
+			// finished, issue #623). Only the first loses the downstream's
+			// bytes.
 			// The on-chain arm of the predicate is exactly what
 			// handleOnChainOutputResolved acted on; a fail refused there
 			// (inbound quiescing) retries here.
@@ -26876,9 +40716,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				forward.inHtlcId
 			}`;
 			// The downstream's own bytes when they are still held (a deferred
-			// fail, so the payer learns the real reason and its culpable hop);
-			// otherwise they died with the process, and a synthesized
-			// temporary_channel_failure refunds the payer identically.
+			// fail, or one the inbound refused on arrival, so the payer learns
+			// the real reason and its culpable hop); otherwise they died with
+			// the process, and a synthesized temporary_channel_failure refunds
+			// the payer identically.
 			const held = forward.failReason;
 			const sharedSecret = this.receivedHtlcSharedSecrets.get(secretKey);
 			const reason =
@@ -26899,7 +40740,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				outKey,
 				forward,
 				outChannelId,
-				forward.inHtlcId,
+				BigInt(outKey.split(':offered-')[1]),
 				reason,
 				held ? forward.failPreWrapped === true : true
 			);
@@ -26916,10 +40757,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		inChannelId: Buffer;
 		inHtlcId: bigint;
 	}): Buffer | undefined {
-		return this.channelManager
-			.getChannel(forward.inChannelId)
-			?.getFullState()
-			.htlcs.get(`received-${forward.inHtlcId}`)?.paymentHash;
+		return this.receivedEntryOf(forward.inChannelId, forward.inHtlcId)
+			?.paymentHash;
 	}
 
 	/**
@@ -26939,16 +40778,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * fulfill it owes us. A held reason is this session's own evidence that
 	 * THIS leg failed, so the arm is sound for it, and it is memory-only, so a
 	 * restart's replay window has nothing here to act on at all.
+	 *
+	 * A reason handleHtlcFailed kept because the inbound refused a fail that
+	 * read failed for good on arrival is the same evidence, and the predicate
+	 * is judged again here before it is used. For such a reason this is only
+	 * an earlier chance: its relay waits on the inbound, which the owed pass
+	 * watches.
 	 */
 	private drainForwardsAwaitingRemoval(outChannelId: Buffer): void {
 		const prefix = `${outChannelId.toString('hex')}:offered-`;
 		for (const [outKey, forward] of [...this.forwardedHtlcs]) {
 			if (!outKey.startsWith(prefix)) continue;
 			if (forward.failReason === undefined) continue;
-			const entry = this.channelManager
-				.getChannel(forward.inChannelId)
-				?.getFullState()
-				.htlcs.get(`received-${forward.inHtlcId}`);
+			// A final inbound's entry too (#2187 Step 1, section 4).
+			const entry = this.receivedEntryOf(forward.inChannelId, forward.inHtlcId);
 			if (!entry || entry.state !== HtlcState.COMMITTED) continue;
 			if (!this.isOutgoingLegTerminallyFailed(outKey, entry.paymentHash))
 				continue;
@@ -27045,10 +40888,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const key = `${inChannelId.toString('hex')}:${inHtlcId}`;
 		const live = this.blindedIncomingHtlcs.get(key);
 		if (live) return live;
-		const entry = this.channelManager
-			.getChannel(inChannelId)
-			?.getFullState()
-			.htlcs.get(`received-${inHtlcId}`);
+		// A final inbound's entry too (#2187 Step 1, NIT 2).
+		const entry = this.receivedEntryOf(inChannelId, inHtlcId);
 		return entry?.blindingPoint ? 'mid' : undefined;
 	}
 
@@ -27058,8 +40899,16 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		outChannelId: Buffer,
 		outHtlcId: bigint,
 		reason: Buffer,
-		preWrapped = false
+		preWrapped = false,
+		/** The block's drop of a profile out (#2187 Step 5b2, section 5). */
+		dropped = false
 	): boolean {
+		// #2187 Step 5a (section 7 with v1.1 MUST-1 and MUST-5): an outgoing
+		// leg on a channel of the profile is ended first, by the manager's
+		// read, best effort; so is a profile inbound's plain final out (Step
+		// 5b1, section 4).
+		this.endProfileOutFailed(outKey, forward);
+		this.endFinalOut(outKey, forward, 'failed');
 		// The gate that keeps the staged consumption honest, exactly as in
 		// settleForwardUpstream: a refusal must be established BEFORE the
 		// linkage delete is staged, or the flush commits it standalone. It
@@ -27067,9 +40916,115 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// quiescing, per-block owed pass) leaves the HTLC COMMITTED and its
 		// linkage intact, so reporting forward_failed there would be false
 		// and would repeat on every retry.
+		//
+		// Issue #2098: an incoming leg that came in on an asset channel has its
+		// decision to fail written with that channel first, so a failure the
+		// channel does not take is driven from that record after a restart.
+		// The first decision stands: one to settle, written when a preimage
+		// of the hash was learned (on the chain, for another part of the same
+		// payment), is carried out instead, and the HTLC is never failed.
+		const assetIn = this.isAssetIncomingLeg(forward);
+		if (assetIn) {
+			const standing = this.channelManager.auxiliaryHtlcDecision(
+				forward.inChannelId,
+				forward.inHtlcId
+			);
+			if (standing?.outcome === 'settle') {
+				return this.settleForwardUpstream(
+					outKey,
+					forward,
+					standing.preimage,
+					sha256(standing.preimage)
+				);
+			}
+			// Issue #2098, step 5: an incoming channel already on the chain can
+			// carry no fail, and the chain resolves the HTLC there: the payer
+			// takes it back once it expires. No decision to fail is written for
+			// it, so a preimage that a reorganisation deeper than the fail back
+			// brings to light still claims it, and the link stays for that.
+			if (!this.channelOnChain(forward.inChannelId)) {
+				this.channelManager.recordForwardDecision(
+					forward.inChannelId,
+					forward.inHtlcId,
+					'fail'
+				);
+			}
+		}
 		const inChannel = this.channelManager.getChannel(forward.inChannelId);
-		if (!inChannel || !inChannel.canFailHtlc(forward.inHtlcId)) {
+		// #2187 Step 5b1 (section 4): an incoming HTLC of the profile. A stored
+		// preimage of its hash settles it instead; else the decision to fail
+		// is written before the fail.
+		if (!inChannel && this.profileOutChannel(forward.inChannelId)) {
+			const hash = this.forwardPaymentHash(forward);
+			const preimage = hash && this.preimages.get(hash.toString('hex'));
+			if (hash && preimage)
+				return this.settleForwardUpstream(outKey, forward, preimage, hash);
+			this.markForwardFailed(forward.inChannelId, forward.inHtlcId);
+			return this.failProfileInbound(
+				outKey,
+				forward,
+				outChannelId,
+				outHtlcId,
+				reason,
+				preWrapped,
+				dropped
+			);
+		}
+		// #2187 Step 1, section 4: an incoming HTLC on a plain final channel.
+		if (!inChannel)
+			return this.failFinalInbound(
+				outKey,
+				forward,
+				outChannelId,
+				outHtlcId,
+				reason,
+				preWrapped
+			);
+		if (!inChannel.canFailHtlc(forward.inHtlcId)) {
 			return false;
+		}
+		if (assetIn) {
+			// Never in a blinded path (assetInForwardable). The link goes, and
+			// the forward's failure is told, only once the channel takes the
+			// fail: one its asset provider refuses leaves the link to retry from
+			// (settleForwardsOwedUpstream, retryAuxiliaryOwed).
+			const secretKey = `${forward.inChannelId.toString('hex')}:${
+				forward.inHtlcId
+			}`;
+			const sharedSecret = this.receivedHtlcSharedSecrets.get(secretKey);
+			const wrapped = preWrapped
+				? reason
+				: sharedSecret
+				? wrapFailureMessage(sharedSecret, reason)
+				: reason;
+			if (
+				!this.removeAssetIncomingLeg(
+					[{ type: 'delete_forwarded_htlc', outKey }],
+					() =>
+						this.channelManager.failHtlc(
+							forward.inChannelId,
+							forward.inHtlcId,
+							wrapped
+						)
+				)
+			) {
+				return false;
+			}
+			this.emitStructuredLog('htlc', 'forward_failed', {
+				inChannelId: forward.inChannelId.toString('hex'),
+				inHtlcId: Number(forward.inHtlcId),
+				outChannelId: outChannelId.toString('hex'),
+				outHtlcId: Number(outHtlcId)
+			});
+			this.emit('htlc:forward-failed', {
+				inChannelId: forward.inChannelId,
+				outChannelId
+			});
+			this.forwardedHtlcs.delete(outKey);
+			this.retireForwardRowOf(forward);
+			this.cleanupHtlcSharedSecret(secretKey);
+			this.persistChannel(outChannelId);
+			return true;
 		}
 
 		// Resolution counterpart to forward_attempt for the failure case, so
@@ -27108,6 +41063,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				}
 			);
 			this.forwardedHtlcs.delete(outKey);
+			this.retireForwardRowOf(forward);
 			this.persistChannel(outChannelId);
 			return true;
 		}
@@ -27128,8 +41084,98 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			}
 		);
 		this.forwardedHtlcs.delete(outKey);
+		this.retireForwardRowOf(forward);
 		this.cleanupHtlcSharedSecret(inHtlcSecretKey);
 		this.persistChannel(outChannelId);
+		return true;
+	}
+
+	/**
+	 * The history row a settling forward writes with its link's delete (issue
+	 * #2240). With an asset leg and an outgoing HTLC whose fulfil does not
+	 * stand in its channel yet, the row is kept with that HTLC instead, and
+	 * written when the peer fulfils it (writeForwardRowOwed): a restart settles
+	 * the incoming leg from the stored preimage, whose deadline cannot wait
+	 * for the outgoing peer to come back. Never both: a settle that was refused
+	 * after it kept the row, and is tried again, writes none.
+	 */
+	private takeForwardingRow(
+		outKey: string,
+		forward: { inChannelId: Buffer; inHtlcId: bigint }
+	): ReturnType<LightningNode['buildForwardingEvent']> {
+		const [outHex, outPart] = outKey.split(':');
+		const outChannelId = Buffer.from(outHex, 'hex');
+		const outHtlcId = BigInt(outPart.slice('offered-'.length));
+		if (this.channelManager.forwardRowOwed(outChannelId, outHtlcId))
+			return null;
+		const ledger = this.buildForwardingEvent(outChannelId, outHtlcId, forward);
+		if (ledger) return ledger;
+		const owed = this.buildForwardingEvent(
+			outChannelId,
+			outHtlcId,
+			forward,
+			true
+		)?.row;
+		if (owed)
+			this.channelManager.recordForwardRowOwed(outChannelId, outHtlcId, owed);
+		return null;
+	}
+
+	/**
+	 * Issue #2240: the history row of a forward whose profile inbound has left
+	 * its channel with the link still here: the node stopped between the fulfil
+	 * and the link's delete. Null when this node did not fulfil the inbound.
+	 * Throws what the read throws.
+	 */
+	private forwardingRowOfSettled(
+		outKey: string,
+		forward: { inChannelId: Buffer; inHtlcId: bigint }
+	): ReturnType<LightningNode['buildForwardingEvent']> {
+		const row = this.forwardRows()?.get(
+			assetForwardRowId(forward.inChannelId, forward.inHtlcId)
+		);
+		if (
+			!row ||
+			!this.channelManager.assetPaymentsReceivedFulfilled(
+				forward.inChannelId,
+				forward.inHtlcId,
+				row.paymentHash
+			)
+		)
+			return null;
+		return this.takeForwardingRow(outKey, forward);
+	}
+
+	/**
+	 * Issue #2240: the peer fulfilled the outgoing HTLC of a forward whose
+	 * settle upstream came before: write the history row kept with that HTLC,
+	 * in the write that marks it written. False when none is kept. A write
+	 * that fails keeps it for the fulfil's replay.
+	 */
+	private writeForwardRowOwed(
+		outChannelId: Buffer,
+		outHtlcId: bigint,
+		paymentHash: Buffer
+	): boolean {
+		const row = this.channelManager.forwardRowOwed(outChannelId, outHtlcId);
+		if (!row || row === 'written') return false;
+		const mutation: RecoveryMutation = {
+			type: 'forwarding_event',
+			event: { settledAt: Date.now(), ...row }
+		};
+		this.stagedMutations.push(mutation);
+		if (
+			this.channelManager.recordForwardRowOwed(
+				outChannelId,
+				outHtlcId,
+				'written'
+			)
+		) {
+			this.emitForwarded(row, paymentHash);
+		} else {
+			const at = this.stagedMutations.indexOf(mutation);
+			if (at !== -1) this.stagedMutations.splice(at, 1);
+		}
 		return true;
 	}
 
@@ -27139,13 +41185,23 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * settle actually happens. Amounts come from the live HTLC entries on
 	 * both legs; a forward whose entries are already gone (a replayed
 	 * fulfill settling after the removal rounds completed) yields null:
-	 * there is no accurate amount left to record.
+	 * there is no accurate amount left to record. A profile inbound that has
+	 * left its channel is read off its forward row instead (issue #2240).
 	 */
 	private buildForwardingEvent(
 		outChannelId: Buffer,
 		outHtlcId: bigint,
-		forward: { inChannelId: Buffer; inHtlcId: bigint }
-	): { mutation: RecoveryMutation | null; emit: () => void } | null {
+		forward: { inChannelId: Buffer; inHtlcId: bigint },
+		/**
+		 * Issue #2240: build it only for an outgoing HTLC the peer has still to
+		 * fulfil in its channel, with no row for any other.
+		 */
+		awaited = false
+	): {
+		row: ForwardingRow;
+		mutation: RecoveryMutation | null;
+		emit: () => void;
+	} | null {
 		const outState = this.channelManager
 			.getChannel(outChannelId)
 			?.getFullState();
@@ -27153,52 +41209,259 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			.getChannel(forward.inChannelId)
 			?.getFullState();
 		const outHtlc = outState?.htlcs.get(`offered-${outHtlcId}`);
-		const inHtlc = inState?.htlcs.get(`received-${forward.inHtlcId}`);
-		if (!outHtlc || !inHtlc) return null;
-		const amountInMsat = inHtlc.amountMsat;
-		const amountOutMsat = outHtlc.amountMsat;
-		const emit = (): void => {
-			this.emit('htlc:forwarded', {
-				inChannelId: forward.inChannelId,
-				outChannelId,
-				amountInMsat,
-				amountOutMsat,
-				feeMsat: amountInMsat - amountOutMsat
-			});
-			// Resolution counterpart to the forward_attempt log, at the same
-			// level as a settled payment: a completed relay should leave a
-			// trace, not just an SSE event no log consumer sees.
-			this.emitStructuredLog('htlc', 'forwarded', {
-				paymentHash: inHtlc.paymentHash?.toString('hex'),
-				inChannelId: forward.inChannelId.toString('hex'),
-				outChannelId: outChannelId.toString('hex'),
-				amountInMsat: Number(amountInMsat),
-				amountOutMsat: Number(amountOutMsat),
-				feeMsat: Number(amountInMsat - amountOutMsat)
-			});
-		};
-		if (
-			!this.storage ||
-			typeof this.storage.saveForwardingEvent !== 'function'
-		) {
-			return { mutation: null, emit };
+		// #2187 Step 5a (section 9): an outgoing leg on a channel of the
+		// private splice profile has its terms in its forward row; with no
+		// row, no history row is written.
+		const profileOut = outState
+			? undefined
+			: this.forwardRows()?.ofLink(
+					`${outChannelId.toString('hex')}:offered-${outHtlcId}`,
+					forward
+			  )?.out;
+		// #2187 Step 5b1 (section 7): a profile incoming leg's row, with its
+		// worth and allocations (`in`) and the next hop it was asked with.
+		// With a profile out, it is the row that holds `out` too (#2187 Step
+		// 5b2, section 6).
+		const inRow = inState
+			? undefined
+			: this.forwardRows()?.get(
+					assetForwardRowId(forward.inChannelId, forward.inHtlcId)
+			  );
+		const profileIn = inRow?.in;
+		// #2187 Step 1, section 3: a final incoming leg's entry is its
+		// ledger's. A final outgoing leg left its ledger before its fulfil was
+		// delivered, so its amount is the incoming onion's, peeled again.
+		const inHtlc =
+			this.receivedEntryOf(forward.inChannelId, forward.inHtlcId) ??
+			(profileIn &&
+				LightningNode.profileEntryOf(forward.inHtlcId, {
+					amountMsat: profileIn.wireAmountMsat,
+					paymentHash: inRow!.paymentHash,
+					cltvExpiry: 0,
+					allocations: profileIn.allocations
+				}));
+		if (!inHtlc) return null;
+		const forwardedMsat =
+			outHtlc?.amountMsat ??
+			profileOut?.amountToForwardMsat ??
+			(outState || !this.finalStatusOf(outChannelId.toString('hex'))
+				? undefined
+				: inRow?.ask?.amountToForwardMsat ??
+				  this.peeledForwardAmount(outChannelId, inHtlc));
+		if (forwardedMsat === undefined) return null;
+		// Issue #2098, step 7: a forward with an asset leg is recorded marked
+		// `auxiliary`, where an ordinary forward is: its outgoing leg fulfilled
+		// in its channel. A preimage learned on the chain, a settle decision
+		// standing over a failed outgoing leg, and a fulfil retried after the
+		// outgoing entry is gone write none, as for an ordinary forward. One
+		// whose fulfil is still to come keeps its row till then (`awaited`). Its
+		// amounts are what each leg was worth as the node kept them with the
+		// outgoing add (IHtlcEntry.forwardTerms), never a carrier, so a
+		// forward whose terms were not kept writes none either.
+		// A profile inbound is an asset leg with its row gone or unread too
+		// (#2187 Step 5b1, section 7): its entry carries units, which a plain
+		// final one never does, so it writes no row at its carrier.
+		const inAsset =
+			inState?.auxiliaryState !== undefined ||
+			!!profileIn ||
+			(!inState && inHtlc.auxiliaryAmount !== undefined);
+		const outAsset = outState?.auxiliaryState !== undefined || !!profileOut;
+		// A plain final out keeps no terms (its add refuses them): a profile
+		// inbound's row keeps them (Step 5b1, section 7).
+		const kept: IHtlcForwardTerms | undefined = profileOut
+			? {
+					shortChannelId: profileOut.shortChannelId,
+					amountToForwardMsat: profileOut.amountToForwardMsat,
+					incomingValueMsat: profileOut.incomingValueMsat
+			  }
+			: outState
+			? outHtlc?.forwardTerms
+			: inRow?.ask && {
+					shortChannelId: inRow.ask.shortChannelId,
+					amountToForwardMsat: inRow.ask.amountToForwardMsat,
+					incomingValueMsat: profileIn?.valueMsat
+			  };
+		// #2187 Before Step 6, the ends PR (section 2 with v1.1 MUST-1): no
+		// row unless the outgoing leg ended fulfilled, as the overlay's asset
+		// rule. An end not written (a read that answered offered or threw, a
+		// row write that threw) is read again; a read that throws counts as
+		// not fulfilled, as the callers call this outside any try.
+		if (profileOut && profileOut.ended !== 'fulfilled') {
+			if (profileOut.ended !== undefined) return null;
+			let end: string | undefined;
+			try {
+				end = this.channelManager.assetPaymentsOfferedEnd(
+					profileOut.channelId,
+					profileOut.htlcId,
+					inHtlc.paymentHash
+				)?.end;
+			} catch {
+				end = undefined;
+			}
+			if (end !== 'fulfilled' && end !== 'fulfil-undelivered') return null;
 		}
-		return {
-			mutation: {
-				type: 'forwarding_event',
-				event: {
-					settledAt: Date.now(),
-					inChannelId: forward.inChannelId.toString('hex'),
-					outChannelId: outChannelId.toString('hex'),
-					inScid: inState?.shortChannelId?.toString('hex'),
-					outScid: outState?.shortChannelId?.toString('hex'),
-					amountInMsat,
-					amountOutMsat,
-					feeMsat: amountInMsat - amountOutMsat
+		if (profileIn && !profileOut && !outState) {
+			if (
+				profileIn.outEnded !== undefined &&
+				profileIn.outEnded !== 'fulfilled'
+			)
+				return null;
+			const outHex = outChannelId.toString('hex');
+			if (profileIn.outEnded === undefined && this.finalStatusOf(outHex))
+				try {
+					if (this.finalOutFailed(outHex, outHtlcId, inHtlc.paymentHash, false))
+						return null;
+				} catch {
+					return null;
 				}
-			},
-			emit
+		}
+		if (inAsset || outAsset) {
+			// A profile leg's or a plain final out's fulfil was delivered, so it
+			// is not read off an entry.
+			const outReady = awaited
+				? (outHtlc?.state === HtlcState.PENDING ||
+						outHtlc?.state === HtlcState.COMMITTED) &&
+				  !this.channelOnChain(outChannelId)
+				: !outState || outHtlc?.state === HtlcState.FULFILLED;
+			if (!outReady || kept?.incomingValueMsat === undefined) return null;
+		} else if (awaited) return null;
+		const marked =
+			inAsset || outAsset
+				? {
+						auxiliary: true as const,
+						...(inAsset && inHtlc.auxiliaryAmount !== undefined
+							? {
+									inAuxiliaryAmount: inHtlc.auxiliaryAmount,
+									inWireAmountMsat: inHtlc.amountMsat
+							  }
+							: {}),
+						...(profileIn && {
+							inAllocations: profileIn.allocations.map(
+								(a): { assetId: string; units: bigint } => ({
+									assetId: a.assetId,
+									units: a.units
+								})
+							)
+						}),
+						...(outAsset && outHtlc?.auxiliaryAmount !== undefined
+							? {
+									outAuxiliaryAmount: outHtlc.auxiliaryAmount,
+									outWireAmountMsat: outHtlc.amountMsat
+							  }
+							: {}),
+						...(profileOut
+							? {
+									outAuxiliaryAmount: profileOut.allocations.reduce(
+										(sum, a): bigint => sum + a.units,
+										0n
+									),
+									outWireAmountMsat: profileOut.wireAmountMsat,
+									outAllocations: profileOut.allocations.map(
+										(a): { assetId: string; units: bigint } => ({
+											assetId: a.assetId,
+											units: a.units
+										})
+									)
+							  }
+							: {})
+				  }
+				: undefined;
+		const amountInMsat = marked ? kept!.incomingValueMsat! : inHtlc.amountMsat;
+		const amountOutMsat = marked ? kept!.amountToForwardMsat : forwardedMsat;
+		const row: ForwardingRow = {
+			inChannelId: forward.inChannelId.toString('hex'),
+			outChannelId: outChannelId.toString('hex'),
+			inScid: inState?.shortChannelId?.toString('hex'),
+			outScid: outState?.shortChannelId?.toString('hex'),
+			amountInMsat,
+			amountOutMsat,
+			feeMsat: amountInMsat - amountOutMsat,
+			...(marked
+				? { ...marked, nextHopScid: kept!.shortChannelId.toString('hex') }
+				: {})
 		};
+		return {
+			row,
+			mutation:
+				this.storage && typeof this.storage.saveForwardingEvent === 'function'
+					? {
+							type: 'forwarding_event',
+							event: { settledAt: Date.now(), ...row }
+					  }
+					: null,
+			emit: (): void => this.emitForwarded(row, inHtlc.paymentHash)
+		};
+	}
+
+	/** Tell a completed forward, by its history row: its event, and its log. */
+	private emitForwarded(row: ForwardingRow, paymentHash?: Buffer): void {
+		const {
+			inAuxiliaryAmount,
+			inWireAmountMsat,
+			outAuxiliaryAmount,
+			outWireAmountMsat,
+			inAllocations,
+			outAllocations
+		} = row;
+		this.emit('htlc:forwarded', {
+			inChannelId: Buffer.from(row.inChannelId, 'hex'),
+			outChannelId: Buffer.from(row.outChannelId, 'hex'),
+			amountInMsat: row.amountInMsat,
+			amountOutMsat: row.amountOutMsat,
+			feeMsat: row.feeMsat,
+			...(row.auxiliary
+				? {
+						auxiliary: true as const,
+						...(inAuxiliaryAmount !== undefined && {
+							inAuxiliaryAmount,
+							inWireAmountMsat
+						}),
+						...(inAllocations && { inAllocations }),
+						...(outAuxiliaryAmount !== undefined && {
+							outAuxiliaryAmount,
+							outWireAmountMsat
+						}),
+						...(outAllocations && { outAllocations }),
+						nextHopScid: Buffer.from(row.nextHopScid!, 'hex')
+				  }
+				: {})
+		});
+		const unitsText = (
+			a: NonNullable<ForwardingRow['inAllocations']>
+		): { assetId: string; units: string }[] =>
+			a.map((x): { assetId: string; units: string } => ({
+				assetId: x.assetId,
+				units: x.units.toString()
+			}));
+		// Resolution counterpart to the forward_attempt log, at the same
+		// level as a settled payment: a completed relay should leave a
+		// trace, not just an SSE event no log consumer sees.
+		this.emitStructuredLog('htlc', 'forwarded', {
+			paymentHash: paymentHash?.toString('hex'),
+			inChannelId: row.inChannelId,
+			outChannelId: row.outChannelId,
+			amountInMsat: Number(row.amountInMsat),
+			amountOutMsat: Number(row.amountOutMsat),
+			feeMsat: Number(row.feeMsat),
+			...(row.auxiliary
+				? {
+						auxiliary: true,
+						...(inAuxiliaryAmount !== undefined && {
+							inAuxiliaryAmount: inAuxiliaryAmount.toString(),
+							inWireAmountMsat: inWireAmountMsat!.toString()
+						}),
+						...(outAuxiliaryAmount !== undefined && {
+							outAuxiliaryAmount: outAuxiliaryAmount.toString(),
+							outWireAmountMsat: outWireAmountMsat!.toString()
+						}),
+						...(inAllocations && { inAllocations: unitsText(inAllocations) }),
+						...(outAllocations && {
+							outAllocations: unitsText(outAllocations)
+						}),
+						nextHopScid: row.nextHopScid
+				  }
+				: {})
+		});
 	}
 
 	/**
@@ -27219,10 +41482,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		sharedSecret?: Buffer
 	): boolean {
 		const inHtlcSecretKey = `${inChannelId.toString('hex')}:${inHtlcId}`;
-		const htlcEntry = this.channelManager
-			.getChannel(inChannelId)
-			?.getFullState()
-			.htlcs.get(`received-${inHtlcId}`);
+		// A final inbound's received onion too (#2187 Step 1, NIT 2).
+		const htlcEntry = this.receivedEntryOf(inChannelId, inHtlcId);
 		const sha256OfOnion = htlcEntry?.onionRoutingPacket
 			? sha256(htlcEntry.onionRoutingPacket)
 			: Buffer.alloc(32);
@@ -27424,14 +41685,31 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				});
 				return;
 			}
-			this.failForwardUpstream(
-				outKey,
-				forward,
-				channelId,
-				htlcId,
-				upstreamReason,
-				preWrapped
-			);
+			// A leg failed for good on arrival whose inbound refuses the fail
+			// for now keeps the downstream's bytes on the linkage, as the
+			// deferred branch above does. The refusals: an ordinary inbound
+			// whose peer is disconnected, whose channel is reestablishing or
+			// quiescing, or whose asset provider refuses the removal; a plain
+			// final inbound whose channel does not take the fail yet; a profile
+			// inbound whose read or outbox refuses it. The owed pass relays the
+			// bytes once the inbound takes the fail
+			// (drainForwardsAwaitingRemoval too, should the outgoing channel
+			// complete a round first), so the payer reads the downstream's own
+			// failure, not a synthesized temporary_channel_failure. Memory
+			// only, as there.
+			if (
+				!this.failForwardUpstream(
+					outKey,
+					forward,
+					channelId,
+					htlcId,
+					upstreamReason,
+					preWrapped
+				)
+			) {
+				forward.failReason = upstreamReason;
+				forward.failPreWrapped = preWrapped;
+			}
 			return;
 		}
 
@@ -27518,9 +41796,22 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// resolution reported; the record is not failed.
 		if (payment.status === PaymentStatus.COMPLETED) {
 			this.htlcPaymentMap.delete(key);
-			this.commitMutations('release failed HTLC mapping', [
+			this.assetPartSends.delete(key);
+			const released: RecoveryMutation[] = [
 				{ type: 'delete_htlc_payment_mapping', htlcKey: key }
-			]);
+			];
+			// Issue #2098, step 9: a part of an asset payment sent in parts that
+			// ends without paying after the payment completed is marked in the
+			// record, whose figures stay what they were when it completed.
+			if (this.markAssetPartFailed(payment, key)) {
+				released.push({ type: 'payment_state', paymentHash: hashHex, payment });
+				this.emitStructuredLog('payment', 'asset_part_ended_after_payment', {
+					paymentHash: hashHex,
+					part: key,
+					onChain: false
+				});
+			}
+			this.commitMutations('release failed HTLC mapping', released);
 			this.emitHtlcResolved(payment.paymentHash, channelId, htlcId, 'failed');
 			return;
 		}
@@ -27534,8 +41825,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			(part) => part.htlcId === htlcId && part.channelId.equals(channelId)
 		);
 		if (failedPart) failedPart.status = PaymentStatus.FAILED;
-		const failureSecrets = failedPart?.sharedSecrets ?? payment.sharedSecrets;
-		const failureRoute = failedPart?.route ?? payment.route;
+		// A part of an asset payment sent in parts (issue #2098, step 9)
+		// decrypts with its own, kept while the node runs.
+		const partSend = this.assetPartSends.get(key);
+		const failureSecrets =
+			failedPart?.sharedSecrets ??
+			partSend?.sharedSecrets ??
+			payment.sharedSecrets;
+		const failureRoute = failedPart?.route ?? partSend?.route ?? payment.route;
 
 		// Decrypt failure message if we have shared secrets
 		let failureData: Buffer | undefined;
@@ -27655,6 +41952,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// exclusion set still serves manual re-sends.
 		if (
 			retryCtx &&
+			// An asset payment is never retried by the node.
+			!payment.metadata?._auxiliaryChannelId &&
 			!mppState &&
 			retryCtx.retryCount < maxRetries &&
 			(heightSkew ||
@@ -27788,6 +42087,29 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						? `${payment.failureReason}; retry not dispatched: ${detail}`
 						: `Retry not dispatched: ${detail}`
 				);
+			}
+		}
+
+		// Issue #2098, step 9: a part of an asset payment sent in parts is
+		// marked failed, and the record's figures leave it out. While another
+		// part of the payment is out, the record stays as it is: only this
+		// part's mapping goes and its end is told. The last part to end gives
+		// the payment up below, once.
+		if (this.isAssetPartOf(payment, key)) {
+			this.markAssetPartFailed(payment, key);
+			this.assetPartSends.delete(key);
+			if (this.assetPartOutBeside(payment.paymentHash, key)) {
+				this.htlcPaymentMap.delete(key);
+				const partEnded: RecoveryMutation[] = [
+					{ type: 'delete_htlc_payment_mapping', htlcKey: key }
+				];
+				const partRecord = this.paymentMutation(payment.paymentHash);
+				if (partRecord) partEnded.push(partRecord);
+				this.withStagedMutations(partEnded, () => {
+					this.persistChannel(channelId);
+				});
+				this.emitHtlcResolved(payment.paymentHash, channelId, htlcId, 'failed');
+				return;
 			}
 		}
 
@@ -27976,11 +42298,26 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (existing) {
 			const merged = { ...existing.metadata, ...metadata };
 			// _keysend is the engine's classification, not a label: a caller
-			// neither sets nor clears it.
-			if (existing.metadata?._keysend !== undefined) {
-				merged._keysend = existing.metadata._keysend;
-			} else {
-				delete merged._keysend;
+			// neither sets nor clears it. Nor _auxiliaryReceivedParts (issue
+			// #2098, step 8), the record of a committed asset set's parts,
+			// from which every part is claimed and each loss counted once.
+			// Nor the keys of an asset payment sent in parts (step 9), from
+			// which its parts are ended and its spending counted; and on the
+			// record of such a payment, nor the keys of its asset HTLCs.
+			const kept: string[] = [
+				'_keysend',
+				'_auxiliaryReceivedParts',
+				...LightningNode.ASSET_PART_KEYS
+			];
+			if (existing.metadata?._auxiliaryPartsSent !== undefined) {
+				kept.push(...LightningNode.ASSET_SEND_KEYS);
+			}
+			for (const key of kept) {
+				if (existing.metadata?.[key] !== undefined) {
+					merged[key] = existing.metadata[key];
+				} else {
+					delete merged[key];
+				}
 			}
 			const labelled = { ...existing, metadata: merged };
 			// Settlement replaces a caller's _invoice with the retry's invoice,
@@ -28046,7 +42383,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		payment: IPaymentInfo,
 		invoiceStr = this.paymentRetryContexts.get(
 			payment.paymentHash.toString('hex')
-		)?.invoiceStr
+		)?.invoiceStr,
+		/**
+		 * Issue #2098, step 8: the part that would join carries units, so the
+		 * settled row is an asset set's, which also lists every part's value.
+		 */
+		assetPart = false
 	): RecoveryMutation {
 		const hashHex = payment.paymentHash.toString('hex');
 		const settled: IPaymentInfo = {
@@ -28095,6 +42437,24 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				// invoice what they credited when that differs.
 				if (payment.amountMsat === 0n) settled.amountMsat = U64_MAX;
 				settled.receivedMsat = U64_MAX;
+				// Issue #2098, step 8: an asset set's row also carries what each
+				// part is worth, each at its widest, and its mark.
+				if (
+					assetPart ||
+					(this.pendingMppPayments.get(hashHex)?.receivedParts ?? []).some(
+						(part) => this.receivedHtlcCarriesUnits(part.channelId, part.htlcId)
+					)
+				) {
+					const values: Record<string, string> = {};
+					for (const key of settled.settledHtlcs) {
+						values[key] = U64_MAX.toString();
+					}
+					settled.auxiliary = true;
+					settled.metadata = {
+						...settled.metadata,
+						_auxiliaryReceivedParts: JSON.stringify(values)
+					};
+				}
 			}
 		}
 		return { type: 'payment_state', paymentHash: hashHex, payment: settled };
@@ -28106,13 +42466,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * more, has to fit a frame. Refusing the part keeps a payer's part
 	 * count from growing the settled row past what a guardian accepts.
 	 */
-	private settledRowFits(hashHex: string): boolean {
+	private settledRowFits(hashHex: string, assetPart = false): boolean {
 		const room = this.recoveryJournal?.mutationRoom();
 		const payment = this.payments.get(hashHex);
 		return (
 			room === undefined ||
 			payment === undefined ||
-			encodedMutationBytes(this.settledPaymentMutation(payment)) <= room
+			encodedMutationBytes(
+				this.settledPaymentMutation(payment, undefined, assetPart)
+			) <= room
 		);
 	}
 
@@ -28130,7 +42492,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	} | null {
 		this.requireGraph('estimateRouteFee');
 		try {
-			const decoded = decodeInvoice(bolt11);
+			const decoded = this.decodeBolt11(bolt11);
 			// Same precedence sendPayment applies (see estimatePayment).
 			const amountMsat =
 				decoded.amountMsat ??
@@ -28207,7 +42569,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	): IPaymentEstimate | null {
 		this.requireGraph('estimatePayment');
 		try {
-			const decoded = decodeInvoice(bolt11);
+			const decoded = this.decodeBolt11(bolt11);
 			// The precedence sendPayment applies: a fixed invoice is paid for its
 			// ENCODED amount and the override serves an amountless one, so an
 			// estimate built on the override describes a payment that will never
@@ -28469,6 +42831,78 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		);
 	}
 
+	/**
+	 * A route for an asset payment: over the named asset channel first, and
+	 * from its peer on through the graph. Asset channels are left out of
+	 * every other route this node finds. `amountMsat` is what the payment is
+	 * worth at its destination and `maxFirstHopMsat` the most the first hop
+	 * may be asked to carry, fees included. Null when the channel is not an
+	 * asset channel that takes HTLCs, cannot keep an HTLC output of its own,
+	 * or no path is found.
+	 */
+	queryAuxiliaryRoute(
+		channelId: Buffer,
+		destination: Buffer,
+		amountMsat: bigint,
+		maxFirstHopMsat: bigint,
+		finalCltvExpiry: number = DEFAULT_MIN_FINAL_CLTV_EXPIRY,
+		routingHints?: IRoutingHintHop[][]
+	): IRoute | null {
+		this.requireGraph('queryAuxiliaryRoute');
+		const channel = this.channelManager.getChannel(channelId);
+		const state = channel?.getFullState();
+		const peer = this.channelManager.getPeerForChannel(channelId);
+		const scid = state?.shortChannelId ?? state?.scidAlias;
+		if (
+			!channel ||
+			!channel.acceptsNewHtlcs() ||
+			!state?.auxiliaryState ||
+			!peer ||
+			!scid
+		) {
+			return null;
+		}
+		if (
+			typeof amountMsat !== 'bigint' ||
+			typeof maxFirstHopMsat !== 'bigint' ||
+			amountMsat <= 0n ||
+			maxFirstHopMsat < amountMsat ||
+			maxFirstHopMsat > U64_MAX
+		) {
+			throw new AuxiliaryPaymentError(
+				'ASSET_PAYMENT_INVALID',
+				channelId,
+				'Invalid quoted route amount'
+			);
+		}
+		const dust =
+			state.localConfig.dustLimitSatoshis > state.remoteConfig.dustLimitSatoshis
+				? state.localConfig.dustLimitSatoshis
+				: state.remoteConfig.dustLimitSatoshis;
+		if (channel.getSpendableOutboundMsat() < (dust + 1n) * 1000n) return null;
+		return findRoute(
+			this.graph,
+			Buffer.from(this.nodeId, 'hex'),
+			destination,
+			amountMsat,
+			finalCltvExpiry,
+			undefined,
+			undefined,
+			this.missionControl,
+			undefined, // maxCltvExpiry
+			routingHints,
+			undefined, // currentTimestamp
+			[
+				{
+					shortChannelId: scid,
+					peer: Buffer.from(peer, 'hex'),
+					outboundMsat: maxFirstHopMsat,
+					htlcMinimumMsat: 1n
+				}
+			]
+		);
+	}
+
 	// ─────────────── Message Handling (testing support) ───────────────
 
 	handlePeerMessage(pubkey: string, type: number, payload: Buffer): void {
@@ -28489,6 +42923,38 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				message: `Message payload ${payload.length} bytes exceeds maximum ${MAX_MESSAGE_SIZE}`,
 				timestamp: Date.now()
 			});
+			return;
+		}
+		if (this.rawCustomMessageTypes.has(type)) {
+			if (!Buffer.isBuffer(payload) || payload.length > 65533) return;
+			if (validateHexPubkey(pubkey, 'peerPubkey')) return;
+			pubkey = normalizeHexPubkey(pubkey);
+			const snapshot = Buffer.from(payload);
+			// Isolate each subscriber, including once wrappers, so one protocol
+			// cannot corrupt another subscriber's bytes or interrupt delivery.
+			for (const listener of this.rawListeners('raw-custom-message')) {
+				try {
+					listener.call(this, {
+						peerPubkey: pubkey,
+						type,
+						payload: Buffer.from(snapshot)
+					});
+				} catch (err) {
+					try {
+						this.emitStructuredLog(
+							'peer',
+							'raw_custom_message_listener_failed',
+							{
+								pubkey,
+								type,
+								error: err instanceof Error ? err.message : String(err)
+							}
+						);
+					} catch {
+						// An observer must not disconnect an authenticated peer.
+					}
+				}
+			}
 			return;
 		}
 		// Route gossip messages (including query types 261-265)
@@ -28544,6 +43010,23 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				}
 				return;
 			}
+			if (
+				msg.version === 1 &&
+				(msg.subtype === BeignetCustomSubtype.ASSET_OPEN ||
+					msg.subtype === BeignetCustomSubtype.ASSET_OPEN_CONSENT ||
+					msg.subtype === BeignetCustomSubtype.ASSET_SPLICE ||
+					msg.subtype === BeignetCustomSubtype.ASSET_SPLICE_CONSENT ||
+					msg.subtype === BeignetCustomSubtype.ASSET_UPDATE ||
+					msg.subtype === BeignetCustomSubtype.ASSET_CLOSE ||
+					msg.subtype === BeignetCustomSubtype.ASSET_CLOSE_CONSENT)
+			) {
+				this.channelManager.handleAssetOpenFrame(
+					pubkey,
+					msg.subtype,
+					msg.payload
+				);
+				return;
+			}
 			// A guardian request addressed to the host this node runs is
 			// answered here, not observed: the host owns the session state
 			// (issue #699). Ordinary peers reach this branch only once the
@@ -28579,6 +43062,1042 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 		// Route channel messages to ChannelManager
 		this.channelManager.handleMessage(pubkey, type, payload);
+	}
+
+	/**
+	 * The custom records (TLV types at or above 65536) of a connected peer's
+	 * init, each value copied. Empty when the peer is not connected, sent
+	 * none, or this node has no auxiliary channel provider and so did not
+	 * read them. The identity is the Noise-authenticated one.
+	 */
+	getPeerCustomRecords(peerPubkey: string): Map<bigint, Buffer> {
+		peerPubkey = normalizeHexPubkey(peerPubkey);
+		const records = this.peerManager?.getPeer(peerPubkey)?.getRemoteInit()
+			?.customRecords;
+		return new Map(
+			[...(records ?? [])].map(([type, value]) => [type, Buffer.from(value)])
+		);
+	}
+
+	/**
+	 * The balances and identity of an asset channel, without key material,
+	 * or undefined for a channel that is not one.
+	 */
+	getAuxiliaryChannelInfo(
+		channelId: Buffer
+	): IAuxiliaryChannelInfo | undefined {
+		// A channel of the private splice profile answers from its view
+		// (#2187 Step 4a, section 2), behind the switch.
+		const profile = this.channelManager.assetPaymentsChannelInfo(channelId);
+		if (profile) {
+			const inFlight = this.forwardsInFlightOn(channelId);
+			// #2187 Step 5a (section 8): the rows' ends on this channel.
+			const legEnds = this.rowLegEndsOn(channelId);
+			return {
+				...profile,
+				...(inFlight > 0 && { forwardsInFlight: inFlight }),
+				...(legEnds > 0 && { undeliveredForwardLegEnds: legEnds })
+			};
+		}
+		const channel = this.channelManager.getChannel(channelId);
+		const state = channel?.getFullState();
+		const auxiliary = state?.auxiliaryState;
+		const peerPubkey = this.channelManager.getPeerForChannel(channelId);
+		if (!state || !auxiliary || !peerPubkey || !state.channelId) {
+			return undefined;
+		}
+		const scid = state.shortChannelId ?? state.scidAlias;
+		// How large the store of revoked views has grown, where the storage
+		// keeps one. A storage that cannot say leaves the field out.
+		let revokedViews: { rows: number; bytes: number } | undefined;
+		try {
+			revokedViews = this.storage?.auxiliaryRevokedCommitmentsSize?.(
+				state.channelId.toString('hex')
+			);
+		} catch {
+			revokedViews = undefined;
+		}
+		return {
+			channelId: Buffer.from(state.channelId),
+			temporaryChannelId: Buffer.from(state.temporaryChannelId),
+			peerPubkey,
+			state: state.state,
+			channelData: Buffer.from(auxiliary.channelData),
+			localAssetBalance: auxiliary.localBalance,
+			remoteAssetBalance: auxiliary.remoteBalance,
+			nextLocalHtlcId: state.localHtlcCounter,
+			localBalanceMsat: state.localBalanceMsat,
+			remoteBalanceMsat: state.remoteBalanceMsat,
+			dustLimitSatoshis:
+				state.localConfig.dustLimitSatoshis >
+				state.remoteConfig.dustLimitSatoshis
+					? state.localConfig.dustLimitSatoshis
+					: state.remoteConfig.dustLimitSatoshis,
+			...(scid ? { shortChannelId: Buffer.from(scid) } : {}),
+			...(auxiliary.resolvedHtlcs && auxiliary.resolvedHtlcs.size > 0
+				? { undeliveredOutcomes: auxiliary.resolvedHtlcs.size }
+				: {}),
+			...((inFlight: number): { forwardsInFlight?: number } =>
+				inFlight > 0 ? { forwardsInFlight: inFlight } : {})(
+				this.forwardsInFlightOn(channelId)
+			),
+			...(state.forwardLegEnds && state.forwardLegEnds.size > 0
+				? { undeliveredForwardLegEnds: state.forwardLegEnds.size }
+				: {}),
+			...(revokedViews
+				? {
+						revokedViews: {
+							rows: revokedViews.rows,
+							bytes: revokedViews.bytes
+						}
+				  }
+				: {}),
+			htlcs: [...state.htlcs.values()]
+				.filter(
+					(entry) =>
+						entry.state !== HtlcState.FULFILLED &&
+						entry.state !== HtlcState.FAILED
+				)
+				.map((entry) => LightningNode.auxiliaryHtlcView(entry))
+		};
+	}
+
+	/**
+	 * What still holds a drained stop on the channels of the private splice
+	 * profile (#2187 Step 6d, 1.1 with v1.1 MUST-1, MUST-2 and SHOULD-3):
+	 * each channel with a hold, with its holds named, in this order, from a
+	 * closed list: `htlcs`, `undeliveredOutcomes`, `forwardsInFlight`,
+	 * `undeliveredForwardLegEnds`, `outbox`, `undelivered`,
+	 * `roundInProgress`, `chainClaims`, `reconnect`, `unreadable`. `[]`
+	 * unless the switch is on and the host declares the payments version.
+	 * `move` is the drained stop's alone: it recycles a peer whose channel
+	 * waits for a reconnect after its last round, and lets the opener start
+	 * a fee round past its own refused record; without it nothing moves.
+	 * Never throws: a channel whose read throws holds `unreadable`, and a
+	 * throw of the whole read answers the zero id with `unreadable`.
+	 */
+	assetPaymentsDrain(move: boolean): { channelId: Buffer; holds: string[] }[] {
+		if (!this.profilePaymentsOn()) return [];
+		let ids: Buffer[];
+		try {
+			ids = this.profileCandidates();
+		} catch {
+			// v1.1 MUST-2: a read that cannot answer holds, never reads clear.
+			return [{ channelId: Buffer.alloc(32), holds: ['unreadable'] }];
+		}
+		const listed: { channelId: Buffer; holds: string[] }[] = [];
+		const waiting = new Map<
+			string,
+			{ hex: string; nextHeight: bigint; behind: number }[]
+		>();
+		for (const id of ids) {
+			let holds: string[];
+			try {
+				if (!this.profileChannel(id)) continue;
+				holds = this.drainHoldsOn(id, move, waiting);
+			} catch {
+				holds = ['unreadable'];
+			}
+			if (holds.length) listed.push({ channelId: Buffer.from(id), holds });
+		}
+		if (move) this.recycleForDrain(waiting);
+		return listed;
+	}
+
+	/**
+	 * One channel's holds for the drained stop (#2187 Step 6d, 1.1). An open
+	 * channel holds from one info read and the manager's drain read; a
+	 * closing one holds only what an earlier build cannot finish, since its
+	 * HTLCs, outbox and round never clear and its deliveries are held by
+	 * the payment or forward they settle (NIT-9). A channel that holds
+	 * nothing else waits for a resume after its last round; it is added to
+	 * `waiting` by peer. Throws what the reads throw.
+	 */
+	private drainHoldsOn(
+		id: Buffer,
+		move: boolean,
+		waiting: Map<string, { hex: string; nextHeight: bigint; behind: number }[]>
+	): string[] {
+		const hex = id.toString('hex');
+		const info = this.getAuxiliaryChannelInfo(id);
+		if (!info) return ['unreadable'];
+		const closing = this.channelManager['finalChannelClosing'](hex);
+		const holds: string[] = [];
+		if (!closing && info.htlcs.length > 0) holds.push('htlcs');
+		if ((info.undeliveredOutcomes ?? 0) > 0) holds.push('undeliveredOutcomes');
+		if ((info.forwardsInFlight ?? 0) > 0) holds.push('forwardsInFlight');
+		if ((info.undeliveredForwardLegEnds ?? 0) > 0)
+			holds.push('undeliveredForwardLegEnds');
+		if (closing) {
+			if (this.drainChainClaims(hex)) holds.push('chainClaims');
+			return holds;
+		}
+		if ((info.outbox ?? 0) > 0) holds.push('outbox');
+		if ((info.undelivered ?? 0) > 0) holds.push('undelivered');
+		const read = this.channelManager['assetPaymentsDrainRead'](id, move);
+		if (!read) return ['unreadable'];
+		// The acceptor's own refused record is not held: its earlier
+		// build's next start replaces it (1.1).
+		if (info.roundInProgress && read.own !== 'acceptor')
+			holds.push('roundInProgress');
+		if (holds.length || !read.committed) return holds;
+		// v1.1 MUST-1: clear once a resume ran at the current next height,
+		// after its replay sent any missing revocation again.
+		if (read.resumedAt === read.nextHeight) return holds;
+		const peer = this.channelManager.getPeerForChannel(id);
+		if (peer)
+			waiting.set(peer, [
+				...(waiting.get(peer) ?? []),
+				{ hex, nextHeight: read.nextHeight, behind: read.behind }
+			]);
+		return ['reconnect'];
+	}
+
+	/**
+	 * #2187 Step 6d (1.1 with v1.1 SHOULD-3): whether a closing channel's
+	 * chain claims hold the drained stop: its last good sponsor read counts
+	 * a coin or holds one, or it has no good read in this process, or a
+	 * settle or forward took coins for it since that read.
+	 */
+	private drainChainClaims(hex: string): boolean {
+		const read = this.sponsorChannels.get(hex);
+		return (
+			!read ||
+			read.count > 0 ||
+			read.held.size > 0 ||
+			(this.sponsorTakenSince.get(hex) ?? 0) > 0
+		);
+	}
+
+	/**
+	 * #2187 Step 6d (1.1 with v1.1 MUST-1): the drained stop recycles each
+	 * connected peer of `waiting` once, unless every one of its channels
+	 * was already recycled at its next height with no resume since that
+	 * found the peer behind (diff review MUST-1); a peer not connected is
+	 * left to its return. Never throws.
+	 */
+	private recycleForDrain(
+		waiting: Map<string, { hex: string; nextHeight: bigint; behind: number }[]>
+	): void {
+		const peers = this.channelManager['peerManager'];
+		for (const [peer, channels] of waiting) {
+			try {
+				if (
+					!peers?.getPeer(peer) ||
+					channels.every((c): boolean => {
+						const r = this.drainRecycled.get(c.hex);
+						// #2187 Step 6d (diff review MUST-1): once more after a resume
+						// that found the peer behind, so its next reestablish can
+						// show it caught up.
+						return r?.at === c.nextHeight && r.behind === c.behind;
+					})
+				)
+					continue;
+				peers.recyclePeer(peer, 1000);
+				for (const c of channels)
+					this.drainRecycled.set(c.hex, {
+						at: c.nextHeight,
+						behind: c.behind
+					});
+			} catch {
+				// The next poll asks again.
+			}
+		}
+	}
+
+	/** The forwards with a link that hold this channel at either end (issue #2098). */
+	private forwardsInFlightOn(channelId: Buffer): number {
+		return [...this.forwardedHtlcs].filter(
+			([outKey, forward]): boolean =>
+				forward.inChannelId.equals(channelId) ||
+				outKey.startsWith(`${channelId.toString('hex')}:`)
+		).length;
+	}
+
+	/** One HTLC of an asset channel as its host reads it: copies, never the entry. */
+	private static auxiliaryHtlcView(entry: IHtlcEntry): IAuxiliaryChannelHtlc {
+		return {
+			htlcId: entry.id,
+			direction:
+				entry.direction === HtlcDirection.OFFERED ? 'offered' : 'received',
+			paymentHash: Buffer.from(entry.paymentHash),
+			wireAmountMsat: entry.amountMsat,
+			cltvExpiry: entry.cltvExpiry,
+			...(entry.auxiliaryAmount !== undefined
+				? { auxiliaryAmount: entry.auxiliaryAmount }
+				: {}),
+			customRecords: copyCustomRecords(entry.customRecords) ?? new Map()
+		};
+	}
+
+	/**
+	 * Set, or with undefined remove, the gate every outgoing asset payment
+	 * of this node passes before anything of it is recorded or sent. The
+	 * gate answers undefined to let the payment through, or the reason it
+	 * is refused; the send then throws an AuxiliaryPaymentError with code
+	 * ASSET_PAYMENT_REFUSED naming the channel. A gate that throws refuses.
+	 * It judges payments this node originates through sendPaymentToRoute,
+	 * not HTLCs it forwards. For whoever wraps the node and holds a policy
+	 * the node does not know, such as a wallet's spending limits.
+	 */
+	setAuxiliaryPaymentGate(gate: AuxiliaryPaymentGate | undefined): void {
+		this.auxiliaryPaymentGate = gate;
+	}
+
+	/**
+	 * Issue #2098, step 7: set, or with undefined remove, the gate every
+	 * forward with an asset leg passes before anything of it is offered.
+	 * The node asks it once for each offer, synchronously, after its host's
+	 * terms are read and the forward's checks before the add have passed,
+	 * and before the link is staged and the outgoing HTLC added; it is given
+	 * copies (IAuxiliaryGatedForward). The gate answers undefined to let the
+	 * forward through, or the reason it is refused, as a string or with its
+	 * own stable code; one that throws, or answers with a promise, refuses.
+	 * A refused forward offers and links nothing: its incoming HTLC fails
+	 * back with temporary_channel_failure, its host is told that the
+	 * outgoing leg was never offered, and the structured log
+	 * asset_forward_declined says why (with `gateReason` when the gate gave
+	 * a code). It is never asked about an ordinary forward, nor about one
+	 * the host does not take or the node's own checks refused before it.
+	 * For whoever wraps the node and holds a policy the node does not know,
+	 * such as a daemon's drain mode. It must not act on the node.
+	 */
+	setAuxiliaryForwardGate(gate: AuxiliaryForwardGate | undefined): void {
+		this.auxiliaryForwardGate = gate;
+	}
+
+	/**
+	 * Issue #2098, step 7: what the gate set on the node answers about a
+	 * forward with an asset leg, read as the payment gate's answer is: the
+	 * refusal, or undefined to let it through. Asked with copies.
+	 */
+	private askForwardGate(
+		forward: IAuxiliaryGatedForward
+	): { message: string; reason?: string } | undefined {
+		const gate = this.auxiliaryForwardGate;
+		if (!gate) return undefined;
+		let answer: unknown;
+		try {
+			answer = gate(forward);
+		} catch (err) {
+			// A gate that cannot answer has not let the forward through.
+			return { message: describeThrown(err) };
+		}
+		// What the gate answered is read inside one guard: an answer the node
+		// cannot read (a getter or a proxy that throws) refuses, as one that
+		// throws does, and never leaves the forward neither refused nor
+		// offered.
+		try {
+			if (answer === undefined) return undefined;
+			if (
+				answer !== null &&
+				(typeof answer === 'object' || typeof answer === 'function') &&
+				typeof (answer as { then?: unknown }).then === 'function'
+			) {
+				// Synchronous, as prepareForward: a promise is refused as a throw is.
+				(answer as Promise<unknown>).catch?.(() => undefined);
+				return { message: 'the gate answered with a promise' };
+			}
+			if (typeof answer === 'object' && answer !== null) {
+				const said = answer as { reason?: unknown; message?: unknown };
+				const reason = said.reason;
+				return {
+					message: String(said.message ?? '') || 'refused by the gate',
+					...(typeof reason === 'string' ? { reason } : {})
+				};
+			}
+			return { message: String(answer) || 'refused by the gate' };
+		} catch {
+			return { message: "the gate's answer could not be read" };
+		}
+	}
+
+	/**
+	 * Issue #2098, step 7: ask the gate set on the node about a forward with
+	 * an asset leg whose outgoing HTLC is about to be offered, and log a
+	 * refusal. True when the gate refused it: the caller then fails the
+	 * incoming HTLC back and tells the host that the outgoing leg was never
+	 * offered. Nothing is staged or offered before it.
+	 */
+	private forwardGateRefuses(
+		ctx: {
+			inChannelId: Buffer;
+			inHtlcId: bigint;
+			paymentHash: Buffer;
+			/** The incoming HTLC's amount on the wire: an asset leg's carrier. */
+			incomingAmountMsat: bigint;
+			forwardAmountMsat: bigint;
+			shortChannelId: Buffer;
+		},
+		out: {
+			channelId: Buffer;
+			wireAmountMsat: bigint;
+			incomingValueMsat: bigint;
+			/** A channel of the private splice profile (#2187 Step 5a, section 10). */
+			profile?: boolean;
+			/** A profile incoming leg's units (#2187 Step 5b1, section 7). */
+			incomingUnits?: bigint;
+			incomingProfile?: boolean;
+		}
+	): boolean {
+		if (!this.auxiliaryForwardGate) return false;
+		const inState = this.channelManager
+			.getChannel(ctx.inChannelId)
+			?.getFullState();
+		const units = inState
+			? inState.htlcs.get(`received-${ctx.inHtlcId}`)?.auxiliaryAmount
+			: out.incomingUnits;
+		const outState = this.channelManager
+			.getChannel(out.channelId)
+			?.getFullState();
+		const refusal = this.askForwardGate({
+			paymentHash: Buffer.from(ctx.paymentHash),
+			shortChannelId: Buffer.from(ctx.shortChannelId),
+			incoming: {
+				channelId: Buffer.from(ctx.inChannelId),
+				peerPubkey:
+					this.channelManager.getPeerForChannel(ctx.inChannelId) ?? '',
+				htlcId: ctx.inHtlcId,
+				wireAmountMsat: ctx.incomingAmountMsat,
+				...(units !== undefined ? { auxiliaryAmount: units } : {}),
+				valueMsat: out.incomingValueMsat,
+				auxiliaryChannel:
+					inState?.auxiliaryState !== undefined || out.incomingProfile === true
+			},
+			outgoing: {
+				channelId: Buffer.from(out.channelId),
+				peerPubkey: this.channelManager.getPeerForChannel(out.channelId) ?? '',
+				wireAmountMsat: out.wireAmountMsat,
+				amountMsat: ctx.forwardAmountMsat,
+				auxiliaryChannel:
+					out.profile === true || outState?.auxiliaryState !== undefined
+			},
+			feeMsat: out.incomingValueMsat - ctx.forwardAmountMsat
+		});
+		if (!refusal) return false;
+		this.emitStructuredLog('htlc', 'asset_forward_declined', {
+			paymentHash: ctx.paymentHash.toString('hex'),
+			inChannelId: ctx.inChannelId.toString('hex'),
+			inHtlcId: Number(ctx.inHtlcId),
+			outChannelId: out.channelId.toString('hex'),
+			reason: `the gate refused the forward: ${refusal.message}`,
+			...(refusal.reason !== undefined ? { gateReason: refusal.reason } : {})
+		});
+		return true;
+	}
+
+	/**
+	 * What the chain monitor of a channel has recorded, as a copy: the
+	 * transaction that spent the funding output and what kind of spend it
+	 * is, and the outputs being followed with the transactions that spend
+	 * them. A host reads the closing transaction of an asset channel here,
+	 * to bring the assets it carries into its own books. Undefined for a
+	 * channel that has no monitor: one that is not known, or whose funding
+	 * output nothing has spent and nothing is watching for. Changing what
+	 * is returned changes nothing in the node.
+	 */
+	getChannelMonitorState(
+		channelId: Buffer
+	): import('../chain/chain-monitor').IChainMonitorState | undefined {
+		if (!Buffer.isBuffer(channelId) || channelId.length !== 32) {
+			throw new InvalidRequestError('channelId must be a 32-byte Buffer');
+		}
+		const monitor = this.channelManager.getMonitor(channelId);
+		return monitor
+			? deserializeChainMonitorState(
+					serializeChainMonitorState(monitor.getFullState())
+			  )
+			: undefined;
+	}
+
+	/**
+	 * The HTLCs an asset payment went out as, in the order they were sent:
+	 * the channel and HTLC id of each, what it is worth to the payment, and,
+	 * while it is still in its channel, what it carries there. A caller
+	 * confirms from `customRecords` that an HTLC left with the records it
+	 * was sent with, and matches `onHtlcResolved` to one attempt by channel
+	 * and HTLC id. Empty for a hash that is not an asset payment of this
+	 * node, and for one whose record has been pruned. A part whose HTLC never
+	 * entered its channel is not listed: it is reported through
+	 * `onHtlcResolved` with the outcome 'never-sent' when the node is
+	 * restored.
+	 */
+	getAuxiliaryPaymentHtlcs(paymentHash: Buffer): IAuxiliaryPaymentHtlc[] {
+		const payment = this.payments.get(paymentHash.toString('hex'));
+		if (!payment || payment.direction !== PaymentDirection.OUTGOING) return [];
+		const sent = this.auxiliaryPartsSent(payment);
+		const infos = new Map<string, IAuxiliaryChannelInfo | undefined>();
+		return Object.entries(this.auxiliaryPartAmounts(payment)).map(
+			([key, amount]) => {
+				const [channelHex, htlcKey] = key.split(':');
+				const part = sent?.[key];
+				const channelId = Buffer.from(channelHex, 'hex');
+				const channel = this.channelManager.getChannel(channelId);
+				const entry = channel?.getFullState().htlcs.get(htlcKey);
+				const live =
+					entry &&
+					entry.paymentHash.equals(paymentHash) &&
+					entry.state !== HtlcState.FULFILLED &&
+					entry.state !== HtlcState.FAILED
+						? entry
+						: undefined;
+				// A part on a channel of the private splice profile is its
+				// view's offered HTLC while there (#2187 Step 4a, section 10).
+				if (!channel && !infos.has(channelHex))
+					infos.set(
+						channelHex,
+						this.channelManager.assetPaymentsChannelInfo(channelId)
+					);
+				const id = BigInt(htlcKey.slice('offered-'.length));
+				const profile = channel
+					? undefined
+					: infos
+							.get(channelHex)
+							?.htlcs.find(
+								(h): boolean =>
+									h.direction === 'offered' &&
+									h.htlcId === id &&
+									h.paymentHash.equals(paymentHash)
+							);
+				return {
+					channelId,
+					htlcId: BigInt(htlcKey.slice('offered-'.length)),
+					amountMsat: BigInt(amount),
+					...(part
+						? {
+								routeAmountMsat: BigInt(part.route),
+								wireAmountMsat: BigInt(part.wire),
+								...(part.failed ? { failed: true as const } : {})
+						  }
+						: {}),
+					...(live ? { htlc: LightningNode.auxiliaryHtlcView(live) } : {}),
+					...(profile && { htlc: profile })
+				};
+			}
+		);
+	}
+
+	/**
+	 * The asset HTLC mode a new asset channel with this peer would have,
+	 * for the host to check before its wallet prepares funding. Throws where
+	 * the opening itself would be refused.
+	 */
+	getAuxiliaryHtlcMode(peerPubkey: string): 'fixed' | 'legacy' {
+		const error = validateHexPubkey(peerPubkey, 'peerPubkey');
+		if (error) throw new InvalidChannelOpenError(error);
+		return this.channelManager.getAuxiliaryHtlcMode(peerPubkey);
+	}
+
+	/**
+	 * The state of the wallet's fee coin pool, which pays the fees of an
+	 * asset channel's transactions whose outputs are fixed: its lifetime
+	 * budget, the fee coins ready, the open fee actions, the splits on their
+	 * way, the last refusal a fee selection ended with, and whether a split
+	 * for a fee coin of `forFeeSatoshis` (the policy's cap when left out)
+	 * could be made now. Nothing is made or changed by asking. Undefined on
+	 * a node whose funding provider has no fee policy. When a policy was
+	 * supplied and the wallet refused it, the answer is that the pool is
+	 * unavailable, with the refusal: such a node neither opens nor accepts
+	 * an asset channel.
+	 */
+	getFixedOutputFeeStatus(
+		forFeeSatoshis?: bigint
+	): import('../wallet/fixed-output-fees').IFixedOutputFeeStatus | undefined {
+		const status =
+			this.fundingProvider?.getFixedOutputFeeStatus?.(forFeeSatoshis);
+		// Issue #2098, step 6: a node that forwards says what it keeps for its
+		// spends with a deadline.
+		if (!this.keepsFixedOutputFeeReserve() || status?.available !== true) {
+			return status;
+		}
+		const reserve = this.fixedOutputReserveOf(status);
+		return reserve ? { ...status, reserve } : status;
+	}
+
+	/**
+	 * The fee wallet's readiness for the chain spends of the private splice
+	 * profile's channels (#2187 Step 6c1, section 1.1): `needed`, the coins
+	 * the spends with a deadline may still take (2 for each received HTLC
+	 * this node settles or forwards and each forward's outgoing HTLC, from
+	 * the watcher's claims once a commitment is on the chain); `ready`, the
+	 * confirmed coins of at least `coinSatoshis` the wallet lists that no
+	 * other spend holds; the shortfall; the coin size; and the rate the
+	 * claims are signed at. With the switch off nothing is read and
+	 * nothing is needed. Asking changes nothing.
+	 */
+	getFinalSponsorStatus(): IFinalSponsorStatus {
+		if (!this.profilePaymentsOn()) {
+			const ratePerVbyte = this.sponsorRate();
+			return {
+				needed: 0,
+				ready: 0,
+				shortfall: 0,
+				coinSatoshis: BigInt(assetSponsorCoinSatoshis(ratePerVbyte)),
+				ratePerVbyte
+			};
+		}
+		this.giveSponsorRule();
+		const { rule, ratePerVbyte } = this.sponsorCount();
+		let ready = 0;
+		try {
+			ready = this.fundingProvider?.sponsorCoinsReady?.(rule.coinSatoshis) ?? 0;
+		} catch {
+			ready = 0;
+		}
+		return {
+			needed: rule.spends,
+			ready,
+			shortfall: Math.max(0, rule.spends - ready),
+			coinSatoshis: rule.coinSatoshis,
+			ratePerVbyte
+		};
+	}
+
+	/**
+	 * #2187 Step 6c2 (4.2 with v1.1 SHOULD-3): whether a sponsored spend of
+	 * `channelId` records its coins' previous transactions: with the switch
+	 * on, a channel of the private splice profile, a read that throws
+	 * answering yes (a record is inert on a plain final channel, and one
+	 * missing leaves the spend unraised for good).
+	 */
+	private sponsorCoinRecords(channelId: Buffer): boolean {
+		if (!this.profilePaymentsOn()) return false;
+		try {
+			return this.profileChannel(channelId);
+		} catch {
+			return true;
+		}
+	}
+
+	/**
+	 * #2187 Step 6c2 (1.1): T3 when the sponsor coins ready do not pay for
+	 * every spend with a deadline once `adding` more are counted, else
+	 * undefined. Read only with the switch on. Never throws: the status
+	 * answers its last count on a fault, and a provider without
+	 * sponsorCoinsReady, or no provider, reads 0 ready.
+	 */
+	private profileSponsorShort(
+		adding: number,
+		/** One entry a part, by channel (#2187 Step 6c4, 5.3). */
+		parts: readonly Buffer[] = []
+	): string | undefined {
+		const { needed, ready } = this.getFinalSponsorStatus();
+		// #2187 Step 6c4 (5.3): the anchor child's coins the parts add, so
+		// the first part on a channel is refused unless its child is paid.
+		const by = new Map<string, number>();
+		for (const p of parts)
+			by.set(p.toString('hex'), (by.get(p.toString('hex')) ?? 0) + 1);
+		let total = needed + adding;
+		for (const [hex, n] of by) total += this.anchorCoinsAdded(hex, n);
+		return total > ready
+			? PROFILE_SPONSOR_TEXTS.forward(ready, total)
+			: undefined;
+	}
+
+	/**
+	 * #2187 Step 6c2 (1.6 with v1.1 MUST-3): once a settle or forward over a
+	 * channel of the private splice profile is taken, whatever the option,
+	 * the provider keeps the coins the count now asks for, queued on its
+	 * selection lock ahead of any later selection. Only after the start's
+	 * first block renewal, which the owed renewals follow: before it, that
+	 * renewal chooses the kept coins. Never throws.
+	 */
+	private renewSponsorCoins(channelId: Buffer): void {
+		if (!this.profilePaymentsOn() || !this.blockRenewalRan) return;
+		try {
+			void this.fundingProvider
+				?.renewFinalOpeningPledges?.()
+				?.catch((err: unknown): void =>
+					this.reportProfileFault(channelId, err)
+				);
+		} catch (err) {
+			this.reportProfileFault(channelId, err);
+		}
+	}
+
+	/**
+	 * #2187 Step 6c2 (diff review MUST-1): `coins` a settle or forward took
+	 * on `channelId`, once its decision, link or add is where the count
+	 * reads it. A read of the channel that faults counts them on top of its
+	 * last good read until the next good read, which reads them itself.
+	 */
+	private sponsorTaken(channelId: Buffer, coins: number): void {
+		if (!this.profilePaymentsOn()) return;
+		const hex = channelId.toString('hex');
+		this.sponsorTakenSince.set(
+			hex,
+			(this.sponsorTakenSince.get(hex) ?? 0) + coins
+		);
+	}
+
+	/**
+	 * Open an asset channel with a connected peer, once the host's asset
+	 * protocol has settled the funding with it. This is always a v1
+	 * open_channel of the taproot overlay type, whatever kind of channel the
+	 * node and this peer would otherwise open with each other: it does not
+	 * depend on the node preferring taproot, and a peer that negotiated dual
+	 * funding is still sent open_channel. The peer's accept reaches the host
+	 * as onAccepted, which funds the channel with fundAuxiliaryChannel.
+	 */
+	openAuxiliaryChannel(
+		peerPubkey: string,
+		fundingSatoshis: bigint,
+		descriptor: IAuxiliaryFundingDescriptor,
+		pushMsat = 0n
+	): Channel {
+		const error =
+			validateHexPubkey(peerPubkey, 'peerPubkey') ||
+			validatePositiveBigint(fundingSatoshis, 'fundingSatoshis');
+		if (error) throw new InvalidChannelOpenError(error);
+		peerPubkey = normalizeHexPubkey(peerPubkey);
+		if (!this.auxiliaryChannels) {
+			throw new InvalidChannelOpenError(
+				'An auxiliary channel provider is required to open an asset channel'
+			);
+		}
+		if (
+			isGuardianRecoveryMode({
+				barrier: this.recoveryBarrier,
+				startupGate: this.recoveryGate,
+				guardians: this.recoveryGuardians
+			})
+		) {
+			throw new AuxiliaryGuardianModeError();
+		}
+		const feePolicyRefusal = fixedOutputFeePolicyRefusal(this.fundingProvider);
+		if (feePolicyRefusal) throw feePolicyRefusal;
+		// Issue #2098, step 6: a bound above 8 the fee policy cannot cover.
+		const feeCoverRefusal = this.auxiliaryOpenFeeRefusal();
+		if (feeCoverRefusal) throw feeCoverRefusal;
+		if (!this.fundingProvider && !this._chainBackend) {
+			throw new InvalidChannelOpenError(
+				'Asset channel funding requires a transaction broadcaster'
+			);
+		}
+		if (
+			typeof pushMsat !== 'bigint' ||
+			pushMsat < 0n ||
+			pushMsat > fundingSatoshis * 1000n
+		) {
+			throw new InvalidChannelOpenError(
+				`pushMsat (${pushMsat}) must be between 0 and fundingSatoshis * 1000 (${
+					fundingSatoshis * 1000n
+				})`
+			);
+		}
+		return this.channelManager.openChannel(
+			peerPubkey,
+			fundingSatoshis,
+			pushMsat,
+			undefined,
+			{ auxiliary: descriptor }
+		);
+	}
+
+	/**
+	 * Replace the asset funding data of an opening that has signed nothing
+	 * yet (see ChannelManager.setAuxiliaryFundingData).
+	 */
+	setAuxiliaryFundingData(
+		peerPubkey: string,
+		temporaryChannelId: Buffer,
+		channelData: Buffer
+	): void {
+		this.channelManager.setAuxiliaryFundingData(
+			peerPubkey,
+			temporaryChannelId,
+			channelData
+		);
+	}
+
+	/**
+	 * An unsigned asset funding transaction has to be one whose id cannot
+	 * change when it is signed: no input carries a witness yet, and every
+	 * input spends a witness program, natively (an empty scriptSig) or
+	 * nested in P2SH (a scriptSig that is already the one push of the
+	 * program the output commits to).
+	 */
+	private requireUnsignedSegwitFunding(
+		tx: bitcoin.Transaction,
+		prevoutScripts: Buffer[],
+		named: (reason: string) => Error
+	): void {
+		if (
+			tx.ins.length === 0 ||
+			!Array.isArray(prevoutScripts) ||
+			prevoutScripts.length !== tx.ins.length ||
+			prevoutScripts.some((script) => !Buffer.isBuffer(script))
+		) {
+			throw named(
+				'Asset funding transaction needs the script each of its inputs spends'
+			);
+		}
+		if (tx.ins.some((input) => input.witness.length > 0)) {
+			throw named(
+				'Asset funding transaction given with the scripts it spends has to be unsigned'
+			);
+		}
+		const witnessProgram = (script: Buffer): boolean =>
+			script.length >= 4 &&
+			script.length <= 42 &&
+			(script[0] === 0x00 || (script[0] >= 0x51 && script[0] <= 0x60)) &&
+			script[1] === script.length - 2;
+		tx.ins.forEach((input, index) => {
+			const spent = prevoutScripts[index];
+			const native = witnessProgram(spent) && input.script.length === 0;
+			const nested =
+				spent.length === 23 &&
+				spent[0] === 0xa9 &&
+				spent[1] === 0x14 &&
+				spent[22] === 0x87 &&
+				input.script.length > 1 &&
+				input.script[0] === input.script.length - 1 &&
+				witnessProgram(input.script.subarray(1)) &&
+				bitcoin.crypto
+					.hash160(input.script.subarray(1))
+					.equals(spent.subarray(2, 22));
+			if (!native && !nested) {
+				throw named(
+					'Asset funding transaction has an input that is not segwit'
+				);
+			}
+		});
+	}
+
+	/**
+	 * Give up an asset opening this node began, before the peer's
+	 * funding_signed is verified. `id` is the opening's temporary channel id
+	 * or its channel id. The peer is told to forget the channel, nothing of
+	 * the opening stays in this node or its storage, a funding transaction
+	 * it was given signed is dropped unbroadcast, and the channel's key
+	 * index goes the way it does for any opening that fails before it is
+	 * funded. Throws an AuxiliaryOpenError with code ASSET_OPEN_IRREVOCABLE
+	 * once funding_signed is verified, and ASSET_OPEN_UNKNOWN for an id that
+	 * is not an asset opening of this node.
+	 */
+	abandonAuxiliaryOpen(
+		id: Buffer,
+		reason = 'The asset channel opening was abandoned'
+	): void {
+		const fundingTxid = this.channelManager.abandonAuxiliaryOpen(id, reason);
+		if (fundingTxid) this.deletePendingFundingTx(fundingTxid.toString('hex'));
+	}
+
+	/**
+	 * Fund an accepted asset channel with the transaction the host built,
+	 * and send funding_created. The transaction has to pay the negotiated
+	 * amount to the channel's funding key, tweaked by its asset root, at
+	 * `outputIndex`. Returns the channel id.
+	 *
+	 * Two forms. With `options.prevoutScripts` the transaction is unsigned:
+	 * no input carries a witness, and the script each input spends is given
+	 * so that the node can see every input is segwit and the transaction id
+	 * final. The node keeps nothing of it and broadcasts nothing: the host
+	 * signs and publishes it once `onFundingSigned` says the peer has signed
+	 * this node's first commitment, and until then can abandon the opening
+	 * (`abandonAuxiliaryOpen`). Without the option the transaction is fully
+	 * signed: it is kept, in this node's own storage, and broadcast once the
+	 * peer's funding_signed is durable, like the funding of any channel
+	 * this node opens.
+	 */
+	fundAuxiliaryChannel(
+		peerPubkey: string,
+		temporaryChannelId: Buffer,
+		txHex: string,
+		outputIndex: number,
+		channelData: Buffer,
+		options?: IAuxiliaryFundingOptions
+	): Buffer {
+		const unsigned = options?.prevoutScripts !== undefined;
+		peerPubkey = normalizeHexPubkey(peerPubkey);
+		const named = (reason: string): Error =>
+			new Error(
+				`${reason} (channel ${
+					Buffer.isBuffer(temporaryChannelId)
+						? temporaryChannelId.toString('hex')
+						: 'unknown'
+				})`
+			);
+		const channel = this.channelManager.getTempChannel(temporaryChannelId);
+		if (
+			!channel ||
+			this.channelManager.getPeerForChannel(temporaryChannelId) !== peerPubkey
+		) {
+			throw named('Asset funding peer or channel mismatch');
+		}
+		const state = channel.getFullState();
+		if (
+			!state.auxiliaryState ||
+			!state.fundingTaprootMerkleRoot ||
+			!state.remoteBasepoints ||
+			state.role !== ChannelRole.OPENER ||
+			state.state !== ChannelState.SENT_ACCEPT
+		) {
+			throw named('Asset channel is not ready for funding');
+		}
+		if (!unsigned && !this.fundingProvider && !this._chainBackend) {
+			throw named('Asset channel funding requires a transaction broadcaster');
+		}
+		let tx: bitcoin.Transaction;
+		try {
+			tx = bitcoin.Transaction.fromHex(txHex);
+		} catch {
+			throw named('Asset funding transaction cannot be parsed');
+		}
+		const output = Number.isInteger(outputIndex)
+			? tx.outs[outputIndex]
+			: undefined;
+		const expected = createTaprootFundingScript(
+			state.localBasepoints.fundingPubkey,
+			state.remoteBasepoints.fundingPubkey,
+			undefined,
+			state.fundingTaprootMerkleRoot
+		);
+		if (
+			!output ||
+			outputIndex < 0 ||
+			outputIndex > 65535 ||
+			BigInt(output.value) !== state.fundingSatoshis ||
+			!output.script.equals(expected.p2trOutput)
+		) {
+			throw named(
+				'Asset funding transaction does not match the negotiated output'
+			);
+		}
+		if (unsigned) {
+			this.requireUnsignedSegwitFunding(tx, options.prevoutScripts!, named);
+		} else if (
+			tx.ins.length === 0 ||
+			tx.ins.some(
+				(input) => input.witness.length === 0 && input.script.length === 0
+			)
+		) {
+			throw named('Asset funding transaction is not fully signed');
+		}
+		// The channel is built on this transaction's id before it confirms,
+		// so nothing outside its witnesses may be open to change: every input
+		// spends a witness program, natively (an empty scriptSig) or nested
+		// in P2SH (a scriptSig that is the one push of the program).
+		const nestedProgram = (script: Buffer): boolean =>
+			(script.length === 23 &&
+				script[0] === 0x16 &&
+				script[1] === 0x00 &&
+				script[2] === 0x14) ||
+			(script.length === 35 &&
+				script[0] === 0x22 &&
+				script[1] === 0x00 &&
+				script[2] === 0x20);
+		if (
+			!unsigned &&
+			tx.ins.some(
+				(input) =>
+					input.witness.length === 0 ||
+					(input.script.length > 0 && !nestedProgram(input.script))
+			)
+		) {
+			throw named('Asset funding transaction has an input that is not segwit');
+		}
+		// The final funding data replaces what the opening proposed only if
+		// the funding goes out: what was proposed is put back otherwise.
+		const proposedData = Buffer.from(state.auxiliaryState.channelData);
+		this.channelManager.setAuxiliaryFundingData(
+			peerPubkey,
+			temporaryChannelId,
+			channelData
+		);
+		const txid = Buffer.from(tx.getHash());
+		// An unsigned funding is the host's to sign and publish: nothing of
+		// it is kept here, and nothing is owed to the network by this node.
+		if (!unsigned) {
+			channel.retainFundingPayload(txHex);
+			this.setPendingFundingTx(txid.toString('hex'), txHex);
+		}
+		let channelId: Buffer | null = null;
+		try {
+			channelId = this.channelManager.createFunding(
+				channel,
+				txid,
+				outputIndex,
+				Buffer.alloc(64)
+			);
+		} finally {
+			// A funding the peer was never sent is not owed to the network,
+			// and the channel does not keep the data that came with it.
+			if (!channelId) {
+				this.deletePendingFundingTx(txid.toString('hex'));
+				if (state.auxiliaryState) {
+					state.auxiliaryState.channelData = proposedData;
+				}
+			}
+		}
+		if (!channelId) throw named('Asset channel funding transition failed');
+		return channelId;
+	}
+
+	/**
+	 * Register experimental wire types before connecting to peers that use them.
+	 * Registration accepts required even types only for these explicit handlers.
+	 * It neither advertises features nor enables a channel protocol. The host
+	 * owns protocol negotiation and must authenticate external-transport input.
+	 * Registrations are reference counted; the returned release is idempotent.
+	 */
+	registerRawCustomMessageTypes(types: readonly number[]): () => void {
+		const unique = [...new Set(types)];
+		for (const type of unique) {
+			if (
+				!Number.isInteger(type) ||
+				type < 32768 ||
+				type > 65535 ||
+				type === BEIGNET_CUSTOM_MESSAGE_TYPE ||
+				Object.values(MessageType).includes(type)
+			) {
+				throw new Error(
+					'Raw custom message type must be an unused uint16 >= 32768'
+				);
+			}
+		}
+		for (const type of unique) {
+			this.rawCustomMessageTypes.set(
+				type,
+				(this.rawCustomMessageTypes.get(type) ?? 0) + 1
+			);
+		}
+		let released = false;
+		return (): void => {
+			if (released) return;
+			released = true;
+			for (const type of unique) {
+				const count = this.rawCustomMessageTypes.get(type)! - 1;
+				if (count === 0) this.rawCustomMessageTypes.delete(type);
+				else this.rawCustomMessageTypes.set(type, count);
+			}
+		};
+	}
+
+	/** Send an explicitly registered wire type and exact payload over an authenticated peer connection. */
+	sendRawCustomMessage(
+		peerPubkeyHex: string,
+		type: number,
+		payload: Buffer
+	): void {
+		if (!this.rawCustomMessageTypes.has(type)) {
+			throw new Error('Raw custom message type is not registered');
+		}
+		if (!Buffer.isBuffer(payload) || payload.length > 65533) {
+			throw new Error(
+				'Raw custom message payload must be a Buffer of at most 65533 bytes'
+			);
+		}
+		const invalidPeer = validateHexPubkey(peerPubkeyHex, 'peerPubkey');
+		if (invalidPeer) throw new Error(invalidPeer);
+		if (!this.peerManager) {
+			throw new Error('Networking is not enabled on this node');
+		}
+		this.peerManager.sendToPeer(
+			normalizeHexPubkey(peerPubkeyHex),
+			type,
+			Buffer.from(payload)
+		);
 	}
 
 	/**
@@ -28684,17 +44203,50 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	/**
 	 * The chain watcher's verdict: an input of our in-flight splice was spent
 	 * elsewhere, SPLICE_CONFLICT_DEPTH deep, while the splice is unconfirmed.
-	 * Recorded durably first, then reported, then put to the peer.
+	 * Recorded durably first, then reported, then put to the peer. A legacy
+	 * splice takes a stale emit (`current` false) as before: the watcher
+	 * emits it again until it is current, and `markSpliceConflicted` takes
+	 * the repeat as a no-op.
 	 */
 	private onSpliceInputConflict(
 		channelId: Buffer,
 		spliceTxid: string,
 		conflictTxid: string,
 		inputIndex: number,
-		height: number
+		height: number,
+		current?: boolean
 	): void {
 		const channel = this.channelManager.getChannel(channelId);
-		if (!channel) return;
+		if (!channel) {
+			// A final channel has no legacy Channel: its released conversion's
+			// exchange takes the verdict (#2151 Step 6b, section 2), with
+			// whether the watcher's reads began at its tip (#2151 Step 6c2,
+			// v1.3 item 1).
+			this.conversionChain?.verdict(
+				channelId.toString('hex'),
+				spliceTxid,
+				conflictTxid,
+				inputIndex,
+				height,
+				current
+			);
+			return;
+		}
+		// An adopted zero-conf splice's input (issue #2248): the record is the
+		// entry's, not an in-flight one's.
+		if (
+			this.onAdoptedSpliceInputConflict(
+				channel,
+				channelId,
+				spliceTxid,
+				conflictTxid,
+				inputIndex,
+				height,
+				current
+			)
+		) {
+			return;
+		}
 		const inflight = channel.getFullState().spliceInFlight;
 		if (
 			!inflight ||
@@ -28753,6 +44305,687 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				channelId: channelId.toString('hex'),
 				error: err instanceof Error ? err.message : String(err)
 			});
+		}
+	}
+
+	// ───── Adopted zero-conf splice that can never confirm (issue #2248) ─────
+
+	/**
+	 * Watch every input of each adopted zero-conf splice the chain has not
+	 * taken (issue #2248), but the shared one: this node's own wallet inputs
+	 * too, since the only legitimate spender of a coin pledged to a splice
+	 * the channel already stands on is that splice. Which input is shared is
+	 * adoptedSpliceWatchedInputs' rule. Idempotent per input; the watch is
+	 * marked adopted, so it also reports a competing spend below the
+	 * verdict's depth. The prevout script is read off the parent
+	 * transaction, since the entry does not keep it.
+	 */
+	private armAdoptedSpliceInputWatches(
+		channelId: Buffer,
+		state: Readonly<IChannelState>
+	): void {
+		if (!this.chainWatcher) return;
+		const entries = state.unconfirmedSpliceTxs ?? [];
+		for (let index = 0; index < entries.length; index++) {
+			const { spliceTxid, inputs } = adoptedSpliceWatchedInputs(state, index);
+			for (const input of inputs) {
+				this.chainWatcher.watchSpliceInput(channelId, spliceTxid, {
+					txid: input.txid,
+					vout: input.vout,
+					inputIndex: input.inputIndex,
+					adopted: true
+				});
+			}
+		}
+	}
+
+	/** armAdoptedSpliceInputWatches from the channel as it stands, read at once. */
+	private armAdoptedFromCurrentState(channelId: Buffer): void {
+		const channel = this.channelManager.getChannel(channelId);
+		const state = channel?.getFullState();
+		if (!state?.unconfirmedSpliceTxs?.length) return;
+		this.armAdoptedSpliceInputWatches(channelId, state);
+		void this.readAdoptedSpliceInputsFirst(channelId, false);
+	}
+
+	/**
+	 * Channels whose reestablish waits on the first read of their adopted
+	 * splices (issue #2248) and whose read has not started yet, by channel id
+	 * hex. Filled before the node dials anyone; the restore starts each read
+	 * and releases the rest.
+	 */
+	private _adoptedFirstReadPending: Set<string> = new Set();
+
+	/**
+	 * Hold the reestablish of every channel with an adopted zero-conf splice
+	 * the chain has not taken (issue #2248), before the node dials its peers:
+	 * the first read after the restart must answer first.
+	 */
+	private holdAdoptedFirstReads(): void {
+		if (!this.chainWatcher) return;
+		for (const channel of this.channelManager.listChannels()) {
+			const state = channel.getFullState();
+			if (!state.unconfirmedSpliceTxs?.length) continue;
+			const id = state.channelId || state.temporaryChannelId;
+			this._adoptedFirstReadPending.add(id.toString('hex'));
+			this.channelManager.holdReestablish(id);
+		}
+	}
+
+	/** Release every hold whose first read never started (issue #2248). */
+	private releaseAdoptedFirstReadHolds(): void {
+		for (const idHex of this._adoptedFirstReadPending) {
+			this.channelManager.releaseReestablish(Buffer.from(idHex, 'hex'));
+		}
+		this._adoptedFirstReadPending.clear();
+	}
+
+	/** Resolves at the watcher's next header, or never once the node is gone. */
+	private nextWatcherHeader(): Promise<void> {
+		return new Promise((resolve) => {
+			const watcher = this.chainWatcher;
+			if (!watcher || this._destroyed) return;
+			watcher.once('block', () => resolve());
+		});
+	}
+
+	/**
+	 * The first read of a channel's adopted splices (issue #2248), at the
+	 * adoption and at startup rather than at the next block: the hold has to
+	 * be in place before the channel's first update. A competing spend it
+	 * finds is reported through the watcher's events, so the verdict path
+	 * records it before this resolves. With `gate` (startup) the channel's
+	 * channel_reestablish waits while the read answers not-ready, until the
+	 * first header, and goes on none or conflict; a throw goes too, and the
+	 * channel manager bounds the wait at REESTABLISH_CHAIN_READ_WAIT_MS from
+	 * the peer's connection. Without it a not-ready read is left to the next
+	 * block's sweep.
+	 */
+	private async readAdoptedSpliceInputsFirst(
+		channelId: Buffer,
+		gate: boolean
+	): Promise<void> {
+		try {
+			let overtaken = 0;
+			for (;;) {
+				const watcher = this.chainWatcher;
+				const channel = this.channelManager.getChannel(channelId);
+				if (!watcher || !channel || this._destroyed) return;
+				const entries = channel.getFullState().unconfirmedSpliceTxs ?? [];
+				const reads = await Promise.all(
+					entries.map((entry) =>
+						watcher.readSpliceInputsNow(
+							channelId,
+							Buffer.from(entry.txid).reverse().toString('hex')
+						)
+					)
+				);
+				const notReady = reads.some((r) =>
+					r.some((input) => input.outcome === 'not-ready')
+				);
+				if (!notReady || !gate) return;
+				// With a tip already known the read was overtaken by a header,
+				// and its stale verdict recorded nothing: read again at once, a
+				// few times, before waiting for the next header.
+				if (watcher.getCurrentBlockHeight() > 0 && ++overtaken <= 3) continue;
+				await this.nextWatcherHeader();
+			}
+		} catch (err) {
+			this.emitStructuredLog('splice', 'adopted_conflict_read_failed', {
+				channelId: channelId.toString('hex'),
+				error: err instanceof Error ? err.message : String(err)
+			});
+		} finally {
+			if (gate) this.channelManager.releaseReestablish(channelId);
+		}
+	}
+
+	/**
+	 * The verdict for an adopted zero-conf splice's input (issue #2248):
+	 * true when the splice is one of the channel's adopted entries, whatever
+	 * was done with it, so the in-flight path below never sees it. Recorded
+	 * only on a current emit (a stale one is not latched and comes again)
+	 * and only for an input the entry's watch names, never the shared one.
+	 */
+	private onAdoptedSpliceInputConflict(
+		channel: Channel,
+		channelId: Buffer,
+		spliceTxid: string,
+		conflictTxid: string,
+		inputIndex: number,
+		height: number,
+		current?: boolean
+	): boolean {
+		const state = channel.getFullState();
+		const index = (state.unconfirmedSpliceTxs ?? []).findIndex(
+			(e) => Buffer.from(e.txid).reverse().toString('hex') === spliceTxid
+		);
+		if (index < 0) return false;
+		if (current === false) return true;
+		const { inputs } = adoptedSpliceWatchedInputs(state, index);
+		if (!inputs.some((i) => i.inputIndex === inputIndex)) return true;
+		this.holdAdoptedSplice(channelId, spliceTxid, {
+			txid: conflictTxid,
+			inputIndex,
+			height
+		});
+		return true;
+	}
+
+	/**
+	 * Record a held splice's competing spend and stop what the hold stops
+	 * (issue #2248). The retries end at once, in memory, whether or not the
+	 * record reaches disk: it is persisted best effort, as the funding
+	 * quarantine is, and an unwritten record is raised again by the first
+	 * read after a restart. Reported once per splice and conflict.
+	 */
+	private holdAdoptedSplice(
+		channelId: Buffer,
+		spliceTxid: string,
+		conflict: { txid: string; inputIndex: number; height: number }
+	): void {
+		const channel = this.channelManager.getChannel(channelId);
+		if (!channel) return;
+		const before = (channel.getFullState().unconfirmedSpliceTxs ?? []).find(
+			(e) => Buffer.from(e.txid).reverse().toString('hex') === spliceTxid
+		)?.conflict;
+		const changed = channel.markAdoptedSpliceConflicted(spliceTxid, conflict);
+		this.channelManager.voidHeldSpliceBroadcasts(channelId);
+		// The full hold replaces the soft one (issue #2248), and a splice of
+		// ours still before our tx_signatures is forgotten: it would spend the
+		// dead output. One past them completes as a dead later entry.
+		this.dropSoftHold(channelId, spliceTxid);
+		if (channel.isSpliceBeforeOwnTxSignatures()) {
+			this.channelManager.abortSplice(
+				channelId,
+				'the channel funding can never confirm'
+			);
+		}
+		if (!changed) return;
+		this.persistChannel(channelId);
+		// A close of ours already on a dead splice's output can never confirm:
+		// the earlier funding's commitment replaces it when the gate allows.
+		this.redriveHeldSpliceClose(channelId);
+		if (before?.txid === conflict.txid) return;
+		this.reportAdoptedSpliceConflict(channelId, spliceTxid, conflict);
+	}
+
+	/**
+	 * A row FORCE_CLOSED by a commitment on a dead splice's output (issue
+	 * #2248), when its hold is recorded or read at a start: re-driven as a
+	 * close that can never confirm is (issues #357 and #764). The planner
+	 * takes our commitment on the earlier funding when the gate passes; a
+	 * refusal is logged by the re-drive, and nothing is published on the
+	 * dead output.
+	 */
+	private redriveHeldSpliceClose(channelId: Buffer): boolean {
+		const channel = this.channelManager.getChannel(channelId);
+		const state = channel?.getFullState();
+		if (
+			!channel ||
+			state?.state !== ChannelState.FORCE_CLOSED ||
+			!state.closeSpendsFundingTxid
+		) {
+			return false;
+		}
+		const spends = Buffer.from(state.closeSpendsFundingTxid)
+			.reverse()
+			.toString('hex');
+		if (!channel.heldSpliceTxids().includes(spends)) return false;
+		void this.redriveSpliceAdoptedClose(channelId);
+		return true;
+	}
+
+	/** The log line, the error and the event a newly held splice earns. */
+	private reportAdoptedSpliceConflict(
+		channelId: Buffer,
+		spliceTxid: string,
+		conflict: { txid: string; inputIndex: number; height: number }
+	): void {
+		const state = this.channelManager.getChannel(channelId)?.getFullState();
+		const index = (state?.unconfirmedSpliceTxs ?? []).findIndex(
+			(e) => Buffer.from(e.txid).reverse().toString('hex') === spliceTxid
+		);
+		const predecessor =
+			state && index >= 0 ? adoptedSplicePredecessor(state, index) : null;
+		const previousFundingTxid = predecessor
+			? Buffer.from(predecessor.txid).reverse().toString('hex')
+			: undefined;
+		this.emitStructuredLog('splice', 'adopted_conflict', {
+			channelId: channelId.toString('hex'),
+			spliceTxid,
+			conflictTxid: conflict.txid,
+			inputIndex: conflict.inputIndex,
+			height: conflict.height,
+			...(previousFundingTxid ? { previousFundingTxid } : {})
+		});
+		this.emit('node:error', {
+			code: 'SPLICE_FUNDING_CONFLICT',
+			channelId,
+			message:
+				`splice ${spliceTxid} was adopted but can never confirm: input ${conflict.inputIndex} was spent by ${conflict.txid} at height ${conflict.height}. ` +
+				'The node no longer rebroadcasts it and the channel signs no new commitments until the chain shows the splice. ' +
+				fundingConflictExitSentence(
+					previousFundingTxid,
+					this.channelManager.fundingConflictExit(channelId)?.exit ===
+						'earlier-funding-close'
+				),
+			timestamp: Date.now()
+		});
+		try {
+			this.emit('splice:funding-conflicted', {
+				channelId,
+				spliceTxid,
+				conflictTxid: conflict.txid,
+				inputIndex: conflict.inputIndex,
+				height: conflict.height,
+				...(previousFundingTxid ? { previousFundingTxid } : {})
+			});
+		} catch (err) {
+			this.emitStructuredLog('splice', 'conflict_observer_failed', {
+				channelId: channelId.toString('hex'),
+				error: err instanceof Error ? err.message : String(err)
+			});
+		}
+	}
+
+	/**
+	 * The held splices whose per-block read is in flight (issue #2248),
+	 * `${channelIdHex}:${spliceTxid}`: one read at a time per splice.
+	 */
+	private _heldSpliceReads: Set<string> = new Set();
+
+	/**
+	 * The holds whose offer refusal has been raised as BROADCAST_FAILED (issue
+	 * #2248), `${channelIdHex}:${spliceTxid}:${conflictTxid}:${recordedAt}`:
+	 * once per hold and conflict, the later refusals logged only.
+	 */
+	private _heldOfferRefusalsRaised: Set<string> = new Set();
+
+	/**
+	 * Read every held splice's competing spend again (issue #2248), once per
+	 * block. Only the chain showing the splice lifts the hold; a confirmed
+	 * spender, at any depth, keeps it and the record follows it; a read that
+	 * finds neither offers the splice once.
+	 */
+	private rereadHeldAdoptedSplices(): void {
+		const watcher = this.chainWatcher;
+		if (!watcher) return;
+		for (const channel of this.channelManager.listChannels()) {
+			const state = channel.getFullState();
+			const entries = state.unconfirmedSpliceTxs ?? [];
+			if (!entries.some((e) => e.conflict)) continue;
+			const channelId = state.channelId || state.temporaryChannelId;
+			entries.forEach((entry, index) => {
+				const conflict = entry.conflict;
+				if (!conflict) return;
+				const spliceTxid = Buffer.from(entry.txid).reverse().toString('hex');
+				const key = `${channelId.toString('hex')}:${spliceTxid}`;
+				if (this._heldSpliceReads.has(key)) return;
+				this._heldSpliceReads.add(key);
+				const predecessor = adoptedSplicePredecessor(state, index);
+				watcher
+					.readSpliceInputConflict(
+						entry.txHex,
+						conflict.txid,
+						predecessor?.inputIndex ?? null,
+						conflict.inputIndex
+					)
+					.then((read) => this.applyHeldSpliceRead(channelId, spliceTxid, read))
+					.catch((err) => {
+						this.emitStructuredLog('splice', 'adopted_conflict_read_failed', {
+							channelId: channelId.toString('hex'),
+							spliceTxid,
+							error: err instanceof Error ? err.message : String(err)
+						});
+					})
+					.finally(() => this._heldSpliceReads.delete(key));
+			});
+		}
+	}
+
+	/** What one read of a held splice does (issue #2248). */
+	private applyHeldSpliceRead(
+		channelId: Buffer,
+		spliceTxid: string,
+		read: SpliceConflictRead
+	): void {
+		if (this._destroyed) return;
+		const channel = this.channelManager.getChannel(channelId);
+		const entry = (channel?.getFullState().unconfirmedSpliceTxs ?? []).find(
+			(e) => Buffer.from(e.txid).reverse().toString('hex') === spliceTxid
+		);
+		// Lifted, or confirmed and gone, while the read ran.
+		if (!entry?.conflict) return;
+		switch (read.state) {
+			case 'splice-confirmed':
+			case 'splice-seen':
+				this.liftAdoptedSpliceConflict(channelId, spliceTxid, read.state);
+				return;
+			case 'deep':
+			case 'shallow':
+				this.holdAdoptedSplice(channelId, spliceTxid, {
+					txid: read.conflictTxid,
+					inputIndex: read.inputIndex,
+					height: read.height
+				});
+				return;
+			case 'mempool':
+				return;
+			case 'absent':
+				this.offerHeldSplice(channelId, spliceTxid, entry.txHex);
+				return;
+		}
+	}
+
+	/**
+	 * Lift a held splice (issue #2248): the chain shows it after all. Its
+	 * inputs are watched afresh, so the watches' latch is reset and a
+	 * competing spend confirmed again reports again; the retries resume with
+	 * the next block.
+	 */
+	private liftAdoptedSpliceConflict(
+		channelId: Buffer,
+		spliceTxid: string,
+		reason: string
+	): void {
+		const channel = this.channelManager.getChannel(channelId);
+		if (!channel) return;
+		const conflictTxid = (
+			channel.getFullState().unconfirmedSpliceTxs ?? []
+		).find((e) => Buffer.from(e.txid).reverse().toString('hex') === spliceTxid)
+			?.conflict?.txid;
+		const deadBefore = channel.heldSpliceTxids();
+		if (!conflictTxid || !channel.clearAdoptedSpliceConflict(spliceTxid)) {
+			return;
+		}
+		this.persistChannel(channelId);
+		this.reportAdoptedSpliceConflictCleared(
+			channelId,
+			spliceTxid,
+			conflictTxid,
+			reason
+		);
+		this.chainWatcher?.unwatchSpliceInputs(channelId, spliceTxid);
+		this.armAdoptedSpliceInputWatches(channelId, channel.getFullState());
+		this.rearmLiftedSpliceClose(channelId, deadBefore);
+		// What the reestablish under the hold skipped goes now, on a live
+		// connection, not at the next reconnect.
+		this.channelManager.resumeAfterFundingConflictLift(channelId);
+	}
+
+	/**
+	 * A close of ours on a dead splice's output goes out again once the hold
+	 * lifts (issue #2248): the hold voided its commitment and anchor child
+	 * and ended their CPFP (voidHeldSpliceBroadcasts), and nothing else
+	 * offers them again before a restart. `deadBefore` is heldSpliceTxids
+	 * before the lift.
+	 */
+	private rearmLiftedSpliceClose(
+		channelId: Buffer,
+		deadBefore: string[]
+	): void {
+		const channel = this.channelManager.getChannel(channelId);
+		const state = channel?.getFullState();
+		if (
+			!channel ||
+			state?.state !== ChannelState.FORCE_CLOSED ||
+			!state.closeSpendsFundingTxid
+		) {
+			return;
+		}
+		const spends = Buffer.from(state.closeSpendsFundingTxid)
+			.reverse()
+			.toString('hex');
+		if (!deadBefore.includes(spends)) return;
+		if (channel.heldSpliceTxids().includes(spends)) return;
+		this.channelManager.rearmCommitmentCpfp(
+			channelId,
+			this.resolveForceCloseFeeRatePerVbyte(),
+			this.resolveNoDeadlineFeeRatePerVbyte()
+		);
+	}
+
+	/** The log line and event of a lifted hold (issue #2248). */
+	private reportAdoptedSpliceConflictCleared(
+		channelId: Buffer,
+		spliceTxid: string,
+		conflictTxid: string,
+		reason: string
+	): void {
+		this.emitStructuredLog('splice', 'adopted_conflict_cleared', {
+			channelId: channelId.toString('hex'),
+			spliceTxid,
+			conflictTxid,
+			reason
+		});
+		try {
+			this.emit('splice:funding-conflict-cleared', {
+				channelId,
+				spliceTxid,
+				conflictTxid
+			});
+		} catch (err) {
+			this.emitStructuredLog('splice', 'conflict_observer_failed', {
+				channelId: channelId.toString('hex'),
+				error: err instanceof Error ? err.message : String(err)
+			});
+		}
+	}
+
+	/**
+	 * Offer a held splice to the network once (issue #2248), on a block
+	 * whose read finds neither the competing spend nor the splice: through
+	 * the authorization this process already holds for its bytes, or a fresh
+	 * one for it alone. No pledge is renewed and the watcher queues nothing:
+	 * a refusal is re-given up (the broadcast:failure listener). Accepted, it
+	 * shows as splice-seen on the next read, which lifts the hold.
+	 */
+	private offerHeldSplice(
+		channelId: Buffer,
+		spliceTxid: string,
+		txHex: string
+	): void {
+		const authorized = this.authorizedSpliceBroadcasts.has(txHex);
+		this.emitStructuredLog('splice', 'adopted_conflict_offered', {
+			channelId: channelId.toString('hex'),
+			spliceTxid,
+			authorized
+		});
+		if (authorized && this._chainBackend) {
+			this._chainBackend.broadcastTransaction(txHex).catch((err) => {
+				this.emitStructuredLog('splice', 'adopted_conflict_offer_refused', {
+					channelId: channelId.toString('hex'),
+					spliceTxid,
+					error: (err as Error)?.message ?? String(err)
+				});
+			});
+			return;
+		}
+		this.channelManager.offerHeldSplice(channelId, spliceTxid);
+	}
+
+	/**
+	 * The soft holds (issue #2248), by `${channelIdHex}:${spliceTxid}`:
+	 * adopted splices whose competing spend is confirmed below
+	 * SPLICE_CONFLICT_DEPTH. In memory only: raised by the watcher's
+	 * splice:input-conflict-seen, lifted by any read that does not show the
+	 * conflict confirmed, replaced by the full hold at its depth. The channel
+	 * then refuses new HTLCs both ways and nothing else.
+	 */
+	private _softHeldSplices: Map<
+		string,
+		{
+			channelId: Buffer;
+			spliceTxid: string;
+			conflict: {
+				txid: string;
+				inputIndex: number;
+				height: number;
+				depth: number;
+			};
+		}
+	> = new Map();
+
+	/** The soft holds whose per-block read is in flight (issue #2248). */
+	private _softHeldReads: Set<string> = new Set();
+
+	/**
+	 * Raise or deepen the soft hold of an adopted splice (issue #2248), from
+	 * the node's own chain read: only for an input the entry's watch names,
+	 * and not under a full hold already standing on it or an earlier entry.
+	 */
+	private softHoldAdoptedSplice(
+		channelId: Buffer,
+		spliceTxid: string,
+		conflict: {
+			txid: string;
+			inputIndex: number;
+			height: number;
+			depth: number;
+		}
+	): void {
+		const channel = this.channelManager.getChannel(channelId);
+		if (!channel) return;
+		const state = channel.getFullState();
+		const index = (state.unconfirmedSpliceTxs ?? []).findIndex(
+			(e) => Buffer.from(e.txid).reverse().toString('hex') === spliceTxid
+		);
+		if (index < 0) return;
+		const { inputs } = adoptedSpliceWatchedInputs(state, index);
+		if (!inputs.some((i) => i.inputIndex === conflict.inputIndex)) return;
+		const held = heldSpliceEntry(state);
+		if (held && held.index <= index) {
+			this.dropSoftHold(channelId, spliceTxid);
+			return;
+		}
+		const key = `${channelId.toString('hex')}:${spliceTxid}`;
+		const before = this._softHeldSplices.get(key)?.conflict;
+		this._softHeldSplices.set(key, {
+			channelId: Buffer.from(channelId),
+			spliceTxid,
+			conflict: { ...conflict }
+		});
+		this.applySoftHold(channelId);
+		if (before?.txid === conflict.txid && before.depth === conflict.depth) {
+			return;
+		}
+		this.emitStructuredLog('splice', 'adopted_conflict_soft', {
+			channelId: channelId.toString('hex'),
+			spliceTxid,
+			conflictTxid: conflict.txid,
+			inputIndex: conflict.inputIndex,
+			height: conflict.height,
+			depth: conflict.depth
+		});
+	}
+
+	/**
+	 * Hand the channel the soft hold standing on its earliest soft-held
+	 * entry, or none (issue #2248).
+	 */
+	private applySoftHold(channelId: Buffer): void {
+		const channel = this.channelManager.getChannel(channelId);
+		if (!channel) return;
+		const idHex = channelId.toString('hex');
+		for (const entry of channel.getFullState().unconfirmedSpliceTxs ?? []) {
+			const spliceTxid = Buffer.from(entry.txid).reverse().toString('hex');
+			const soft = this._softHeldSplices.get(`${idHex}:${spliceTxid}`);
+			if (soft) {
+				channel.setFundingConflictSeen({
+					spliceTxid,
+					depth: soft.conflict.depth
+				});
+				return;
+			}
+		}
+		channel.setFundingConflictSeen(null);
+	}
+
+	/** Forget a soft hold, the watches left as they are (issue #2248). */
+	private dropSoftHold(channelId: Buffer, spliceTxid: string): boolean {
+		const dropped = this._softHeldSplices.delete(
+			`${channelId.toString('hex')}:${spliceTxid}`
+		);
+		if (dropped) this.applySoftHold(channelId);
+		return dropped;
+	}
+
+	/**
+	 * Lift a soft hold on a read that does not show the conflict confirmed
+	 * (issue #2248). The entry's input watches are armed afresh, resetting
+	 * their latch, so a conflict confirmed again reports again.
+	 */
+	private liftSoftHold(
+		channelId: Buffer,
+		spliceTxid: string,
+		reason: string
+	): void {
+		if (!this.dropSoftHold(channelId, spliceTxid)) return;
+		this.emitStructuredLog('splice', 'adopted_conflict_soft_cleared', {
+			channelId: channelId.toString('hex'),
+			spliceTxid,
+			reason
+		});
+		const channel = this.channelManager.getChannel(channelId);
+		if (!channel) return;
+		this.chainWatcher?.unwatchSpliceInputs(channelId, spliceTxid);
+		this.armAdoptedSpliceInputWatches(channelId, channel.getFullState());
+	}
+
+	/**
+	 * Read every soft-held splice's competing spend again (issue #2248),
+	 * once per block: a confirmed spender keeps the hold at its depth, any
+	 * other answer lifts it, a failed read keeps it.
+	 */
+	private rereadSoftHeldSplices(): void {
+		const watcher = this.chainWatcher;
+		if (!watcher) return;
+		for (const [key, soft] of this._softHeldSplices) {
+			if (this._softHeldReads.has(key)) continue;
+			const state = this.channelManager
+				.getChannel(soft.channelId)
+				?.getFullState();
+			const entries = state?.unconfirmedSpliceTxs ?? [];
+			const index = entries.findIndex(
+				(e) => Buffer.from(e.txid).reverse().toString('hex') === soft.spliceTxid
+			);
+			// Confirmed and gone, or the channel with it.
+			if (!state || index < 0) {
+				this.dropSoftHold(soft.channelId, soft.spliceTxid);
+				continue;
+			}
+			this._softHeldReads.add(key);
+			const predecessor = adoptedSplicePredecessor(state, index);
+			watcher
+				.readSpliceInputConflict(
+					entries[index].txHex,
+					soft.conflict.txid,
+					predecessor?.inputIndex ?? null,
+					soft.conflict.inputIndex
+				)
+				.then((read) => {
+					if (this._destroyed) return;
+					if (!this._softHeldSplices.has(key)) return;
+					if (read.state === 'deep' || read.state === 'shallow') {
+						this.softHoldAdoptedSplice(soft.channelId, soft.spliceTxid, {
+							txid: read.conflictTxid,
+							inputIndex: read.inputIndex,
+							height: read.height,
+							depth: read.depth
+						});
+						return;
+					}
+					this.liftSoftHold(soft.channelId, soft.spliceTxid, read.state);
+				})
+				.catch((err) => {
+					this.emitStructuredLog('splice', 'adopted_conflict_read_failed', {
+						channelId: soft.channelId.toString('hex'),
+						spliceTxid: soft.spliceTxid,
+						error: err instanceof Error ? err.message : String(err)
+					});
+				})
+				.finally(() => this._softHeldReads.delete(key));
 		}
 	}
 
@@ -28916,6 +45149,21 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		subtype: number;
 		payload: Buffer;
 	}): void {
+		// A final channel has no legacy Channel, so the legacy handlers would
+		// drop its frames: the manager's conversion exchange takes them raw
+		// (#2151 Step 6b, section 3), and a legacy channel's are untouched.
+		if (
+			(msg.subtype === BeignetCustomSubtype.SPLICE_CONFLICT ||
+				msg.subtype === BeignetCustomSubtype.SPLICE_CONFLICT_ACK) &&
+			!this.channelManager.getChannel(msg.payload.subarray(0, 32))
+		) {
+			this.channelManager.handleAssetOpenFrame(
+				msg.peerPubkey,
+				msg.subtype,
+				msg.payload
+			);
+			return;
+		}
 		if (msg.subtype === BeignetCustomSubtype.SPLICE_CONFLICT) {
 			const req = decodeSpliceConflict(msg.payload);
 			this.handleSpliceConflict(msg.peerPubkey, req).catch((err) => {
@@ -29835,6 +46083,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		return {
 			currentHeight: () => this.currentBlockHeight,
 			getTransaction: (txid) => backend.getTransaction(txid),
+			watchScriptHash: backend.watchScriptHash?.bind(backend),
 			getScriptHashHistory: (scriptHash) =>
 				backend.getScriptHashHistory(scriptHash),
 			listUnspent: backend.listUnspent
@@ -29912,7 +46161,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	): void {
 		if (!this.swapLedger) return;
 		const chainSource = config.chainSource;
+		// The backend can be attached after the provider is constructed.
+		const watch = (): ISwapChainSource['watchScriptHash'] =>
+			this._chainBackend?.watchScriptHash?.bind(this._chainBackend);
 		const resolverSource: ISwapChainSource = chainSource ?? {
+			get watchScriptHash(): ISwapChainSource['watchScriptHash'] {
+				return watch();
+			},
 			currentHeight: () => this.currentBlockHeight,
 			getTransaction: (txid) => this.swapChain().getTransaction(txid),
 			getScriptHashHistory: (scriptHash) =>
@@ -29988,7 +46243,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						description: options.description
 					}).bolt11
 				}),
-				heldSnapshot: (paymentHash) => this.getHeldInvoiceSnapshot(paymentHash),
+				heldSnapshot: (paymentHash) => this.swapHeldSnapshot(paymentHash),
 				hashInUse: (paymentHash) => this.paymentHashInUse(paymentHash),
 				settleHeld: (paymentHash, preimage) =>
 					this.settleHeldHtlc(paymentHash, preimage),
@@ -30117,16 +46372,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					};
 				},
 				hashInUse: (paymentHash) => this.paymentHashInUse(paymentHash),
-				spendableOutboundMsat: () =>
-					this.channelManager
-						.listChannels()
-						.filter((ch) => ch.acceptsNewHtlcs())
-						.reduce((sum, ch) => sum + ch.getSpendableOutboundMsat(), 0n),
+				spendableOutboundMsat: () => this.swapSpendableOutboundMsat(),
 				ownNodeId: Buffer.from(this.getNodeId(), 'hex'),
-				hasUsableChannelWith: (nodeId) =>
-					this.channelManager
-						.getChannelsByPeer(nodeId.toString('hex'))
-						.some((ch) => ch.acceptsNewHtlcs()),
+				hasUsableChannelWith: (nodeId) => this.swapHasUsableChannelWith(nodeId),
 				broadcast,
 				estimateFee,
 				currentHeight: () => this.currentBlockHeight,
@@ -30165,6 +46413,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private usableChannelWith(peerHex: string): Buffer | null {
 		for (const channel of this.listChannels()) {
 			if (channel.peerPubkey !== peerHex) continue;
+			// An asset channel is not spliced and carries no bitcoin payment.
+			if (channel.auxiliary) continue;
 			if (channel.state !== ChannelState.NORMAL) continue;
 			return channel.channelId;
 		}
@@ -30182,6 +46432,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private liveChannelWith(peerHex: string): Buffer | null {
 		for (const channel of this.listChannels()) {
 			if (channel.peerPubkey !== peerHex) continue;
+			// An asset channel receives no bitcoin payment: a wallet that has
+			// only that one with its LSP still needs a channel of its own.
+			if (channel.auxiliary) continue;
 			if (
 				channel.state !== ChannelState.NORMAL &&
 				channel.state !== ChannelState.SPLICING
@@ -30389,6 +46642,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * ChannelManager exactly once before calling it.
 	 */
 	private runPerBlockWork(blockHeight: number): void {
+		// #2187 Step 6a (section 7): the chain's tip is known from here on.
+		this.chainTipSeen = true;
+		// Issue #2098, step 6: the deadlines of the forwards' outgoing
+		// timeouts, for the monitors' next look at the chain, and the fee
+		// coins of a node that forwards, prepared ahead (it yields to any
+		// spend the monitors just asked coins for).
+		this.pushForwardTimeoutDeadlines();
+		this.prepareFixedOutputFeeCoins(blockHeight);
 		// Witness retention (section 9.6.6): mailboxes past retention_until go.
 		this.fforWitness?.onBlock(blockHeight);
 		// Issuer retirement (section 9.7.7): issue_until reached.
@@ -30413,6 +46674,12 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// or a mempool eviction never orphans a signed funding.
 		this.retryPendingFundingBroadcasts();
 		this.retryPendingSpliceBroadcasts();
+		// A held adopted splice is read again every block (issue #2248): only
+		// the chain showing it lifts the hold.
+		this.rereadHeldAdoptedSplices();
+		// And a soft-held one: any read not showing the conflict confirmed
+		// lifts it.
+		this.rereadSoftHeldSplices();
 		// A splice conflict the peer has not yet agreed is re-asked every
 		// block (issue #760): the peer may simply have been behind the chain.
 		this.resendSpliceConflicts();
@@ -30424,9 +46691,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		this.checkGossipFunding();
 		// Re-CPFP any stuck anchor force-close commitment at the current live feerate
 		// so a fee spike after the original broadcast cannot pin the package (M1).
+		// A package with no HTLC on its commitment re-bids the live rate itself.
 		this.channelManager.reCpfpStuckCommitments(
 			blockHeight,
-			this.resolveForceCloseFeeRatePerVbyte()
+			this.resolveForceCloseFeeRatePerVbyte(),
+			this.resolveNoDeadlineFeeRatePerVbyte()
 		);
 		// JIT holds are revoked BEFORE the generic expiring-HTLC scan below: a
 		// held part has no outgoing leg yet, so that scan would refund it
@@ -30435,6 +46704,29 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// and retries failing the parts held across a restart.
 		this.jitReceiveManager?.scanExpiringHolds();
 		this.jitReceiveManager?.sweep();
+		// Asset channels: what a provider refusal left owed is taken up
+		// before the expiry scan judges the same HTLCs, and so is a decision
+		// to settle a part of a committed asset set did not get (issue #2098,
+		// step 8).
+		this.retryAuxiliaryOwed();
+		this.writeOwedAssetSetDecisions();
+		// #2187 Step 4b, section 7 with v1.1 MUST-2: decided fulfils, then
+		// the channels still waiting for their first dispatch after a start.
+		this.fulfillSettledProfileHtlcs(blockHeight);
+		for (const hex of [...this.profileAwaitingRestore])
+			this.dispatchRestoredProfileHtlcs(Buffer.from(hex, 'hex'));
+		this.endProfilePartsNeverSent();
+		this.reportProfilePartsNeverSent();
+		// #2187 Step 5a (section 8): the forward rows' ends owed the host.
+		this.tellForwardLegEnds();
+		this.channelManager.checkFinalHtlcDeadlines(
+			blockHeight,
+			Math.max(INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER, this.htlcSafetyMargin),
+			LightningNode.OFFERED_HTLC_FORCE_CLOSE_GRACE_BLOCKS,
+			(id, htlcId, hash): Buffer | undefined =>
+				this.owedFinalPreimage(id, htlcId, hash),
+			(id, htlcId, hash): boolean => this.profileExitDue(id, htlcId, hash)
+		);
 		this.scanExpiringHtlcs(blockHeight);
 		// Invariant keeper for HTLC dispatches parked during quiescence: the
 		// terminal quiescence exits (disconnect, errored, force close) emit no
@@ -30449,6 +46741,11 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// timeout scans below so an owed settle consumes its linkage before
 		// scanForwardTimeouts judges the same HTLC. Refusals are
 		// pure-predicate cheap, so re-running per block costs nothing.
+		// A final link a failed delete left at its channel's next id goes
+		// first (#2187 Step 1, MUST 3).
+		this.dropUnofferedFinalLinks();
+		// #2187 Step 5a (section 2): then the rows with no link are ended.
+		this.closeAssetForwardRows(false);
 		const owedInbound = new Set<string>();
 		for (const forward of this.forwardedHtlcs.values()) {
 			owedInbound.add(forward.inChannelId.toString('hex'));
@@ -30456,6 +46753,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		for (const inChannelIdHex of owedInbound) {
 			this.settleForwardsOwedUpstream(Buffer.from(inChannelIdHex, 'hex'));
 		}
+		// Issue #2098, step 5: the link of a forward with an asset leg whose
+		// incoming leg ended on the chain for good has nothing left to drive.
+		this.dropLinksEndedOnChain();
 		this.scanExpiringOfferedHtlcs(blockHeight);
 		// The swap provider looks before the held sweeper: a claim seen this
 		// block settles its hold before the sweeper could judge it (#737).
@@ -30529,13 +46829,15 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
-	 * Resolve a conservative sat/vB feerate for a force-close package — the commitment
-	 * CPFP child and the time-sensitive second-level HTLC txs, which must confirm
-	 * before an HTLC's cltv_expiry. Uses the freshest live fee sample (kept warm in
-	 * handleNewBlock / the monitor-restore loop) with an urgency multiplier, and falls
-	 * back to the historical default ONLY when we have no fee data at all — so a node
-	 * with a fee estimator never force-closes at a fee a routine mempool spike would
-	 * strand (H2), while nodes without one behave exactly as before.
+	 * Resolve a conservative sat/vB feerate for a force-close package with an HTLC
+	 * on its commitment: the commitment CPFP child and the time-sensitive
+	 * second-level HTLC txs, which must confirm before an HTLC's cltv_expiry. Uses
+	 * the freshest live fee sample (kept warm in handleNewBlock / the
+	 * monitor-restore loop) with an urgency multiplier, never bids below the
+	 * historical default, and falls back to it when we have no fee data at all. So
+	 * a node with a fee estimator never force-closes at a fee a routine mempool
+	 * spike would strand (H2), while nodes without one behave exactly as before. A
+	 * package with no HTLC on its commitment bids resolveNoDeadlineFeeRatePerVbyte.
 	 */
 	resolveForceCloseFeeRatePerVbyte(): number {
 		const live = this.feeAdvisor.getCurrentRate();
@@ -30544,6 +46846,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			Math.ceil(live * FORCE_CLOSE_FEE_MULTIPLIER),
 			FORCE_CLOSE_DEFAULT_SAT_PER_VBYTE
 		);
+	}
+
+	/**
+	 * Resolve the sat/vB feerate for a force-close package with no HTLC on its
+	 * commitment. Nothing in it has to confirm by a deadline: our to_local output
+	 * waits out its delay from whenever the commitment confirms, and the other
+	 * outputs are the peer's. So it bids the freshest live fee sample as it is,
+	 * with no urgency multiplier and no floor, and falls back to the historical
+	 * default only when we have no fee data at all.
+	 */
+	private resolveNoDeadlineFeeRatePerVbyte(): number {
+		const live = this.feeAdvisor.getCurrentRate();
+		if (live <= 0) return FORCE_CLOSE_DEFAULT_SAT_PER_VBYTE;
+		return Math.ceil(live);
 	}
 
 	/**
@@ -30735,6 +47051,29 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
+	 * Whether this node holds its own evidence that a channel's funding
+	 * transaction is out of this process: its watcher saw the transaction
+	 * confirmed, or, for a funding this node broadcasts itself, the backend
+	 * took it (or already knew it) at least once in this run. A funding that
+	 * only exists, signed or not, answers false, and so does one the peer or
+	 * the host publishes until it is confirmed. The broadcast half is known
+	 * to the running process alone: after a restart it answers false until
+	 * the retained transaction has been handed over again, which the node
+	 * does when it starts and on every block. False for a channel this node
+	 * does not hold.
+	 */
+	isFundingBroadcastOrConfirmed(channelId: Buffer): boolean {
+		const channel = this.channelManager.getChannel(channelId);
+		if (!channel)
+			return (
+				this.channelManager.assetOpeningCollateral(channelId)?.funded ?? false
+			);
+		const state = channel.getFullState();
+		if (!state.fundingTxid) return false;
+		return this.fundingKnownOnChain(channel, state);
+	}
+
+	/**
 	 * The other shared guard every AUTOMATIC force-close path runs before
 	 * broadcasting a commitment (issue #469): this channel was restored from a
 	 * Recovery Capsule and no `channel_reestablish` has confirmed it against
@@ -30773,6 +47112,47 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			context,
 			hold: recencyHoldOrigin(state)
 		});
+		return true;
+	}
+
+	/**
+	 * The HTLC deadline backstops' arm for a channel held on an adopted
+	 * zero-conf splice that can never confirm (issue #2248). When the gate
+	 * proves our commitment on the earlier funding safe, the backstop closes
+	 * as on any channel and the close publishes it there. Otherwise every
+	 * commitment the channel can build spends the dead output, so the close
+	 * is not tried, and the deadline is announced through
+	 * HTLC_DEADLINE_HELD, kind funding-conflict, with the hold's exit
+	 * sentence.
+	 */
+	private skipAutoCloseFundingConflict(
+		state: IChannelState,
+		channelId: Buffer,
+		htlcKey: string,
+		htlc: IHtlcEntry,
+		context: string,
+		blockHeight: number
+	): boolean {
+		if (!heldSpliceEntry(state)) return false;
+		if (
+			this.channelManager.fundingConflictExit(channelId)?.exit ===
+			'earlier-funding-close'
+		) {
+			return false;
+		}
+		this.emitStructuredLog('channel', 'close_skipped_funding_conflict', {
+			channelId: channelId.toString('hex'),
+			context
+		});
+		this.emitHeldHtlcDeadline(
+			state,
+			channelId,
+			htlcKey,
+			htlc,
+			context,
+			blockHeight,
+			'funding-conflict'
+		);
 		return true;
 	}
 
@@ -30816,7 +47196,8 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		htlcKey: string,
 		htlc: IHtlcEntry,
 		context: string,
-		blockHeight: number
+		blockHeight: number,
+		kind?: 'funding-conflict'
 	): void {
 		const channelIdHex = channelId.toString('hex');
 		const noticeKey = `${channelIdHex}:${htlcKey}:${context}`;
@@ -30833,6 +47214,36 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			if (Math.abs(blockHeight - height) > interval * 4) {
 				this.heldHtlcDeadlineNotices.delete(key);
 			}
+		}
+		// An adopted zero-conf splice that can never confirm (issue #2248):
+		// no commitment of the channel can be mined, and no acknowledgement
+		// changes that, so the exit named is the hold's own.
+		const conflictReason =
+			kind === 'funding-conflict' ? fundingConflictReason(state) : null;
+		if (conflictReason) {
+			const held = heldSpliceEntry(state);
+			const predecessor = held
+				? adoptedSplicePredecessor(state, held.index)
+				: null;
+			this.emit('node:error', {
+				code: 'HTLC_DEADLINE_HELD',
+				channelId,
+				message:
+					`channel ${channelIdHex} HTLC ${htlc.id} (payment hash ` +
+					`${htlc.paymentHash.toString('hex')}) expires at height ` +
+					`${htlc.cltvExpiry} and the chain is at ${blockHeight}, but the ` +
+					`${context} backstop is held: ${conflictReason}, so this node ` +
+					`will not broadcast a commitment for it (funding-conflict ` +
+					`hold). The HTLC's value is lost if nothing resolves it before ` +
+					`the deadline. ` +
+					fundingConflictExitSentence(
+						predecessor
+							? Buffer.from(predecessor.txid).reverse().toString('hex')
+							: undefined
+					),
+				timestamp: Date.now()
+			});
+			return;
 		}
 		const hold = recencyHoldOrigin(state) ?? 'reestablish';
 		const origin =
@@ -30998,6 +47409,406 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	}
 
 	/**
+	 * Asset channels: one error for each HTLC this node decided to settle
+	 * whose expiry passes with no claim of the node in a block (issue
+	 * #2093 step 10). From that height the payer can take the output back,
+	 * and the host should know now, not when a spend is 100 blocks deep.
+	 * The claim is still tried after it: this is not yet the loss.
+	 */
+	private noteAssetClaimsPastExpiry(): void {
+		for (const late of this.channelManager.takeAuxiliaryClaimsPastExpiry()) {
+			this.emit('node:error', {
+				code: 'ASSET_HTLC_CLAIM_UNCONFIRMED_AT_EXPIRY',
+				channelId: late.channelId,
+				message: `HTLC ${
+					late.htlcId
+				} of asset channel ${late.channelId.toString(
+					'hex'
+				)}, which this node decided to settle, passed its expiry ${
+					late.cltvExpiry
+				} with no claim of this node in a block: the payer can take its output back from here on`,
+				timestamp: Date.now()
+			});
+		}
+	}
+
+	/**
+	 * Asset channels: the record of a payment this node counted as
+	 * received follows the chain (issue #2093 step 10). The node fulfilled
+	 * the HTLC in the channel, so the record is COMPLETED, and the payer
+	 * then took the output back on the chain: the units were not received.
+	 * The record goes FAILED and payment:failed says so; the host is told
+	 * of the HTLC itself through onHtlcResolved, failed with
+	 * preimageRevealed. Read from the chain monitor on every block, so a
+	 * restart loses none.
+	 */
+	private failAssetReceiptsLostOnChain(): void {
+		for (const lost of this.channelManager.auxiliaryClaimsLost()) {
+			const hashHex = lost.paymentHash.toString('hex');
+			const payment = this.payments.get(hashHex);
+			if (
+				!payment ||
+				payment.direction !== PaymentDirection.INCOMING ||
+				payment.status !== PaymentStatus.COMPLETED ||
+				!payment.settledHtlcs?.includes(
+					`${lost.channelId.toString('hex')}:${lost.htlcId}`
+				)
+			) {
+				continue;
+			}
+			// Issue #2098, step 8: the parts of a committed asset set end one by
+			// one. A part lost leaves the record's parts and what it counts as
+			// received, in one write, so it is counted once; the record stays
+			// COMPLETED while any of its parts was received, and turns FAILED
+			// only when every part was lost.
+			const key = `${lost.channelId.toString('hex')}:${lost.htlcId}`;
+			const setParts = this.committedSetParts(payment);
+			if (setParts) {
+				const lostValue = setParts[key];
+				if (lostValue === undefined) continue;
+				delete setParts[key];
+				const left = Object.values(setParts).reduce(
+					(sum, value) => sum + BigInt(value),
+					0n
+				);
+				payment.metadata = {
+					...payment.metadata,
+					_auxiliaryReceivedParts: JSON.stringify(setParts)
+				};
+				if (left === payment.amountMsat) delete payment.receivedMsat;
+				else payment.receivedMsat = left;
+				const none = Object.keys(setParts).length === 0;
+				if (none) payment.status = PaymentStatus.FAILED;
+				this.safeStorage(
+					() => this.persistPayment(lost.paymentHash),
+					'persistPayment'
+				);
+				this.emitStructuredLog('htlc', 'asset_htlc_claim_lost', {
+					paymentHash: hashHex,
+					channelId: lost.channelId.toString('hex'),
+					htlcId: lost.htlcId.toString(),
+					lostMsat: lostValue,
+					partsLeft: String(Object.keys(setParts).length)
+				});
+				this.emit('node:error', {
+					code: 'ASSET_HTLC_CLAIM_LOST',
+					channelId: lost.channelId,
+					message: `HTLC ${
+						lost.htlcId
+					} of asset channel ${lost.channelId.toString(
+						'hex'
+					)}, a part of the asset set of payment ${hashHex} that this node settled, was taken back by the payer on the chain: ${lostValue} msat of it were not received`,
+					timestamp: Date.now()
+				});
+				if (none) this.emit('payment:failed', payment);
+				continue;
+			}
+			payment.status = PaymentStatus.FAILED;
+			this.safeStorage(
+				() => this.persistPayment(lost.paymentHash),
+				'persistPayment'
+			);
+			this.emitStructuredLog('htlc', 'asset_htlc_claim_lost', {
+				paymentHash: hashHex,
+				channelId: lost.channelId.toString('hex'),
+				htlcId: lost.htlcId.toString()
+			});
+			this.emit('payment:failed', payment);
+		}
+	}
+
+	/**
+	 * Asset channels: an HTLC this node offered for a payment of its own
+	 * that is on no output of the commitment that confirmed has failed once
+	 * that commitment is there for good (issue #2093 step 10). No output
+	 * resolves for it, so nothing else would end the record of the payment
+	 * before every other output of the channel is swept, which can wait on
+	 * a fee coin for as long as the wallet has none. Read from the chain
+	 * monitor on every block, so a restart loses none.
+	 */
+	private failAssetPaymentsEndedOnChain(): void {
+		for (const [key, hashHex] of [...this.htlcPaymentMap]) {
+			const payment = this.payments.get(hashHex);
+			// Issue #2098, step 9: a part of an asset payment sent in parts is
+			// ended on its own, also once the payment completed.
+			const part = payment !== undefined && this.isAssetPartOf(payment, key);
+			if (
+				!payment ||
+				payment.direction !== PaymentDirection.OUTGOING ||
+				(!part &&
+					(payment.status !== PaymentStatus.PENDING ||
+						this.preimages.has(hashHex)))
+			) {
+				continue;
+			}
+			const [channelIdHex, rest] = key.split(':offered-');
+			if (!channelIdHex || rest === undefined) continue;
+			const channelId = Buffer.from(channelIdHex, 'hex');
+			if (!this.channelManager.auxiliaryChannelOnChain(channelId)) continue;
+			let htlcId: bigint;
+			try {
+				htlcId = BigInt(rest);
+			} catch {
+				continue;
+			}
+			// An HTLC with an output is ended by the spend of that output
+			// (handleOnChainOutputResolved).
+			if (
+				this.channelManager
+					.getMonitor(channelId)
+					?.getTrackedOutputs()
+					.some(
+						(o) =>
+							o.outputType === OutputType.OFFERED_HTLC && o.htlcId === htlcId
+					) ||
+				this.channelManager.auxiliaryHtlcChainEnding(
+					channelId,
+					HtlcDirection.OFFERED,
+					htlcId
+				) !== 'failed'
+			) {
+				continue;
+			}
+			const paymentHash = Buffer.from(hashHex, 'hex');
+			if (part) {
+				// Told once, by the mark; the payment fails only when nothing of
+				// it is out, and never once it has completed.
+				if (this.endAssetPartOnChain(paymentHash, channelId, htlcId)) {
+					this.emitHtlcResolved(
+						paymentHash,
+						channelId,
+						htlcId,
+						'onchain-resolved'
+					);
+				}
+				if (
+					payment.status === PaymentStatus.PENDING &&
+					!this.preimages.has(hashHex)
+				) {
+					this.failPaymentUnlessInFlight(
+						paymentHash,
+						'HTLC was not in the commitment that confirmed'
+					);
+				}
+				continue;
+			}
+			if (
+				this.failPaymentUnlessInFlight(
+					paymentHash,
+					'HTLC was not in the commitment that confirmed'
+				)
+			) {
+				this.emitHtlcResolved(
+					paymentHash,
+					channelId,
+					htlcId,
+					'onchain-resolved'
+				);
+			}
+		}
+	}
+
+	/**
+	 * Asset channels: a held HTLC whose channel went on chain has ended
+	 * there (issue #2093 step 10). Claimed with the preimage, its invoice
+	 * ends paid as a settled hold does; taken back by the payer, it ends
+	 * cancelled. Nothing stays parked. Read from the chain monitor on every
+	 * block, so a restart loses none.
+	 *
+	 * An HTLC without units on an asset channel ends so too, by a reading
+	 * of its own (ChannelManager.receivedPlainHtlcChainEnding): at the
+	 * depth at which the spend of its output is there for good, and one
+	 * with no output (under the dust limit) at the depth at which the
+	 * commitment is, cancelled. A set without units ends by the rule of a
+	 * set of asset parts: COMPLETED with every part it settled, off the
+	 * chain or claimed on it, its amount lowered by a part lost on the
+	 * chain (one with no output, one the peer took back, or one taken by a
+	 * penalty), and cancelled only when no part of it was settled. A part
+	 * claimed on the chain while others of the set stay parked is kept
+	 * with what the set settled, for its end. Its records and its
+	 * hold:settled carry no `auxiliary` mark.
+	 */
+	private endAssetHoldsEndedOnChain(): void {
+		for (const [hashHex, held] of [...this.heldHtlcs]) {
+			if (held.length === 0 || this.resolvingHeldHtlcs.has(hashHex)) continue;
+			const ended = held
+				.map((h) => ({
+					h,
+					outcome:
+						this.channelManager.auxiliaryHtlcChainEnding(
+							h.channelId,
+							HtlcDirection.RECEIVED,
+							h.htlcId
+						) ??
+						this.channelManager.receivedPlainHtlcChainEnding(
+							h.channelId,
+							h.htlcId
+						)
+				}))
+				.filter((part) => part.outcome !== undefined);
+			if (ended.length === 0) continue;
+			const gone = ended.map((part) => part.h);
+			const remaining = held.filter((h) => !gone.includes(h));
+			const resolution = this.heldResolutions.get(hashHex);
+			const carriesUnits =
+				resolution?.auxiliary === true ||
+				gone.some((h) => h.auxiliary === true) ||
+				this.heldSetCarriesUnits(gone);
+			// A set without units: the parts claimed on the chain, with what
+			// the set settled off it when its settle was chosen.
+			const claimed = ended
+				.filter((part) => part.outcome === 'fulfilled')
+				.map(({ h }) => ({
+					amountMsat: h.amountMsat,
+					cltvExpiry: h.cltvExpiry,
+					channelId: h.channelId,
+					htlcId: h.htlcId
+				}));
+			if (remaining.length > 0) {
+				this.heldHtlcs.set(hashHex, remaining);
+				if (!carriesUnits && resolution?.outcome === 'settle') {
+					resolution.resolved = [...resolution.resolved, ...claimed];
+				}
+				this.persistHeldHtlcs();
+				continue;
+			}
+			this.heldHtlcs.delete(hashHex);
+			this.heldResolutions.delete(hashHex);
+			this.heldInvoiceHashes.delete(hashHex);
+			this.persistHeldHtlcs();
+			if (carriesUnits) {
+				this.endAssetHoldOnChain(hashHex, ended);
+				continue;
+			}
+			const paymentHash = Buffer.from(hashHex, 'hex');
+			const settled = [
+				...(resolution?.outcome === 'settle' ? resolution.resolved : []),
+				...claimed
+			];
+			this.emitStructuredLog('htlc', 'held_asset_htlc_ended_on_chain', {
+				paymentHash: hashHex,
+				outcome: settled.length > 0 ? 'fulfilled' : 'failed'
+			});
+			if (settled.length === 0) {
+				this.markHoldInvoiceCancelled(
+					hashHex,
+					'expiry-scan',
+					gone.length,
+					gone.reduce((sum, h) => sum + h.amountMsat, 0n),
+					gone
+				);
+				continue;
+			}
+			const settledMsat = settled.reduce((sum, h) => sum + h.amountMsat, 0n);
+			const payment = this.payments.get(hashHex);
+			if (payment && payment.status !== PaymentStatus.COMPLETED) {
+				payment.status = PaymentStatus.COMPLETED;
+				const preimage = this.preimages.get(hashHex);
+				if (preimage) payment.preimage = preimage;
+				payment.completedAt = Date.now();
+				payment.settledHtlcs = settled.flatMap((h) =>
+					h.channelId && h.htlcId !== undefined
+						? [`${h.channelId.toString('hex')}:${h.htlcId}`]
+						: []
+				);
+				if (payment.amountMsat === 0n) payment.amountMsat = settledMsat;
+				recordReceivedMsat(payment, settledMsat);
+				this.safeStorage(
+					() => this.persistPayment(paymentHash),
+					'persistPayment'
+				);
+				this.emit('payment:received', payment);
+				this.emitInvoiceSettled(paymentHash, payment);
+			}
+			this.emitHoldInvoiceEvent({
+				name: 'hold:settled',
+				event: {
+					paymentHash,
+					state: 'SETTLED',
+					heldAmountMsat: settledMsat,
+					htlcCount: settled.length,
+					...this.heldSetExpiry(hashHex, settled)
+				}
+			});
+		}
+	}
+
+	/**
+	 * The end of a held set with units whose every part has ended on the
+	 * chain (endAssetHoldsEndedOnChain): paid when every part was claimed,
+	 * cancelled otherwise. Its records are marked `auxiliary`.
+	 */
+	private endAssetHoldOnChain(
+		hashHex: string,
+		ended: ReadonlyArray<{
+			h: {
+				channelId: Buffer;
+				htlcId: bigint;
+				amountMsat: bigint;
+				cltvExpiry: number;
+			};
+			outcome: 'fulfilled' | 'failed' | undefined;
+		}>
+	): void {
+		const gone = ended.map((part) => part.h);
+		const paymentHash = Buffer.from(hashHex, 'hex');
+		const amountMsat = gone.reduce((sum, h) => sum + h.amountMsat, 0n);
+		const paid = ended.every((part) => part.outcome === 'fulfilled');
+		this.emitStructuredLog('htlc', 'held_asset_htlc_ended_on_chain', {
+			paymentHash: hashHex,
+			outcome: paid ? 'fulfilled' : 'failed'
+		});
+		if (!paid) {
+			this.markHoldInvoiceCancelled(
+				hashHex,
+				'expiry-scan',
+				gone.length,
+				amountMsat,
+				gone
+			);
+			return;
+		}
+		const payment = this.payments.get(hashHex);
+		if (payment && payment.status !== PaymentStatus.COMPLETED) {
+			payment.status = PaymentStatus.COMPLETED;
+			const preimage = this.preimages.get(hashHex);
+			if (preimage) payment.preimage = preimage;
+			payment.completedAt = Date.now();
+			payment.settledHtlcs = gone.map(
+				(h) => `${h.channelId.toString('hex')}:${h.htlcId}`
+			);
+			if (payment.amountMsat === 0n) payment.amountMsat = amountMsat;
+			recordReceivedMsat(payment, amountMsat);
+			payment.auxiliary = true;
+			const invoice = this.invoices.get(hashHex);
+			if (invoice && invoice.auxiliary !== true) {
+				invoice.auxiliary = true;
+				this.commitMutations(
+					'markAuxiliaryInvoice',
+					[{ type: 'invoice_state', paymentHash: hashHex, invoice }],
+					RecoveryCriticality.Important
+				);
+			}
+			this.safeStorage(
+				() => this.persistPayment(paymentHash),
+				'persistPayment'
+			);
+			this.emit('payment:received', payment);
+			this.emitInvoiceSettled(paymentHash, payment);
+		}
+		this.emitHoldInvoiceEvent({
+			name: 'hold:settled',
+			event: {
+				paymentHash,
+				state: 'SETTLED',
+				heldAmountMsat: amountMsat,
+				htlcCount: gone.length,
+				...this.heldSetExpiry(hashHex, gone)
+			}
+		});
+	}
+
+	/**
 	 * Scan all channels for received HTLCs that are close to expiry.
 	 * Auto-fail any that are within the safety margin. Separately, force-close to
 	 * claim any inbound HTLC we already hold the preimage for (or that is
@@ -31117,13 +47928,63 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				// walks were signed in by construction, and absent reads as
 				// signed in.
 				const notInOurCommitment = htlc.addLocallyRevoked === false;
+
+				// Asset channels: an HTLC with units whose preimage this node
+				// holds and whose fulfil it has not made, on a channel whose
+				// peer is connected, is one its own asset provider refused to
+				// settle. That is not the peer's doing, and a claim on the
+				// chain would ask the same provider. The settlement is retried
+				// on every block and given up at the HTLC's expiry
+				// (retryAuxiliaryOwed, resolveAssetHoldsLeftBehind), and
+				// neither arm below acts on it: the channel is kept. A fulfil
+				// the peer does not take, and a peer that is not there, are
+				// closed on as on any other channel.
+				//
+				// Issue #2098, step 5: not so the incoming leg of a forward. The
+				// node paid the outgoing leg, and nothing gives that up: an HTLC
+				// it decided to settle is claimed on the chain at the claim
+				// buffer below, as on any other channel.
+				//
+				// Issue #2098, step 8: not so a part of an asset set this node
+				// committed to settle either. The set's preimage may have left
+				// with another part, and nothing gives the set up: the part is
+				// claimed at the claim buffer below by its decision, which the
+				// pass before this scan writes, and is never failed off the
+				// chain.
+				const committedPart =
+					paymentHashHex !== undefined &&
+					this.namesCommittedSetPart(
+						paymentHashHex,
+						state.channelId ?? state.temporaryChannelId,
+						htlc.id
+					);
+				if (
+					state.auxiliaryState !== undefined &&
+					htlc.auxiliaryAmount !== undefined &&
+					htlc.state !== HtlcState.FULFILLED &&
+					state.state === ChannelState.NORMAL &&
+					!parkedHold &&
+					htlc.forwardAsked !== true &&
+					!committedPart &&
+					paymentHashHex !== undefined &&
+					this.preimages.has(paymentHashHex)
+				) {
+					continue;
+				}
+
+				// Asset channels: the node has a claim on the HTLC it decided
+				// to settle, by the record of that decision for the HTLC, and
+				// on no other: the stored preimage of an invoice is there for
+				// an HTLC the node failed back too.
 				const haveClaim =
 					!notInOurCommitment &&
-					!parkedHold &&
-					!expiredUnclaimed &&
-					(htlc.state === HtlcState.FULFILLED ||
-						(paymentHashHex !== undefined &&
-							this.preimages.has(paymentHashHex)));
+					(state.auxiliaryState !== undefined
+						? auxiliaryHtlcDecisionOf(state, htlc.id)?.outcome === 'settle'
+						: !parkedHold &&
+						  !expiredUnclaimed &&
+						  (htlc.state === HtlcState.FULFILLED ||
+								(paymentHashHex !== undefined &&
+									this.preimages.has(paymentHashHex))));
 				if (haveClaim && htlc.cltvExpiry - blockHeight <= claimBuffer) {
 					const channelId = state.channelId || state.temporaryChannelId;
 					// Without the funding parent on chain the HTLC-success claim
@@ -31135,6 +47996,22 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					// quarantined node (issue #588).
 					if (
 						this.skipAutoCloseRecoveryGated(channelId, 'HTLC_CLAIM_FORCE_CLOSE')
+					) {
+						continue;
+					}
+					// An adopted zero-conf splice that can never confirm (issue #2248):
+					// nothing of the channel can be mined, so no close is tried. Asked
+					// before the recency hold, whose exit (an acknowledged force close)
+					// this refusal closes too.
+					if (
+						this.skipAutoCloseFundingConflict(
+							state,
+							channelId,
+							key,
+							htlc,
+							'HTLC_CLAIM_FORCE_CLOSE',
+							blockHeight
+						)
 					) {
 						continue;
 					}
@@ -31218,6 +48095,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				// the node's dispatch or the next block's scan takes it then.
 				if (!receivedAddIrrevocablyCommitted(htlc)) continue;
 
+				// Issue #2098, step 8: a part of a committed asset set is never
+				// failed back, whether or not its decision to settle has landed.
+				if (committedPart) continue;
+
 				if (htlc.cltvExpiry - blockHeight <= this.htlcSafetyMargin) {
 					const channelId = state.channelId || state.temporaryChannelId;
 
@@ -31250,6 +48131,22 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 							this.skipAutoCloseRecoveryGated(
 								channelId,
 								'FORWARD_TIMEOUT_FORCE_CLOSE'
+							)
+						) {
+							continue;
+						}
+						// An adopted zero-conf splice that can never confirm (issue #2248):
+						// nothing of the channel can be mined, so no close is tried. Asked
+						// before the recency hold, whose exit (an acknowledged force close)
+						// this refusal closes too.
+						if (
+							this.skipAutoCloseFundingConflict(
+								state,
+								channelId,
+								key,
+								htlc,
+								'FORWARD_TIMEOUT_FORCE_CLOSE',
+								blockHeight
 							)
 						) {
 							continue;
@@ -31295,6 +48192,40 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						);
 						break; // channel is closing; stop scanning it
 					}
+					// No off-chain fail can leave a channel that cannot settle (the
+					// full hold of issue #2248 refuses every update of ours, and a
+					// disconnected channel takes none either): the fail waits for
+					// the block that can carry it, the onion secret kept, so it
+					// then carries a reason the payer can read, and no refusal is
+					// raised on every block meanwhile.
+					if (!channel.canSettleHtlcs()) continue;
+					// Issue #2098, step 5: a forward with an asset leg whose
+					// outgoing leg has failed goes back through its own path, with
+					// its link, as scanForwardTimeouts sends it.
+					const assetForward =
+						outKey && this.forwardHasAssetLeg(outKey)
+							? this.forwardedHtlcs.get(outKey)
+							: undefined;
+					if (outKey && assetForward) {
+						const forwardSecret = this.receivedHtlcSharedSecrets.get(
+							`${channelId.toString('hex')}:${htlc.id}`
+						);
+						this.failForwardUpstream(
+							outKey,
+							assetForward,
+							Buffer.from(outKey.split(':')[0], 'hex'),
+							BigInt(outKey.split(':offered-')[1]),
+							forwardSecret
+								? createFailureMessage(
+										forwardSecret,
+										EXPIRY_TOO_SOON,
+										this.updateFlaggedFailureData(EXPIRY_TOO_SOON)
+								  )
+								: Buffer.alloc(FAILURE_MESSAGE_LENGTH),
+							true
+						);
+						continue;
+					}
 
 					// A part owed a recorded cancel is failed by retryHeldResolutions,
 					// which keeps the shared secret until the channel accepts the fail.
@@ -31328,6 +48259,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				}
 			}
 		}
+		// #2187 Step 4b, section 9: the channels of the private splice
+		// profile, behind the switch and the host's version.
+		this.scanExpiringProfileHtlcs(blockHeight, claimBuffer);
 	}
 
 	/**
@@ -31342,8 +48276,109 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 * inbound HTLC-success/timeout is the authoritative spend) and RETAIN the
 	 * forward mapping until final resolution, instead of failing off-chain.
 	 */
-	private scanForwardTimeouts(blockHeight: number): void {
+	/**
+	 * How many blocks before the expiry of a forward's incoming HTLC the
+	 * node takes the incoming channel to the chain while the outgoing leg
+	 * is unresolved (scanForwardTimeouts): twice the safety margin, and for
+	 * an incoming asset channel at least INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER,
+	 * since its claim takes a fee coin.
+	 */
+	private forwardIncomingMargin(incoming: Readonly<IChannelState>): number {
 		const doubleMargin = this.htlcSafetyMargin * 2;
+		return incoming.auxiliaryState !== undefined
+			? Math.max(INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER, doubleMargin)
+			: doubleMargin;
+	}
+
+	/**
+	 * Issue #2098, step 6: on a node that keeps fee coins for its spends
+	 * with a deadline, give the monitor of each outgoing asset channel of the
+	 * fixed mode the height by which the timeout of a forward's outgoing
+	 * HTLC has to confirm: the incoming HTLC's expiry, less the distance at
+	 * which the incoming channel goes to the chain (forwardIncomingMargin),
+	 * less ASSET_FORWARD_FAIL_BACK_DEPTH, so that the incoming leg is failed
+	 * back in its channel before then. A forward whose incoming HTLC the
+	 * node no longer holds gets none.
+	 */
+	private pushForwardTimeoutDeadlines(): void {
+		try {
+			this.pushForwardTimeoutDeadlinesNow();
+		} catch (err) {
+			// Never in the way of the block's other work: the next block tries
+			// again, and a deadline not given leaves the spend asking as before.
+			this.emitStructuredLog('chain', 'forward_deadlines_failed', {
+				message: err instanceof Error ? err.message : String(err)
+			});
+		}
+	}
+
+	private pushForwardTimeoutDeadlinesNow(): void {
+		if (!this.keepsFixedOutputFeeReserve()) return;
+		const byChannel = new Map<string, Map<bigint, number>>();
+		for (const [outKey, link] of this.forwardedHtlcs) {
+			const at = outKey.indexOf(':offered-');
+			if (at < 0) continue;
+			const outHex = outKey.slice(0, at);
+			let outHtlcId: bigint;
+			try {
+				outHtlcId = BigInt(outKey.slice(at + ':offered-'.length));
+			} catch {
+				continue;
+			}
+			const outgoing = this.channelManager
+				.getChannel(Buffer.from(outHex, 'hex'))
+				?.getFullState();
+			if (
+				outgoing?.auxiliaryState === undefined ||
+				!isFixedAssetHtlcChannel(outgoing.channelType)
+			) {
+				continue;
+			}
+			const incoming = this.channelManager
+				.getChannel(link.inChannelId)
+				?.getFullState();
+			const htlc = incoming?.htlcs.get(`received-${link.inHtlcId}`);
+			let deadline: number | undefined =
+				incoming && htlc
+					? htlc.cltvExpiry -
+					  this.forwardIncomingMargin(incoming) -
+					  ASSET_FORWARD_FAIL_BACK_DEPTH
+					: undefined;
+			// #2187 Step 7 (section 1.7a): a profile inbound has no Channel; it
+			// goes to the chain at the claim buffer (6a's deadline arm), so its
+			// overlay out's timeout is due 6 blocks before that, as for an
+			// overlay inbound. A read that throws or answers none gives none.
+			if (!incoming && this.profileOutChannel(link.inChannelId)) {
+				let expiry: number | undefined;
+				try {
+					expiry = this.channelManager.assetPaymentsReceivedHtlc(
+						link.inChannelId,
+						link.inHtlcId
+					)?.cltvExpiry;
+				} catch {
+					expiry = undefined;
+				}
+				if (expiry !== undefined)
+					deadline =
+						expiry -
+						Math.max(
+							INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER,
+							this.htlcSafetyMargin
+						) -
+						ASSET_FORWARD_FAIL_BACK_DEPTH;
+			}
+			if (deadline === undefined) continue;
+			let deadlines = byChannel.get(outHex);
+			if (!deadlines) {
+				deadlines = new Map();
+				byChannel.set(outHex, deadlines);
+			}
+			deadlines.set(outHtlcId, deadline);
+		}
+		this.channelManager.setOfferedHtlcDeadlines(byChannel);
+	}
+
+	private scanForwardTimeouts(blockHeight: number): void {
 		const channels = this.channelManager.listChannels();
 
 		for (const channel of channels) {
@@ -31360,9 +48395,33 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			const splicing =
 				state.state === ChannelState.SPLICING &&
 				!mustNotBroadcastCommitment(state);
-			if (state.state !== ChannelState.NORMAL && !errored && !splicing)
+			// Issue #2098, step 5: the incoming leg of a forward that came in on
+			// an asset channel goes to the chain also while its peer is away or
+			// a shutdown is under way, judged on the state the channel had
+			// before the reconnect it waits for, as scanExpiringHtlcs judges it.
+			// A payer that is away is the likeliest reason it has to.
+			const effectiveState =
+				state.state === ChannelState.AWAITING_REESTABLISH
+					? state.preReestablishState ?? state.state
+					: state.state;
+			const assetAway =
+				state.auxiliaryState !== undefined &&
+				!mustNotBroadcastCommitment(state) &&
+				(effectiveState === ChannelState.NORMAL ||
+					effectiveState === ChannelState.SPLICING ||
+					effectiveState === ChannelState.SHUTTING_DOWN);
+			if (
+				state.state !== ChannelState.NORMAL &&
+				!errored &&
+				!splicing &&
+				!assetAway
+			)
 				continue;
 			const channelId = state.channelId || state.temporaryChannelId;
+			// Issue #2098, step 5: an asset leg's claim on the chain needs a fee
+			// coin and the blocks a coin may take, so its channel goes there at
+			// the claim buffer rather than at twice the safety margin.
+			const forwardMargin = this.forwardIncomingMargin(state);
 
 			for (const [key, htlc] of state.htlcs) {
 				if (!key.startsWith('received-')) continue;
@@ -31376,7 +48435,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				const outKey = this.findOutgoingLeg(channelId, htlc.id);
 				if (!outKey) continue;
 
-				if (htlc.cltvExpiry - blockHeight > doubleMargin) continue;
+				if (htlc.cltvExpiry - blockHeight > forwardMargin) continue;
 
 				// Only a durably failed outgoing leg is safe to refund upstream
 				// for; the shared predicate is the same one scanExpiringHtlcs and
@@ -31399,6 +48458,35 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				if (outgoingFailed && !errored) {
 					// Safe: complete the failure upstream off-chain.
 					const htlcSecretKey = `${channelId.toString('hex')}:${htlc.id}`;
+					// Issue #2098: the incoming leg of a forward with an asset leg
+					// goes back through the forward's own path, which writes its
+					// decision first when it came in on an asset channel and lets
+					// the link go only with the failure the channel takes, in the
+					// same write.
+					const forward = this.forwardedHtlcs.get(outKey);
+					if (
+						forward &&
+						(state.auxiliaryState !== undefined ||
+							this.forwardHasAssetLeg(outKey))
+					) {
+						const sharedSecret =
+							this.receivedHtlcSharedSecrets.get(htlcSecretKey);
+						this.failForwardUpstream(
+							outKey,
+							forward,
+							Buffer.from(outKey.split(':')[0], 'hex'),
+							BigInt(outKey.split(':offered-')[1]),
+							sharedSecret
+								? createFailureMessage(
+										sharedSecret,
+										EXPIRY_TOO_SOON,
+										this.updateFlaggedFailureData(EXPIRY_TOO_SOON)
+								  )
+								: Buffer.alloc(FAILURE_MESSAGE_LENGTH),
+							true
+						);
+						continue;
+					}
 					const blindedRole = this.blindedRoleFor(channelId, htlc.id);
 					if (blindedRole) {
 						this.failBlindedIncomingHtlc(channelId, htlc.id, blindedRole);
@@ -31431,6 +48519,22 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					this.skipAutoCloseRecoveryGated(
 						channelId,
 						'FORWARD_TIMEOUT_FORCE_CLOSE'
+					)
+				) {
+					continue;
+				}
+				// An adopted zero-conf splice that can never confirm (issue #2248):
+				// nothing of the channel can be mined, so no close is tried. Asked
+				// before the recency hold, whose exit (an acknowledged force close)
+				// this refusal closes too.
+				if (
+					this.skipAutoCloseFundingConflict(
+						state,
+						channelId,
+						key,
+						htlc,
+						'FORWARD_TIMEOUT_FORCE_CLOSE',
+						blockHeight
 					)
 				) {
 					continue;
@@ -31477,6 +48581,56 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				break; // channel is closing; stop scanning it
 			}
 		}
+		this.scanProfileForwardTimeouts(blockHeight);
+	}
+
+	/**
+	 * #2187 Step 5b1 (section 5): a profile inbound whose outgoing leg reads
+	 * failed but whose fail was refused is failed by time at the claim
+	 * buffer plus one, outside the ledger's window. An unresolved outgoing
+	 * leg is left to Step 6's deadline arm: no close and no exit here. Each
+	 * link is contained.
+	 */
+	private scanProfileForwardTimeouts(blockHeight: number): void {
+		if (!this.profilePaymentsOn()) return;
+		const claimBuffer = Math.max(
+			INBOUND_HTLC_CLAIM_FORCE_CLOSE_BUFFER,
+			this.htlcSafetyMargin
+		);
+		for (const [outKey, forward] of [...this.forwardedHtlcs]) {
+			try {
+				if (!this.profileOutChannel(forward.inChannelId)) continue;
+				const entry = this.receivedEntryOf(
+					forward.inChannelId,
+					forward.inHtlcId
+				);
+				if (
+					!entry ||
+					entry.cltvExpiry - blockHeight > claimBuffer + 1 ||
+					!this.isOutgoingLegTerminallyFailed(outKey, entry.paymentHash)
+				)
+					continue;
+				const sharedSecret = this.receivedHtlcSharedSecrets.get(
+					`${forward.inChannelId.toString('hex')}:${forward.inHtlcId}`
+				);
+				this.failForwardUpstream(
+					outKey,
+					forward,
+					Buffer.from(outKey.split(':')[0], 'hex'),
+					BigInt(outKey.split(':offered-')[1]),
+					sharedSecret
+						? createFailureMessage(
+								sharedSecret,
+								EXPIRY_TOO_SOON,
+								this.updateFlaggedFailureData(EXPIRY_TOO_SOON)
+						  )
+						: Buffer.alloc(FAILURE_MESSAGE_LENGTH),
+					true
+				);
+			} catch (err) {
+				this.reportProfileFault(forward.inChannelId, err);
+			}
+		}
 	}
 
 	/**
@@ -31502,6 +48656,96 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			htlc.removalLocallyRevoked !== false &&
 			htlc.removalRemoteCommitted !== false
 		);
+	}
+
+	/**
+	 * #2187 Step 1, section 3 and MUST 1: a final outgoing leg failed when
+	 * its offer timed out on the chain, or left the ledger with no fulfil
+	 * waiting for its delivery or in the ledger's history (which settles the
+	 * forward instead; #2187 Before Step 6, the ends PR, section 1). With
+	 * `contained` (the predicate's call), a history read that throws reads
+	 * not failed: the inbound waits rather than be failed while the payee may
+	 * have been paid. Without it the throw reaches the caller (v1.1 MUST-2),
+	 * so a fault is never read as an end.
+	 */
+	private finalOutFailed(
+		outHex: string,
+		outHtlcId: bigint,
+		hash: Buffer,
+		contained = true
+	): boolean {
+		const offer = this.channelManager.finalOfferedHtlc(outHex, outHtlcId, hash);
+		if (offer) return offer.terminal;
+		if (this.channelManager.finalFulfilUndelivered(outHex, outHtlcId))
+			return false;
+		try {
+			return !this.channelManager.finalLedgerPreimage(outHex, hash);
+		} catch (err) {
+			if (!contained) throw err;
+			return false;
+		}
+	}
+
+	/**
+	 * Whether the offered HTLC `htlcId` of a channel force closed on the
+	 * funding an adopted zero-conf splice spent (issue #2248) is absent from
+	 * that close, our commitment there, once it is irrevocably confirmed: an
+	 * HTLC added after the adoption is on the dead splice's output alone, and
+	 * one trimmed on that commitment has no output either, so nothing can
+	 * ever claim it.
+	 *
+	 * Absent means no offered output of the close carries its payment hash
+	 * at all: an offered script commits to the hash alone, and a monitor
+	 * recorded before the classifier asked an unsigned add last
+	 * (htlcMatchOrder, issue #2272) can name a same-hash HTLC that is not on
+	 * the close as the output's owner, so an htlcId alone can read absent a
+	 * leg whose output the peer can still claim with the preimage.
+	 *
+	 * Answers only while the row is FORCE_CLOSED: once the monitor resolves
+	 * fully and the row is CLOSED, such a leg is ambiguous again, and its
+	 * upstream goes the way it went before (force closed at its deadline).
+	 * The depth is the monitor's own irrevocable rule.
+	 */
+	private offeredAbsentFromEarlierFundingClose(
+		channelId: Buffer,
+		state: IChannelState,
+		htlcId: bigint,
+		paymentHash: Buffer
+	): boolean {
+		const spends = state.closeSpendsFundingTxid;
+		if (state.state !== ChannelState.FORCE_CLOSED || !spends) return false;
+		const earlier = (state.unconfirmedSpliceTxs ?? []).find(
+			(e) => e.previous?.fundingTxid.equals(spends)
+		)?.previous;
+		if (!earlier) return false;
+		const monitor = this.channelManager.getMonitor(channelId);
+		const recorded = monitor?.getFullState();
+		const close = recorded?.commitmentBroadcast;
+		if (
+			!monitor ||
+			!close ||
+			close.commitmentType !== CommitmentType.OUR_COMMITMENT ||
+			close.blockHeight <= 0 ||
+			recorded!.currentBlockHeight - close.blockHeight < IRREVOCABLE_DEPTH
+		) {
+			return false;
+		}
+		const display = Buffer.from(earlier.fundingTxid).reverse().toString('hex');
+		if (
+			close.spentOutpoint !== undefined &&
+			(close.spentOutpoint.txid !== display ||
+				close.spentOutpoint.outputIndex !== earlier.fundingOutputIndex)
+		) {
+			return false;
+		}
+		return !monitor
+			.getTrackedOutputs()
+			.some(
+				(o) =>
+					o.outputType === OutputType.OFFERED_HTLC &&
+					o.txid === close.txid &&
+					(o.htlcId === htlcId || o.paymentHash?.equals(paymentHash) !== false)
+			);
 	}
 
 	/**
@@ -31545,6 +48789,49 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// exists to prevent.
 		if (this.preimages.has(inboundPaymentHash.toString('hex'))) return false;
 
+		const outHtlcId = BigInt(outEntryKey.slice('offered-'.length));
+		// Issue #2248: our close on the earlier funding of a channel held on
+		// an adopted zero-conf splice, irrevocably confirmed, and the leg not
+		// on it (added after the adoption, on the dead splice's output only).
+		// Nothing can claim it any more; a preimage the peer revealed for it
+		// was answered above, and settles upstream instead.
+		if (
+			outState &&
+			this.offeredAbsentFromEarlierFundingClose(
+				outChannelId,
+				outState,
+				outHtlcId,
+				inboundPaymentHash
+			)
+		) {
+			return true;
+		}
+		if (!outState && this.finalStatusOf(outChannelIdHex))
+			return this.finalOutFailed(
+				outChannelIdHex,
+				outHtlcId,
+				inboundPaymentHash
+			);
+
+		// #2187 Step 5a (section 7 with v1.1 MUST-4): a leg on a channel of
+		// the private splice profile reads failed only from its delivered fail
+		// or a never-offered close of its add, never from an absence; a read
+		// that throws is not failed. Its chain end is Step 6a's (section 5).
+		if (!outState && this.profilePaymentsOn()) {
+			try {
+				if (this.profileChannel(outChannelId)) {
+					const end = this.channelManager.assetPaymentsOfferedEnd(
+						outChannelId,
+						outHtlcId,
+						inboundPaymentHash
+					)?.end;
+					return end === 'failed' || end === 'closed' || end === 'timed-out';
+				}
+			} catch {
+				return false;
+			}
+		}
+
 		// An entry GONE from a live NORMAL outbound channel also means the leg
 		// failed: an off-chain fulfill makes its preimage durable BEFORE any
 		// removal round can complete, so the check above would hold it. A
@@ -31560,8 +48847,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// output cannot fail every same-hash MPP leg upstream while another
 		// leg's output is still unresolved and claimable. A legacy record with
 		// no htlcId never matches.
-		const outHtlcId = BigInt(outEntryKey.slice('offered-'.length));
-		return (
+		if (
 			this.channelManager
 				.getMonitor(outChannelId)
 				?.getTrackedOutputs()
@@ -31572,6 +48858,96 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						o.htlcId === outHtlcId &&
 						o.paymentHash?.equals(inboundPaymentHash) === true
 				) === true
+		) {
+			return true;
+		}
+		// Issue #2098, step 5: a forward with an asset leg takes the same fact
+		// at ASSET_FORWARD_FAIL_BACK_DEPTH rather than irrevocable depth.
+		return (
+			this.forwardHasAssetLeg(outKey) &&
+			this.assetForwardOutgoingFailedOnChain(
+				outChannelId,
+				outHtlcId,
+				inboundPaymentHash
+			)
+		);
+	}
+
+	/**
+	 * Issue #2098: whether a forward has an asset leg, by its link: the
+	 * channel its outgoing HTLC left on, or the one its incoming HTLC came in
+	 * on, is an asset channel.
+	 */
+	private forwardHasAssetLeg(outKey: string): boolean {
+		const outChannelId = Buffer.from(outKey.split(':')[0], 'hex');
+		const forward = this.forwardedHtlcs.get(outKey);
+		const outChannel = this.channelManager.getChannel(outChannelId);
+		return (
+			outChannel?.getFullState().auxiliaryState !== undefined ||
+			(forward !== undefined && this.isAssetIncomingLeg(forward)) ||
+			// #2187 Step 5a (section 7): an outgoing channel of the private
+			// splice profile, a read that throws counting as one.
+			(!outChannel &&
+				this.profilePaymentsOn() &&
+				this.profileOutOrThrows(outChannelId)) ||
+			// #2187 Step 5b1 (section 5, v1.1 NIT-1): an incoming one, a read
+			// that throws counting as none (irrevocable depth, a close at worst).
+			(forward !== undefined &&
+				this.profilePaymentsOn() &&
+				this.profileOutChannel(forward.inChannelId))
+		);
+	}
+
+	/**
+	 * Issue #2098, step 5: whether the outgoing HTLC of a forward with an
+	 * asset leg can no longer be claimed by the peer, read off the chain at
+	 * ASSET_FORWARD_FAIL_BACK_DEPTH. Either its output was spent, by a spend
+	 * at a height this session has seen and that deep, which on an asset
+	 * channel shows no preimage (an unknown answer proves nothing); or, on an
+	 * asset channel, the commitment that confirmed carries no output for it
+	 * (offeredAuxiliaryHtlcAbsent). The caller has made sure no preimage of
+	 * the hash is known: on an ordinary channel that is the whole proof of a
+	 * spend, since the monitor keeps every preimage a spend shows. A
+	 * reorganisation deeper than that depth is the risk this takes.
+	 */
+	private assetForwardOutgoingFailedOnChain(
+		outChannelId: Buffer,
+		outHtlcId: bigint,
+		paymentHash: Buffer
+	): boolean {
+		const monitor = this.channelManager.getMonitor(outChannelId);
+		if (!monitor) return false;
+		const assetChannel =
+			this.channelManager.getChannel(outChannelId)?.getFullState()
+				.auxiliaryState !== undefined;
+		const spent = monitor
+			.getTrackedOutputs()
+			.find(
+				(o) =>
+					o.outputType === OutputType.OFFERED_HTLC &&
+					!o.isSecondLevelHtlc &&
+					o.htlcId === outHtlcId &&
+					o.paymentHash?.equals(paymentHash) === true &&
+					o.resolutionTxid !== undefined &&
+					(o.status === OutputStatus.SPEND_CONFIRMED ||
+						o.status === OutputStatus.IRREVOCABLY_RESOLVED) &&
+					o.confirmationHeight > 0 &&
+					o.spendReverifyPending !== true &&
+					this.currentBlockHeight - o.confirmationHeight >=
+						ASSET_FORWARD_FAIL_BACK_DEPTH
+			);
+		if (
+			spent &&
+			(!assetChannel || monitor.spendShowsPreimage(spent) === false)
+		) {
+			return true;
+		}
+		return (
+			assetChannel &&
+			monitor.offeredAuxiliaryHtlcAbsent(
+				outHtlcId,
+				ASSET_FORWARD_FAIL_BACK_DEPTH
+			)
 		);
 	}
 
@@ -31633,6 +49009,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		}
 		// Synchronous for now, so nothing runs between the steps, as in the
 		// constructor. Async so that restore() can become async later.
+		config.beforeRestore?.(node);
 		node.restore();
 		node.start();
 		return node;
@@ -32123,6 +49500,14 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 
 	private registerCustomMessageHandler(): void {
 		if (!this.peerManager) return;
+		this.peerManager.on(
+			'message',
+			(pubkey: string, type: number, payload: Buffer) => {
+				if (this.rawCustomMessageTypes.has(type)) {
+					this.handlePeerMessage(pubkey, type, payload);
+				}
+			}
+		);
 		// Beignet-to-beignet custom traffic rides one odd type (issue #546);
 		// route it through handlePeerMessage so it sits behind the same
 		// startup-quarantine gate as every other inbound message (the
@@ -32685,6 +50070,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			if (inv.hold) continue;
 			if (this.heldHtlcs.has(hashHex)) continue;
 			if (this.pendingMppPayments.has(hashHex)) continue;
+			if (this.assetSetSettles.has(hashHex)) continue;
 			// AFFIRMATIVE never-paid check: only the PENDING incoming
 			// placeholder minted at issuance marks an invoice as never paid. A
 			// MISSING record is not license to sweep: pruneCompletedPayments
@@ -32700,6 +50086,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			) {
 				continue;
 			}
+			// Kept: the record is all that says an HTLC of it was on a
+			// channel a restore left out.
+			if (payment.unresolved) continue;
 			if (
 				nowSec >=
 				inv.createdAt + inv.expiry + ISSUED_INVOICE_SWEEP_GRACE_SECONDS
@@ -32892,6 +50281,22 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					) {
 						continue;
 					}
+					// An adopted zero-conf splice that can never confirm (issue #2248):
+					// nothing of the channel can be mined, so no close is tried. Asked
+					// before the recency hold, whose exit (an acknowledged force close)
+					// this refusal closes too.
+					if (
+						this.skipAutoCloseFundingConflict(
+							state,
+							channelId,
+							key,
+							htlc,
+							'HTLC_EXPIRY_FORCE_CLOSE',
+							blockHeight
+						)
+					) {
+						continue;
+					}
 					// The recency hold announces the disarmed deadline (issue
 					// #907): this value is ours, and past the expiry the
 					// downstream claims it with the preimage while this node
@@ -32950,6 +50355,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		const hashHex = paymentHash.toString('hex');
 		const payment = this.payments.get(hashHex);
 		if (!payment || payment.status !== PaymentStatus.PENDING) return;
+		// An HTLC of it is on a channel a restore left out. The peer may have
+		// settled it, so this wallet never says it failed.
+		if (payment.unresolved) return;
 
 		payment.status = PaymentStatus.FAILED;
 		payment.completedAt = Date.now();
@@ -33025,7 +50433,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	private static viewHasHtlcInFlight(
 		view: IOutgoingPaymentResolution
 	): boolean {
-		return view.htlcs.some(LightningNode.htlcViewInFlight);
+		return (
+			view.unresolved !== undefined ||
+			view.htlcs.some(LightningNode.htlcViewInFlight)
+		);
 	}
 
 	/**
@@ -33115,10 +50526,59 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 	 *
 	 * `totalMsat` is read for 'mpp-part' only.
 	 */
+	/**
+	 * What each HTLC of an asset payment is worth, by `channel:offered-id`,
+	 * as the sender recorded it beside the payment. Read as strictly as it
+	 * is written: anything else in its place is refused.
+	 */
+	private auxiliaryPartAmounts(payment?: IPaymentInfo): Record<string, string> {
+		const raw = payment?.metadata?._auxiliaryPartAmounts;
+		if (!raw) return {};
+		let parts: unknown;
+		try {
+			parts = JSON.parse(raw);
+		} catch {
+			throw new Error('Invalid asset payment circuit amounts');
+		}
+		if (!parts || typeof parts !== 'object' || Array.isArray(parts)) {
+			throw new Error('Invalid asset payment circuit amounts');
+		}
+		for (const [key, value] of Object.entries(parts)) {
+			if (
+				!/^[0-9a-f]{64}:offered-(0|[1-9][0-9]*)$/.test(key) ||
+				typeof value !== 'string' ||
+				!/^[1-9][0-9]*$/.test(value) ||
+				BigInt(value) > U64_MAX
+			) {
+				throw new Error('Invalid asset payment circuit amount');
+			}
+		}
+		return { ...(parts as Record<string, string>) };
+	}
+
+	/** What the HTLCs of an asset payment still out are worth, together. */
+	private auxiliaryAmountInFlight(
+		view: IOutgoingPaymentResolution,
+		payment?: IPaymentInfo
+	): bigint {
+		const parts = this.auxiliaryPartAmounts(payment);
+		return view.htlcs
+			.filter(LightningNode.htlcViewInFlight)
+			.reduce((sum, entry) => {
+				const amount =
+					parts[`${entry.channelId.toString('hex')}:offered-${entry.htlcId}`];
+				if (!amount) {
+					throw new Error('Quoted asset circuit amount is unavailable');
+				}
+				return sum + BigInt(amount);
+			}, 0n);
+	}
+
 	private assertHashUnpaid(
 		paymentHash: Buffer,
 		inFlight: 'any-pending' | 'outgoing-pending' | 'mpp-part',
-		totalMsat?: bigint
+		totalMsat?: bigint,
+		assetParts = false
 	): void {
 		const hashHex = paymentHash.toString('hex');
 		const completed = (): LightningPaymentError =>
@@ -33147,10 +50607,20 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 				'Payment already in flight for this invoice'
 			);
 		}
+		// A part is not added to a payment with an HTLC on a channel a
+		// restore left out: what that HTLC carried and did is not known here.
+		if (inFlight === 'mpp-part' && view.unresolved) {
+			throw new LightningPaymentError(
+				LightningErrorCode.DUPLICATE_PAYMENT,
+				'Payment already in flight for this invoice'
+			);
+		}
 		if (
 			inFlight === 'mpp-part' &&
 			totalMsat !== undefined &&
-			LightningNode.viewAmountInFlight(view) >= totalMsat
+			(assetParts
+				? this.auxiliaryAmountInFlight(view, existingPayment)
+				: LightningNode.viewAmountInFlight(view)) >= totalMsat
 		) {
 			throw new LightningPaymentError(
 				LightningErrorCode.DUPLICATE_PAYMENT,
@@ -33250,7 +50720,17 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					// revocation never comes, and the commitment that went to
 					// chain carries no output for it. A CLOSED channel has
 					// nothing left to resolve.
-					terminal = channelState === ChannelState.CLOSED;
+					//
+					// Asset channels: the monitor says such an HTLC has ended
+					// once the commitment that confirmed is there for good,
+					// whatever the other outputs of the channel still wait for.
+					terminal =
+						channelState === ChannelState.CLOSED ||
+						this.channelManager.auxiliaryHtlcChainEnding(
+							channelId,
+							HtlcDirection.OFFERED,
+							htlc.id
+						) !== undefined;
 					state = terminal ? 'onchain-resolved' : 'onchain-pending';
 				} else if (htlc.state === HtlcState.FULFILLED) {
 					state = 'fulfilled';
@@ -33276,6 +50756,10 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// Mapped HTLCs the channel no longer carries: the channel went to
 		// chain (its monitor answers) or is gone entirely (fully resolved, so
 		// no further outcome is possible).
+		const offered = new Map<
+			string,
+			ReturnType<ChannelManager['assetPaymentsOffered']>
+		>();
 		for (const [key, mappedHash] of this.htlcPaymentMap) {
 			if (mappedHash !== hashHex || views.has(key)) continue;
 			const [channelIdHex, rest] = key.split(':offered-');
@@ -33288,6 +50772,34 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			}
 			const channelId = Buffer.from(channelIdHex, 'hex');
 			const channel = this.channelManager.getChannel(channelId);
+			const profile =
+				!channel &&
+				this.profileOutgoingView(channelId, htlcId, paymentHash, key, offered);
+			if (profile) {
+				views.set(key, profile);
+				continue;
+			}
+			const final =
+				!channel &&
+				this.channelManager.finalOfferedHtlc(channelIdHex, htlcId, paymentHash);
+			if (final) {
+				const fulfilled = this.preimages.has(hashHex);
+				views.set(key, {
+					channelId,
+					htlcId,
+					amountMsat: final.amountMsat,
+					cltvExpiry: final.cltvExpiry,
+					state: fulfilled
+						? 'fulfilled'
+						: final.terminal
+						? 'onchain-resolved'
+						: final.onChain
+						? 'onchain-pending'
+						: 'offered',
+					terminal: fulfilled || final.terminal
+				});
+				continue;
+			}
 			const monitor = this.channelManager.getMonitor(channelId);
 			const tracked = monitor
 				?.getTrackedOutputs()
@@ -33353,8 +50865,89 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			resolved:
 				status !== PaymentStatus.PENDING && htlcs.every((h) => h.terminal),
 			latestOutstandingExpiry,
-			preimage
+			preimage,
+			// A restore left the channel of its HTLC out: the peer still has
+			// it, and what it did with it is not known to this wallet.
+			...(status === PaymentStatus.PENDING && payment?.unresolved
+				? { unresolved: payment.unresolved }
+				: {})
 		};
+	}
+
+	/**
+	 * A mapped part on a channel of the private splice profile, by its stored
+	 * opening whatever the switch (#2187 Step 4a, section 10 with v1.1 MUST-3
+	 * and SHOULD-1), or undefined for any other channel. It is never terminal
+	 * until fulfilled: 'fulfilled' with its preimage stored, else
+	 * 'onchain-pending' once the channel goes to the chain (Step 6 resolves
+	 * it), else 'offered'. Every other end deletes the mapping first, so a
+	 * fulfil is never read as a fail. A read that throws reads 'offered' and
+	 * is not rethrown: this view runs inside each block and
+	 * awaitPaymentResolution's timer.
+	 */
+	private profileOutgoingView(
+		channelId: Buffer,
+		htlcId: bigint,
+		paymentHash: Buffer,
+		key: string,
+		offered: Map<string, ReturnType<ChannelManager['assetPaymentsOffered']>>
+	): IOutgoingHtlcView | undefined {
+		const hex = channelId.toString('hex');
+		const hashHex = paymentHash.toString('hex');
+		// What the part's record says it carries, when the outbox cannot.
+		const recorded = (): bigint => {
+			const payment = this.payments.get(hashHex);
+			try {
+				const wire = this.auxiliaryPartsSent(payment)?.[key]?.wire;
+				return wire !== undefined ? BigInt(wire) : payment?.amountMsat ?? 0n;
+			} catch {
+				return payment?.amountMsat ?? 0n;
+			}
+		};
+		try {
+			if (!this.channelManager['assetProfileChannel'](hex)) return undefined;
+			if (!offered.has(hex))
+				offered.set(hex, this.channelManager.assetPaymentsOffered(channelId));
+			const htlc = offered
+				.get(hex)
+				?.htlcs.find(
+					(h): boolean => h.id === htlcId && h.paymentHash.equals(paymentHash)
+				);
+			const fulfilled = this.preimages.has(hashHex);
+			const closing =
+				!fulfilled && this.channelManager['finalChannelClosing'](hex);
+			// #2187 Step 6a (section 5): the chain's timeout ends it.
+			const timedOut =
+				closing &&
+				this.channelManager.assetPaymentsOfferedEnd(
+					channelId,
+					htlcId,
+					paymentHash
+				)?.end === 'timed-out';
+			return {
+				channelId,
+				htlcId,
+				amountMsat: htlc?.amountMsat ?? recorded(),
+				cltvExpiry: htlc?.cltvExpiry ?? 0,
+				state: fulfilled
+					? 'fulfilled'
+					: timedOut
+					? 'onchain-resolved'
+					: closing
+					? 'onchain-pending'
+					: 'offered',
+				terminal: fulfilled || timedOut
+			};
+		} catch {
+			return {
+				channelId,
+				htlcId,
+				amountMsat: recorded(),
+				cltvExpiry: 0,
+				state: 'offered',
+				terminal: false
+			};
+		}
 	}
 
 	/**
@@ -33371,6 +50964,13 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		if (this._destroyed) return Promise.reject(new Error('Node destroyed'));
 		const first = this.getOutgoingHtlcs(paymentHash);
 		if (first.resolved) return Promise.resolve(first);
+		// Nothing this wallet holds will ever resolve it: said now, in place
+		// of a wait that cannot end.
+		if (first.unresolved) {
+			return Promise.reject(
+				new PaymentUnresolvedError(paymentHash, first.unresolved, first)
+			);
+		}
 		const hashHex = paymentHash.toString('hex');
 
 		return new Promise<IOutgoingPaymentResolution>((resolve, reject) => {
@@ -33614,7 +51214,7 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		amountMsat?: bigint,
 		maxCltvExpiryHeight?: number
 	): Promise<IPaymentInfo> {
-		const invoice = decodeInvoice(invoiceStr);
+		const invoice = this.decodeBolt11(invoiceStr);
 		const paymentHashHex = invoice.paymentHash.toString('hex');
 
 		return new Promise<IPaymentInfo>((resolve, reject) => {
@@ -33834,9 +51434,29 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		let localBalanceMsat = 0n;
 		let remoteBalanceMsat = 0n;
 		let unsettledBalanceMsat = 0n;
+		// What this node has on its side of asset channels. That bitcoin only
+		// carries asset outputs: it cannot be sent or received over Lightning,
+		// so it is counted apart from every figure above, and reported only
+		// by a node that has such a channel.
+		let auxiliaryBalanceMsat: bigint | undefined;
+		// Channels held on an adopted splice that can never confirm (issue
+		// #2248), present only when one is.
+		let conflictedBalanceMsat: bigint | undefined;
+		let conflictedIncludesSplice = false;
 
 		for (const channel of this.channelManager.listChannels()) {
 			const state = channel.getFullState();
+			if (state.auxiliaryState !== undefined) {
+				const effective =
+					state.state === ChannelState.AWAITING_REESTABLISH
+						? state.preReestablishState ?? state.state
+						: state.state;
+				if (effective === ChannelState.NORMAL) {
+					auxiliaryBalanceMsat =
+						(auxiliaryBalanceMsat ?? 0n) + state.localBalanceMsat;
+				}
+				continue;
+			}
 			// Accounting classifies by EFFECTIVE state: the splice's accounting
 			// phase survives a disconnect (AWAITING_REESTABLISH wrapping
 			// SPLICING), or a splice-out would bounce back to its full
@@ -33847,18 +51467,29 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 					? state.preReestablishState ?? state.state
 					: state.state;
 			if (effState === ChannelState.SPLICING) {
+				// Parked splices (taproot, pre point-of-no-return) live entirely
+				// in the splicing bucket.
+				if (!channel.isHtlcUsable(true)) continue;
+			} else if (effState !== ChannelState.NORMAL) {
+				continue;
+			}
+			// Held on an adopted splice that can never confirm (issue #2248):
+			// out of the three figures, counted on the funding it spent.
+			const conflicted = conflictedLocalBalanceMsat(state);
+			if (conflicted) {
+				conflictedBalanceMsat = (conflictedBalanceMsat ?? 0n) + conflicted.msat;
+				if (conflicted.includesSplice) conflictedIncludesSplice = true;
+				continue;
+			}
+			if (effState === ChannelState.SPLICING) {
 				// Pay-through splices count at the conservative side of their two
 				// fundings — a splice-out's balance is already committed to
 				// leave; a splice-in's arriving sats sit in the splicing bucket
-				// until the lock. Parked splices (taproot, pre point-of-no-return)
-				// live entirely in the bucket.
-				if (!channel.isHtlcUsable(true)) continue;
+				// until the lock.
 				const pending =
 					channel.getPendingSpliceLocalBalanceMsat() ?? state.localBalanceMsat;
 				localBalanceMsat +=
 					pending < state.localBalanceMsat ? pending : state.localBalanceMsat;
-			} else if (effState !== ChannelState.NORMAL) {
-				continue;
 			} else {
 				localBalanceMsat += state.localBalanceMsat;
 			}
@@ -33873,10 +51504,56 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			}
 		}
 
-		return { localBalanceMsat, remoteBalanceMsat, unsettledBalanceMsat };
+		return {
+			localBalanceMsat,
+			remoteBalanceMsat,
+			unsettledBalanceMsat,
+			...(auxiliaryBalanceMsat !== undefined ? { auxiliaryBalanceMsat } : {}),
+			...(conflictedBalanceMsat !== undefined ? { conflictedBalanceMsat } : {}),
+			...(conflictedIncludesSplice
+				? { conflictedBalanceIncludesSplice: true as const }
+				: {})
+		};
 	}
 
 	// ─────────────── Phase 6: Timeout Safety Nets ───────────────
+
+	/**
+	 * The stuck-scan closes of held channels refused so far (issue #2248),
+	 * `${channelIdHex}:${conflictTxid}:${code}`: one log per hold and arm.
+	 */
+	private _heldStuckCloseRefusals: Set<string> = new Set();
+
+	/**
+	 * A stuck-scan close of a channel held on an adopted zero-conf splice
+	 * that was refused (issue #2248): the scan admits a held channel only
+	 * while its exit is open, and a refusal that still comes is said once
+	 * per hold, never reported as a close. False for a close that went out,
+	 * or a channel not held.
+	 */
+	private heldStuckCloseRefused(
+		state: IChannelState,
+		channelId: Buffer,
+		code: string,
+		result: ChannelResult
+	): boolean {
+		const held = heldSpliceEntry(state);
+		if (result.ok || !held) return false;
+		const key = `${channelId.toString('hex')}:${held.conflict.txid}:${code}`;
+		if (!this._heldStuckCloseRefusals.has(key)) {
+			this._heldStuckCloseRefusals.add(key);
+			this.emitStructuredLog(
+				'channel',
+				'stuck_close_refused_funding_conflict',
+				{
+					channelId: channelId.toString('hex'),
+					code,
+					error: result.error
+				}
+			);
+		}
+		return true;
+	}
 
 	/**
 	 * Scan for channels stuck in intermediate states for too long.
@@ -33898,6 +51575,26 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 			// channel. Never time it out.
 			// (Channel.forceClose refuses too - this skip avoids even trying.)
 			if (mustNotBroadcastCommitment(state)) {
+				continue;
+			}
+			// Held on an adopted zero-conf splice that can never confirm (issue
+			// #2248), with no safe exit: no commitment of it can be mined, so no
+			// timeout here closes anything, and an arm would only claim a close
+			// it did not make. Its trackers are dropped too: a hold that lifts
+			// on a channel disconnected meanwhile must not meet an entry that
+			// aged through the hold and close on the next block. With the exit
+			// open, the arms run as on any channel and close on the earlier
+			// funding.
+			const held = heldSpliceEntry(state) !== null;
+			if (
+				held &&
+				this.channelManager.fundingConflictExit(channelId)?.exit !==
+					'earlier-funding-close'
+			) {
+				const idHex = channelId.toString('hex');
+				this._stuckChannelTracker.delete(`reestablish:${idHex}`);
+				this._stuckChannelTracker.delete(`errored:${idHex}`);
+				this._stuckChannelTracker.delete(`stuck:${idHex}`);
 				continue;
 			}
 			// Restored from a capsule and not yet confirmed against the peer
@@ -33968,16 +51665,28 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 						)
 					) {
 						try {
-							const destScript = bitcoin.payments.p2wpkh({
-								pubkey: this.fundingPubkey
-							}).output!;
-							this._forceCloseWithReason(
+							// The wallet destination every other close pays
+							// (issue #2247). This built the funding-key script
+							// itself, so the monitor of the close swept to an
+							// address the wallet does not scan; the funding key
+							// stays the fallback for a node with no destination.
+							const result = this._forceCloseWithReason(
 								channelId,
-								destScript,
+								this.getSweepDestinationScript(),
 								this.resolveForceCloseFeeRatePerVbyte(),
 								'REESTABLISH_TIMEOUT_FORCE_CLOSED'
 							);
 							this._stuckChannelTracker.delete(reestablishKey);
+							if (
+								this.heldStuckCloseRefused(
+									state,
+									channelId,
+									'REESTABLISH_TIMEOUT_FORCE_CLOSED',
+									result
+								)
+							) {
+								continue;
+							}
 							this.emit('node:error', {
 								code: 'REESTABLISH_TIMEOUT_FORCE_CLOSED',
 								channelId,
@@ -34028,13 +51737,23 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 							// retires the channel instead.
 						} else {
 							try {
-								this._forceCloseWithReason(
+								const result = this._forceCloseWithReason(
 									channelId,
 									this.getSweepDestinationScript(),
 									this.resolveForceCloseFeeRatePerVbyte(),
 									'ERRORED_TIMEOUT_FORCE_CLOSED'
 								);
 								this._stuckChannelTracker.delete(erroredKey);
+								if (
+									this.heldStuckCloseRefused(
+										state,
+										channelId,
+										'ERRORED_TIMEOUT_FORCE_CLOSED',
+										result
+									)
+								) {
+									continue;
+								}
 								this.emit('node:error', {
 									code: 'ERRORED_TIMEOUT_FORCE_CLOSED',
 									channelId,
@@ -34077,18 +51796,26 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 							'STUCK_CHANNEL_FORCE_CLOSED'
 						)
 					) {
-						// Force close the stuck channel
+						// Force close the stuck channel, to the wallet destination
+						// as the reestablishment timeout above (issue #2247).
 						try {
-							const destScript = bitcoin.payments.p2wpkh({
-								pubkey: this.fundingPubkey
-							}).output!;
-							this._forceCloseWithReason(
+							const result = this._forceCloseWithReason(
 								channelId,
-								destScript,
+								this.getSweepDestinationScript(),
 								this.resolveForceCloseFeeRatePerVbyte(),
 								'STUCK_CHANNEL_FORCE_CLOSED'
 							);
 							this._stuckChannelTracker.delete(shutdownKey);
+							if (
+								this.heldStuckCloseRefused(
+									state,
+									channelId,
+									'STUCK_CHANNEL_FORCE_CLOSED',
+									result
+								)
+							) {
+								continue;
+							}
 							this.emit('node:error', {
 								code: 'STUCK_CHANNEL_FORCE_CLOSED',
 								channelId,
@@ -34137,6 +51864,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		// Send update_fee to all channels where we are the opener
 		for (const channel of this.channelManager.listChannels()) {
 			if (channel.getState() !== ChannelState.NORMAL) continue;
+			// A held channel signs nothing (issue #2248): its refusal would only
+			// repeat as UPDATE_FEE_FAILED.
+			if (channel.isFundingConflictHeld()) continue;
 			const state = channel.getFullState();
 			if (state.role !== ChannelRole.OPENER) continue;
 			const channelId = state.channelId || state.temporaryChannelId;
@@ -34523,7 +52253,9 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		for (const channel of this.channelManager.getChannelsByPeer(
 			peerPubkeyHex
 		)) {
-			if (!channel.acceptsNewHtlcs()) continue;
+			if (!channel.acceptsNewHtlcs() || channel.getFullState().auxiliaryState) {
+				continue;
+			}
 			const st = channel.getFullState();
 			if (
 				(st.shortChannelId && st.shortChannelId.equals(scid)) ||
@@ -34536,12 +52268,37 @@ export class LightningNode extends TypedEmitter<LightningNodeEvents> {
 		return undefined;
 	}
 
+	/**
+	 * What this node could send right now to pay a swap's invoice: the
+	 * spendable outbound of every channel that takes an HTLC. An asset
+	 * channel is left out, since its bitcoin only carries asset outputs and
+	 * no ordinary payment goes over it.
+	 */
+	private swapSpendableOutboundMsat(): bigint {
+		return this.channelManager
+			.listChannels()
+			.filter((ch) => ch.acceptsNewHtlcs() && !ch.getFullState().auxiliaryState)
+			.reduce((sum, ch) => sum + ch.getSpendableOutboundMsat(), 0n);
+	}
+
+	/**
+	 * Whether a channel with this peer can carry a swap's payment now. An
+	 * asset channel with it is not one.
+	 */
+	private swapHasUsableChannelWith(nodeId: Buffer): boolean {
+		return this.channelManager
+			.getChannelsByPeer(nodeId.toString('hex'))
+			.some((ch) => ch.acceptsNewHtlcs() && !ch.getFullState().auxiliaryState);
+	}
+
 	private findChannelForPeer(
 		peerPubkeyHex: string,
 		amountMsat?: bigint
 	): Channel | undefined {
 		const channels = this.channelManager.getChannelsByPeer(peerPubkeyHex);
-		const normalChannels = channels.filter((ch) => ch.acceptsNewHtlcs());
+		const normalChannels = channels.filter(
+			(ch) => ch.acceptsNewHtlcs() && !ch.getFullState().auxiliaryState
+		);
 
 		if (normalChannels.length === 0) return undefined;
 		if (normalChannels.length === 1) return normalChannels[0];

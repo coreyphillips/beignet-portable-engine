@@ -51,9 +51,17 @@ async function wait(label, fn, timeout = 120000) {
 			'/Users/coreyphillips/Documents/synonym/beignet',
 		'dist/cli/beignet-node.js'
 	));
-	const { EmbeddedWalletClient } = await import('../../shared/src/index.js');
-	const { createRelay } = await import('../../beignet-relay/relay.js');
-	const WebSocket = require('../../beignet-relay/node_modules/ws');
+	const walletCoreDir =
+		process.env.BEIGNET_WALLET_CORE_DIR ||
+		path.resolve(__dirname, '../../shared');
+	const relayDir =
+		process.env.BEIGNET_RELAY_DIR ||
+		path.resolve(__dirname, '../../beignet-relay');
+	const { EmbeddedWalletClient } = await import(
+		path.join(walletCoreDir, 'src/index.js')
+	);
+	const { createRelay } = await import(path.join(relayDir, 'relay.js'));
+	const WebSocket = require(path.join(relayDir, 'node_modules/ws'));
 	const temp = fs.mkdtempSync(
 		path.join(os.tmpdir(), 'beignet-portable-funded-')
 	);

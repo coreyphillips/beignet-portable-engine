@@ -34,6 +34,7 @@ export enum ChannelActionType {
 	SPLICE_ABORTED = 'SPLICE_ABORTED',
 	SPLICE_REVERTED = 'SPLICE_REVERTED',
 	SPLICE_CONFLICT_REQUEST_READY = 'SPLICE_CONFLICT_REQUEST_READY',
+	FINAL_OPENING_TX_COMPLETE = 'FINAL_OPENING_TX_COMPLETE',
 	TX_SIGNATURES_NEEDED = 'TX_SIGNATURES_NEEDED',
 	SPLICE_TX_SIGNATURES_NEEDED = 'SPLICE_TX_SIGNATURES_NEEDED',
 	SPLICE_TX_NEGOTIATED = 'SPLICE_TX_NEGOTIATED',
@@ -181,7 +182,12 @@ export enum ChannelErrorCode {
 	/** The channel type or negotiated features do not support the request. */
 	UNSUPPORTED = 'UNSUPPORTED',
 	/** A v2 open the opener's wallet could not fund. */
-	OPEN_NOT_FUNDED = 'OPEN_NOT_FUNDED'
+	OPEN_NOT_FUNDED = 'OPEN_NOT_FUNDED',
+	/**
+	 * Asset channels: the asset provider could not answer for the commitment
+	 * an update would lead to, so the update was not made.
+	 */
+	ASSET_PROVIDER_REFUSED = 'ASSET_PROVIDER_REFUSED'
 }
 
 export interface IErrorAction {
@@ -423,6 +429,13 @@ export interface ISpliceTxNegotiatedAction {
 export interface IDisconnectPeerAction {
 	type: ChannelActionType.DISCONNECT_PEER;
 	reason: string;
+	/**
+	 * Dial the peer again once the connection has gone, on the backoff a
+	 * connection the peer closed gets (PeerManager.recyclePeer), where a
+	 * plain disconnect cancels any dial. For a refusal that blames no one,
+	 * after which only the next connection brings the channel back.
+	 */
+	recycle?: boolean;
 }
 
 /**
@@ -672,6 +685,7 @@ export type ChannelAction =
 	| ISpliceAbortedAction
 	| ISpliceRevertedAction
 	| ISpliceConflictRequestReadyAction
+	| { type: ChannelActionType.FINAL_OPENING_TX_COMPLETE; channelId: Buffer }
 	| ITxSignaturesNeededAction
 	| ISpliceTxSignaturesNeededAction
 	| ISpliceTxNegotiatedAction

@@ -1,3 +1,27 @@
+# Portable engine validation, 2026-12-28 addendum for 0.47.11
+
+The fork tracks Beignet **0.47.11** at `1e8800914d1b6f5f1e43bf3952847de289c0201b`, npm's `gitHead` for the release. This addendum supersedes the baseline statement of the 2026-11-15 addendum below. Superseded backports (`commitment-builder.ts` upstream #2296, `composite-splice-engine.ts` and `spliceQuote` upstream #2162, `zero-conf.ts`, `cli/types.ts`) were dropped; four files (`channel-manager.ts`, `lightning-node.ts`, `restore-driver.ts`, `sqlite-storage.ts`) were merged by hand; `portable/held-splices.cjs` and held-channel close/signature routes were added; and asset conversion and asset/profile options are pinned off in `portable/runtime.ts`. See `PATCHES.md`.
+
+All on Node 24.22.1:
+- `npm test`: 367 of 367 pass, including the new `held-splices.test.cjs` and `no-asset-options.test.cjs` suites.
+- `npm run check:types` passes, and `npm audit --omit=dev` reports 0 vulnerabilities.
+- `npm run build` prints no esbuild warnings. The built bundle reports `0.47.11-portable`:
+  - `dist/portable.cjs`: 10,763,143 bytes (up from 7,737,630 bytes at `5e9bbfa`, +3,025,513 bytes / +39.1%).
+  - `dist/portable.mjs`: 10,762,710 bytes.
+- The published `beignet@0.47.11` tarball matches npm's integrity hash (`sha512-juR5PTDW...SEdDrA==`) and its `dist/` is byte-identical to a clean local build of `1e880091`.
+- Upstream's TypeScript compiler (`tsc --noEmit`) with this fork's `src/` in place of upstream's `src/` reports 0 errors.
+- Upstream's offline suites ran in an upstream `1e880091` tree with this fork's `src/` in place of its own:
+  - `test:cli`: 3,131 passing, 4 failing (2 expected `asset-goldens.test.ts` cases where the fork defaults `isPrivate: true`, plus 1 `porch-relay.test.ts` 2s timer timeout and 1 `payment-queue-restart.test.ts` case).
+  - Targeted `#2248` and Lightning tests (`*conflict*`, `commitment-builder*`, `onion*`, `peer-pong-timeout*`, `invoice*`): 614 of 614 pass.
+- Live regtest scripts ran against the Docker `bitcoin`, `electrum` and `cln` containers, with the published `beignet@0.47.11` primary, wallet-core `169406b`, and a stand-in byte relay:
+  - Upgrade, downgrade, and cancelled-deposit check (`0.41.0` -> `0.47.11` -> `0.41.0` -> `0.47.11`): wallet name (`Chicory Phone 🍩`), channel, balance, payments, and open receive request survived the upgrade; going back to `0.41.0` opened the schema-21 database and paid cleanly; a cancelled 0-conf splice-in deposit (`59,253` sats on a `99,500`-sat channel) moved through `checking` (1 conf) to `held` (6 confs) with `heldSats: 99500`, persisted across restart, force closed on the earlier funding, and swept `99,137` sats back after 146 blocks with the hold cleared.
+  - `test:regtest`: all checks pass (BOLT8 relay, unified receive, outbound route, capped send, external splice + restart + chain proof, stranger direct funding unpaired splice).
+  - `test:regtest:channelize`: all checks pass.
+  - `test:regtest:send-max`: all cases pass (including `cln`).
+  - `test:regtest:porch`: all checks pass.
+
+Not run: the full upstream `test:lightning` suite (~10,600+ tests), the FFOR live suites (`regtest-ffor.cjs` and its worker/native variants), Tor-mode routing, and a phone/emulator build of this bundle (covered in Chicory's release PR).
+
 # Portable engine validation, 2026-11-15 addendum for 0.41.0
 
 The fork tracks Beignet **0.41.0** at `fbdd109ec47f7e479cc6cae9cdf9c69c1d132465`, npm's `gitHead` for the release. That is the version bump #2091, whose `src/` is the same as the merge of #2090, `c70bffb0`. This addendum supersedes the baseline statement of the 0.38.4 addendum below. Six hunks were merged by hand and one hunk is new (`decode.ts`, for saved receive requests); see `PATCHES.md`.

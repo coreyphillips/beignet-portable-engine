@@ -95,7 +95,17 @@ export enum BeignetCustomSubtype {
 	 *  reason. */
 	SPLICE_CONFLICT_ACK = 65,
 	FFOR_RECEIVE_REQUEST = 80,
-	FFOR_RECEIVE_RESPONSE = 81
+	FFOR_RECEIVE_RESPONSE = 81,
+	ASSET_OPEN = 96,
+	ASSET_OPEN_CONSENT = 97,
+	ASSET_SPLICE = 98,
+	ASSET_SPLICE_CONSENT = 99,
+	ASSET_UPDATE = 100,
+	/** A cooperative close of an asset channel of the splice profile (#2226):
+	 *  a channel id, then an asset opening frame. */
+	ASSET_CLOSE = 101,
+	/** The same close's consents: a channel id, then a consent. */
+	ASSET_CLOSE_CONSENT = 102
 }
 
 export interface ICustomMessage {
