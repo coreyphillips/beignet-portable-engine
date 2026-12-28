@@ -10,6 +10,12 @@ import { ShaChainStore } from '../keys/shachain';
 import type { IChannelBasepoints } from '../keys/derivation';
 import type { IFforEpochRecord } from '../ffor/types';
 import type { IChannelConfig, IHtlcEntry, IHtlcSnapshotEntry } from './types';
+import type { IAuxiliaryForwardLegResolution } from './auxiliary-forward';
+import type {
+	IAuxiliaryCommitmentData,
+	IChannelAuxiliaryProvider,
+	IChannelAuxiliaryState
+} from './auxiliary';
 import {
 	ChannelState,
 	ChannelRole,
@@ -282,6 +288,80 @@ export type ChannelCloseReason =
 	| 'FORWARD_TIMEOUT_FORCE_CLOSE'
 	| 'HTLC_EXPIRY_FORCE_CLOSE';
 
+/**
+ * Our commitment on the funding an adopted zero-conf splice spent (issue
+ * #2248), kept on the splice's `unconfirmedSpliceTxs` entry from the
+ * adoption until the chain takes the splice.
+ *
+ * A zero-conf channel adopts a splice at tx_signatures, and the adoption
+ * replaces the peer's signature over our commitment on the earlier funding
+ * with its signature over the commitment on the splice's own output. Should
+ * a competing spend of one of the splice's inputs confirm, the splice can
+ * never be mined, and our commitment on the earlier funding, at the
+ * adoption's number and while no secret past it has left, is the one
+ * unilateral exit the channel has. This keeps what that commitment needs
+ * and the adopted state no longer holds; the HTLC set, the commitment
+ * number and every other key are the live channel's (previousFundingView).
+ */
+export interface ISplicePreviousFunding {
+	/** The earlier funding outpoint (txid internal byte order). */
+	fundingTxid: Buffer;
+	fundingOutputIndex: number;
+	fundingSatoshis: bigint;
+	/**
+	 * The peer's funding key on the earlier funding. A peer may send a fresh
+	 * one in each splice (CLN and LDK do); ours never changes.
+	 */
+	remoteFundingPubkey: Buffer;
+	/**
+	 * The earlier funding's balance minus the adopted one's, signed, never an
+	 * absolute balance: an add sent after the adoption leaves
+	 * `localBalanceMsat` on both fundings alike, so live plus offset stays
+	 * right where an absolute figure would count the add twice.
+	 */
+	localOffsetMsat: bigint;
+	remoteOffsetMsat: bigint;
+	/**
+	 * The peer's signatures over our commitment on the earlier funding at
+	 * `localCommitmentNumber`. The commitment_signed that moves the channel
+	 * past that number deletes both, in the write its revoke_and_ack waits on:
+	 * the secret then sent revokes that commitment on every funding.
+	 */
+	remoteCommitmentSignature?: Buffer;
+	remoteHtlcSignatures?: Buffer[];
+	/**
+	 * The feerate and lease height those signatures cover, as recorded where
+	 * the commitment_signed carrying them was verified. The adopted values
+	 * come from the splice-side record and fall back to the live fee state
+	 * when it carries none, so they are kept here rather than assumed equal.
+	 * Absent on a row that never recorded them; the view then reads live.
+	 */
+	lastSignedCommitFeeratePerKw?: number;
+	lastSignedCommitLeaseBlockheight?: number;
+	/** Our commitment number at the adoption. Kept after the signatures go. */
+	localCommitmentNumber: bigint;
+}
+
+/**
+ * A confirmed competing spend of one of an adopted zero-conf splice's inputs
+ * (issue #2248), recorded on the splice's `unconfirmedSpliceTxs` entry once
+ * it is SPLICE_CONFLICT_DEPTH deep. The splice can then never be mined, nor
+ * can any commitment on its output, so the channel is held: the entry and
+ * every later one are no longer rebroadcast, and the record stays until the
+ * chain shows the splice, in the mempool or in a block, or the funding watch
+ * reports it confirmed. Only the node's own chain reads write or clear it.
+ */
+export interface IAdoptedSpliceConflict {
+	/** The competing spend, display byte order. */
+	txid: string;
+	/** The splice input it spends. */
+	inputIndex: number;
+	/** The height of the block holding it. */
+	height: number;
+	/** When this node recorded it (ms since the epoch). */
+	at: number;
+}
+
 export interface IChannelState {
 	/** Identity */
 	channelId: Buffer | null;
@@ -290,6 +370,36 @@ export interface IChannelState {
 	state: ChannelState;
 
 	/** Funding */
+	/**
+	 * Asset channels only: the asset commitment root the 2-of-2 taproot
+	 * funding key commits to. Absent on every other channel, where the
+	 * funding key has no script path.
+	 */
+	fundingTaprootMerkleRoot?: Buffer;
+	/**
+	 * Asset channels only: the asset state, journaled with the Bitcoin
+	 * commitment and revocation state in the same row. Its presence is what
+	 * makes a channel an asset channel.
+	 */
+	auxiliaryState?: IChannelAuxiliaryState;
+	/** Runtime only, never stored: the provider, reattached on every restore. */
+	auxiliaryProvider?: IChannelAuxiliaryProvider;
+	/**
+	 * Runtime only, never stored: the provider's last answer for a commitment
+	 * of each side, with a digest of everything it was asked. The same
+	 * commitment asked about again gets the same answer without a second
+	 * call, so the view a signature was made or verified against is the view
+	 * that is stored. See applyAuxiliaryCommitment.
+	 */
+	auxiliaryAnswers?: Map<
+		'local' | 'remote',
+		{ asked: string; answer: IAuxiliaryCommitmentData }
+	>;
+	/**
+	 * Asset channels only: the custom records of the last commitment_signed
+	 * sent, so a retransmission carries the same asset signatures.
+	 */
+	lastSentAuxiliaryRecords?: ReadonlyMap<bigint, Buffer>;
 	fundingSatoshis: bigint;
 	pushMsat: bigint;
 	fundingTxid: Buffer | null;
@@ -489,6 +599,17 @@ export interface IChannelState {
 	signedLocalRemovals?: IHtlcEntry[];
 
 	/**
+	 * Issue #2098, step 5: the ends of the legs of forwards with an asset leg
+	 * that left this channel, or were never offered for an HTLC that came in
+	 * on it, kept until the host's onForwardLegResolved has taken them, after
+	 * a restart too. Keyed by `incoming:<HTLC id>`, `outgoing:<HTLC id>` or
+	 * `never-offered:<incoming HTLC id>`. Optional: absent means none, so a
+	 * row outside such a forward is byte for byte what it was. A build that
+	 * does not know the field drops it.
+	 */
+	forwardLegEnds?: Map<string, IAuxiliaryForwardLegResolution>;
+
+	/**
 	 * Per-remote-commitment HTLC snapshots, keyed by remote commitment number.
 	 * Records which HTLCs were present in each remote commitment we signed, so
 	 * that if the counterparty broadcasts a REVOKED commitment whose HTLCs have
@@ -522,6 +643,9 @@ export interface IChannelState {
 	/** Cached remote signature on our latest commitment */
 	remoteCommitmentSignature: Buffer | null;
 	remoteHtlcSignatures: Buffer[];
+
+	/** Commitment format recorded for a final Bitcoin channel. Absent on legacy channels. */
+	readonly commitmentProfile?: 'simple-taproot-final';
 
 	/** Negotiated channel type (feature bitmap) */
 	channelType: Buffer | null;
@@ -787,9 +911,18 @@ export interface IChannelState {
 	 * the BOLT 2 obligation to (re)broadcast the transaction does not. The
 	 * adoption appends here and the funding watch's confirmation removes.
 	 * `txid` is internal byte order. Optional for rows written before the
-	 * field existed (treated as empty).
+	 * field existed (treated as empty). `previous` is what the adoption
+	 * retired (issue #2248), absent on entries adopted before it was kept.
+	 * `conflict` is the confirmed competing spend that made the splice
+	 * unminable (issue #2248): the entry, and every later one, is then held
+	 * and no longer rebroadcast, until the chain shows the splice.
 	 */
-	unconfirmedSpliceTxs?: Array<{ txid: Buffer; txHex: string }>;
+	unconfirmedSpliceTxs?: Array<{
+		txid: Buffer;
+		txHex: string;
+		previous?: ISplicePreviousFunding;
+		conflict?: IAdoptedSpliceConflict;
+	}>;
 	/**
 	 * Splices this channel reverted because an input was spent elsewhere and
 	 * the spend confirmed SPLICE_CONFLICT_DEPTH deep (issue #760), newest

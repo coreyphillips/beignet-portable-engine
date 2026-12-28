@@ -24,6 +24,25 @@ function sendRoutes({ node, channelsWithFunding, failure }) {
 			if (!body.channelId) failure('INVALID_PARAMS', 'channelId required');
 			return node.closeChannel(body.channelId, body.acceptStaleStateRisk === true, body.address);
 		},
+		'POST /channel/forceclose': (body) => {
+			if (!body.channelId) failure('INVALID_PARAMS', 'channelId required');
+			const result = node.forceCloseChannel(body.channelId, body.acceptStaleStateRisk === true);
+			if (!result.ok) failure('FORCE_CLOSE_FAILED', result.error || 'Force close failed', 409);
+			return { forceClosed: true, commitmentTxid: result.commitmentTxid };
+		},
+		'POST /channel/export-earlier-signature': (body) => {
+			if (!body.channelId) failure('INVALID_PARAMS', 'channelId required');
+			return node.exportEarlierSignature(body.channelId);
+		},
+		'POST /channel/import-earlier-signature': (body) => {
+			if (!body.channelId) failure('INVALID_PARAMS', 'channelId required');
+			const operator = {};
+			if (body.earlierFundingSatoshis !== undefined)
+				operator.earlierFundingSatoshis = body.earlierFundingSatoshis;
+			if (body.localOffsetMsat !== undefined)
+				operator.localOffsetMsat = body.localOffsetMsat;
+			return node.importEarlierSignature(body.channelId, body.file, operator);
+		},
 		'POST /tx/sweep/prepare': (body) => node.prepareOnchainSweep({
 			requestId: body.requestId, address: body.address, satsPerVbyte: body.satsPerVbyte,
 			inputOutpoints: body.inputOutpoints, debitSats: body.debitSats, maxFeeSats: body.maxFeeSats

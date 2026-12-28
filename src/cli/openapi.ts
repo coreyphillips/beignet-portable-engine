@@ -274,6 +274,34 @@ export function getOpenApiSpec(): Record<string, unknown> {
 					}
 				}
 			},
+			'/extensions': {
+				get: {
+					summary:
+						'Host extensions running in this daemon (docs/EXTENSIONS.md): the state of each and the routes it serves under /x/<id>. Those routes appear in this document only as served by a daemon that runs the extension',
+					tags: ['Node'],
+					responses: {
+						'200': {
+							description:
+								'The extension contract this engine provides, and one entry per extension named at start',
+							content: jsonContent({
+								type: 'object',
+								required: ['api', 'extensions'],
+								properties: {
+									api: {
+										type: 'string',
+										description:
+											"The contract version, 'beignet-extension-api/1'"
+									},
+									extensions: {
+										type: 'array',
+										items: { $ref: '#/components/schemas/ExtensionInfo' }
+									}
+								}
+							})
+						}
+					}
+				}
+			},
 			'/watchtower/add': {
 				post: {
 					summary: 'Add a watchtower (pubkey@host:port, LND altruist tower)',
@@ -1099,6 +1127,355 @@ export function getOpenApiSpec(): Record<string, unknown> {
 					}
 				}
 			},
+			'/channel/export-earlier-signature': {
+				post: {
+					summary:
+						"Export this node's cached signature over the peer's commitment (issue #2248), for a peer held on a zero-conf splice it adopted before it kept its own copy: the file its import-earlier-signature reads. Read only. Any commitment_signed this node sends on the channel replaces the cache and makes the export useless, so take it before this node signs again there, best with the daemon stopped (channel export-earlier-signature --offline). A taproot channel, or one where nothing was sent, is refused with EARLIER_SIGNATURE_EXPORT_REFUSED (409).",
+					tags: ['Channels'],
+					requestBody: bodyContent({ channelId: 'string' }),
+					responses: {
+						'200': {
+							description: 'The export file',
+							content: jsonContent({
+								type: 'object',
+								required: [
+									'version',
+									'channelId',
+									'commitmentSignature',
+									'htlcSignatures',
+									'remoteCommitmentNumber',
+									'lastSentWasRevoke',
+									'fundingPubkey'
+								],
+								properties: {
+									version: { type: 'integer', enum: [1] },
+									channelId: { type: 'string' },
+									commitmentSignature: {
+										type: 'string',
+										description: '64-byte compact signature, hex'
+									},
+									htlcSignatures: {
+										type: 'array',
+										items: { type: 'string' }
+									},
+									remoteCommitmentNumber: {
+										type: 'string',
+										description: 'Decimal'
+									},
+									lastSentWasRevoke: { type: 'boolean' },
+									fundingPubkey: {
+										type: 'string',
+										description:
+											"This node's funding key, 33 bytes hex: the importer only cross-checks it"
+									}
+								}
+							})
+						}
+					}
+				}
+			},
+			'/channel/import-earlier-signature': {
+				post: {
+					summary:
+						"Import the peer's export onto a channel held on a zero-conf splice adopted before 0.47.1 kept the earlier funding's record (issue #2248), so its exit on the earlier funding opens. Nothing is taken from the file but the peer's two signatures: the earlier funding's key comes from the kept splice, its value is pinned by this node's own signature on the splice (from the chain, or earlierFundingSatoshis), and the split by this node's own cached signature over the peer's earlier commitment, or else by localOffsetMsat (the earlier funding's balance minus the adopted one's, negative for a splice-in of ours). The record is written only when the exit's gate passes on it. A channel already force closed on the dead splice is re-driven onto the earlier funding (redriven). After an import the automatic closes may close the channel on the earlier funding at the next block. Each refusal is EARLIER_SIGNATURE_IMPORT_REFUSED (409) with the check that failed, and nothing is written; a node whose chain watcher did not start in this run, or whose restored funding watches were not read within 60 s, is CHAIN_NOT_SYNCED (503).",
+					tags: ['Channels'],
+					requestBody: {
+						content: {
+							'application/json': {
+								schema: {
+									type: 'object',
+									required: ['channelId', 'file'],
+									properties: {
+										channelId: { type: 'string' },
+										file: {
+											type: 'object',
+											description:
+												'The export, exactly its seven keys (POST /channel/export-earlier-signature on the peer)'
+										},
+										earlierFundingSatoshis: {
+											type: 'integer',
+											description:
+												"The earlier funding's value, when the chain does not give it; pinned by this node's own signature on the splice"
+										},
+										localOffsetMsat: {
+											type: 'string',
+											description:
+												"This side's offset in msat, a signed decimal string, from the operator's own records of the splice"
+										}
+									}
+								}
+							}
+						}
+					},
+					responses: {
+						'200': {
+							description: 'Imported',
+							content: jsonContent({
+								type: 'object',
+								required: [
+									'imported',
+									'exit',
+									'localCommitmentNumber',
+									'redriven'
+								],
+								properties: {
+									imported: { type: 'boolean', enum: [true] },
+									exit: { type: 'string', enum: ['earlier-funding-close'] },
+									localCommitmentNumber: {
+										type: 'string',
+										description: 'Decimal'
+									},
+									redriven: { type: 'boolean' }
+								}
+							})
+						}
+					}
+				}
+			},
+			'/channel/conversion-start': {
+				post: {
+					summary:
+						"Start converting a generation 6 channel to its other type under the host's agreement (#2151 E1): the host proposes the terms, both engines check them and both hosts confirm them. It answers once the terms are sent, with the attempt id, the terms digest and the direction, and the conversion goes on with the peer. Either side may start.",
+					description:
+						'It answers once the terms are sent or the attempt ends: at most the 60 s deadline plus one 15 s host bound, and longer only while the channel\'s update queues are busy. The start is not cancelled when its caller goes away. A retry while it runs is refused with "A conversion of this channel is in progress" (409), and the first start goes on. A retry after the attempt ended starts a new attempt under the same reference. GET /channel\'s conversion is pending with its attempt, and an end before its record is withdrawn with the reason.',
+					tags: ['Channels'],
+					// bodyContent with the reference's bound.
+					requestBody: {
+						content: {
+							'application/json': {
+								schema: {
+									type: 'object',
+									properties: {
+										channelId: { type: 'string' },
+										reference: {
+											type: 'string',
+											pattern: '^([0-9a-fA-F]{2}){1,64}$',
+											description:
+												"The host's agreement reference, 1 to 64 bytes in hex"
+										}
+									},
+									required: ['channelId', 'reference']
+								}
+							}
+						}
+					},
+					responses: {
+						'200': {
+							description: 'The terms were sent',
+							content: jsonContent({
+								type: 'object',
+								required: [
+									'started',
+									'channelId',
+									'attempt',
+									'termsDigest',
+									'direction'
+								],
+								properties: {
+									started: { type: 'boolean', enum: [true] },
+									channelId: { type: 'string' },
+									attempt: {
+										type: 'string',
+										description: 'The attempt id, lowercase hex'
+									},
+									termsDigest: {
+										type: 'string',
+										description: 'The digest of the terms sent, lowercase hex'
+									},
+									direction: { type: 'string', enum: ['to-plain', 'to-asset'] }
+								}
+							})
+						},
+						'400': {
+							description:
+								'INVALID_PARAMS: channelId missing or malformed, or reference not 1 to 64 bytes in hex'
+						},
+						'404': { description: 'CHANNEL_NOT_FOUND' },
+						'409': {
+							description:
+								'CONVERSION_START_REFUSED: the engine would not start, or the attempt ended before its terms were sent; the message says why'
+						}
+					}
+				}
+			},
+			'/channel/conversion-cancel': {
+				post: {
+					summary:
+						"Cancel the channel's released asset conversion (#2151 Step 6c1): the host signs this side's own double-spend of its reserved input, and both sides go back to the channel's old type once it is 6 blocks deep. A repeat answers the recorded cancel with repeated: true and broadcasts it again; it never signs another. Without satsPerVbyte the node's conversion feerate estimate is the target; the cancel always pays at least the candidate's whole fee plus 1 sat per vbyte of its own size.",
+					tags: ['Channels'],
+					// bodyContent with satsPerVbyte's cap (the owner's 6c decision).
+					requestBody: {
+						content: {
+							'application/json': {
+								schema: {
+									type: 'object',
+									properties: {
+										channelId: { type: 'string' },
+										satsPerVbyte: { type: 'number', maximum: 1000 }
+									},
+									required: ['channelId']
+								}
+							}
+						}
+					},
+					responses: {
+						'200': {
+							description: 'The recorded cancel',
+							content: jsonContent({
+								type: 'object',
+								required: [
+									'cancelled',
+									'repeated',
+									'channelId',
+									'candidateTxid',
+									'cancelTxid',
+									'spends',
+									'feeSats',
+									'satsPerVbyte',
+									'broadcastOk',
+									'revertsAtDepth'
+								],
+								properties: {
+									cancelled: { type: 'boolean', enum: [true] },
+									repeated: {
+										type: 'boolean',
+										description:
+											'A cancel was already recorded; this is that one, broadcast again'
+									},
+									channelId: { type: 'string' },
+									candidateTxid: { type: 'string' },
+									cancelTxid: { type: 'string' },
+									spends: {
+										type: 'array',
+										items: { type: 'string' },
+										description:
+											"<txid>:<vout> of this side's reserved inputs the cancel spends"
+									},
+									feeSats: { type: 'integer' },
+									satsPerVbyte: {
+										type: 'number',
+										description: 'The fee over the vsize, to one decimal'
+									},
+									broadcastOk: {
+										type: 'boolean',
+										description:
+											'Whether the broadcast reached the network (a duplicate rejection counts as success); the cancel is rebroadcast each block either way'
+									},
+									broadcastError: {
+										type: 'string',
+										description:
+											"The backend's reason when broadcastOk is false"
+									},
+									revertsAtDepth: {
+										type: 'integer',
+										description: 'The depth at which both sides revert'
+									}
+								}
+							})
+						},
+						'400': {
+							description:
+								'INVALID_PARAMS: channelId missing or malformed, or satsPerVbyte not a positive number or above 1000'
+						},
+						'404': { description: 'CHANNEL_NOT_FOUND' },
+						'409': {
+							description:
+								'CONVERSION_CANCEL_REFUSED: the engine would not cancel; the message says why'
+						}
+					}
+				}
+			},
+			'/channel/conversion-bump': {
+				post: {
+					summary:
+						"Raise the fee of the channel's released asset conversion with a child transaction (#2151 Step 6d): the host signs a spend of this side's own output of the candidate, so the candidate and the child together pay the target. Only the side that pays the conversion's funding fee may bump. A repeat answers the recorded child (repeated: true) and broadcasts it again. Without satsPerVbyte the node's conversion feerate estimate is the target.",
+					tags: ['Channels'],
+					// bodyContent with satsPerVbyte's cap, the cancel's.
+					requestBody: {
+						content: {
+							'application/json': {
+								schema: {
+									type: 'object',
+									properties: {
+										channelId: { type: 'string' },
+										satsPerVbyte: { type: 'number', maximum: 1000 }
+									},
+									required: ['channelId']
+								}
+							}
+						}
+					},
+					responses: {
+						'200': {
+							description: 'The recorded child',
+							content: jsonContent({
+								type: 'object',
+								required: [
+									'bumped',
+									'repeated',
+									'channelId',
+									'candidateTxid',
+									'childTxid',
+									'spends',
+									'feeSats',
+									'packageFeeSats',
+									'packageSatsPerVbyte',
+									'broadcastOk'
+								],
+								properties: {
+									bumped: { type: 'boolean', enum: [true] },
+									repeated: {
+										type: 'boolean',
+										description:
+											'A child was already recorded; this is that one, broadcast again after the candidate'
+									},
+									channelId: { type: 'string' },
+									candidateTxid: { type: 'string' },
+									childTxid: { type: 'string' },
+									spends: {
+										type: 'array',
+										items: { type: 'string' },
+										description:
+											'<txid>:<vout> of the candidate outputs the child spends'
+									},
+									feeSats: {
+										type: 'integer',
+										description: "The child's fee"
+									},
+									packageFeeSats: {
+										type: 'integer',
+										description: "The candidate's fee plus the child's"
+									},
+									packageSatsPerVbyte: {
+										type: 'number',
+										description:
+											'packageFeeSats over both vsizes, to one decimal'
+									},
+									broadcastOk: {
+										type: 'boolean',
+										description:
+											"Whether the child's broadcast reached the network (a duplicate rejection counts as success), and the candidate's before it"
+									},
+									broadcastError: {
+										type: 'string',
+										description:
+											"The backend's reason when broadcastOk is false; the candidate's after 'candidate: '"
+									}
+								}
+							})
+						},
+						'400': {
+							description:
+								'INVALID_PARAMS: channelId missing or malformed, or satsPerVbyte not a positive number or above 1000'
+						},
+						'404': { description: 'CHANNEL_NOT_FOUND' },
+						'409': {
+							description:
+								'CONVERSION_BUMP_REFUSED: the engine would not bump; the message says why'
+						}
+					}
+				}
+			},
 			'/channel/update-commitment-feerate': {
 				post: {
 					summary:
@@ -1605,7 +1982,11 @@ export function getOpenApiSpec(): Record<string, unknown> {
 						},
 						'409': {
 							description:
-								'FEE_EXCEEDS_MAX, every route costs more than maxFeeSats / maxFeeMsat; nothing was sent'
+								'FEE_EXCEEDS_MAX, every route costs more than maxFeeSats / maxFeeMsat; nothing was sent. Or PAYMENT_FAILED with a permanent BOLT 4 failure code in error.failureCode; do not retry'
+						},
+						'502': {
+							description:
+								'PAYMENT_FAILED without a permanent failure code, or NO_ROUTE; error.failureCode is set when the payment failed with one'
 						}
 					}
 				}
@@ -2129,10 +2510,11 @@ export function getOpenApiSpec(): Record<string, unknown> {
 			'/backup': {
 				post: {
 					summary:
-						'Create database backup at the canonical destPath (returned as path; a relative destPath resolves against the working directory of the daemon, not the caller), with its seed-derived MAC in <destPath>.hmac (returned as macPath; `beignet restore db` needs it). An existing destPath or MAC file needs overwrite: true; the live database, its sidecars, the instance lock, config.json and daemon.pid are always refused',
+						'Export an authenticated database backup or an encrypted recovery frame for one funded regtest channel of a generation 5 wallet, or any channel of a generation 6 wallet. Admin access required. A relative destPath resolves against the daemon working directory. A database backup returns its macPath and accepts overwrite for existing backup files. With channelId, supply a new destination and omit overwrite. The daemon protects its live database, sidecars, instance lock, config.json and daemon.pid.',
 					tags: ['Node'],
 					requestBody: bodyContent({
 						destPath: 'string',
+						channelId: 'string?',
 						overwrite: 'boolean?'
 					}),
 					responses: {
@@ -2140,11 +2522,13 @@ export function getOpenApiSpec(): Record<string, unknown> {
 							description: 'Backup result',
 							content: jsonContent({
 								type: 'object',
-								required: ['backed_up', 'path', 'macPath'],
+								required: ['backed_up', 'path'],
+								oneOf: [{ required: ['macPath'] }, { required: ['channelId'] }],
 								properties: {
 									backed_up: { type: 'boolean', enum: [true] },
 									path: { type: 'string' },
-									macPath: { type: 'string' }
+									macPath: { type: 'string' },
+									channelId: { type: 'string', pattern: '^[0-9a-f]{64}$' }
 								}
 							})
 						}
@@ -3117,7 +3501,45 @@ export function getOpenApiSpec(): Record<string, unknown> {
 												]
 											},
 											settleUntil: { type: 'integer', nullable: true },
-											lastReason: { type: 'string', nullable: true }
+											lastReason: { type: 'string', nullable: true },
+											refusal: {
+												type: 'object',
+												description:
+													'Present only when the automatic apply was refused for the asset channels the capsule holds, and until a restore is installed. The capsule still waits: POST /recovery/restore-capsule with omitAssetChannels restores without the channels listed',
+												properties: {
+													code: {
+														type: 'string',
+														enum: [
+															'ASSET_RESTORE_REFUSED',
+															'ASSET_PROVIDER_REQUIRED'
+														]
+													},
+													assetChannels: {
+														type: 'array',
+														items: {
+															type: 'object',
+															properties: {
+																channelId: { type: 'string' },
+																peerPubkey: { type: 'string' },
+																capacitySats: { type: 'integer' }
+															}
+														}
+													}
+												}
+											},
+											skippedAssetChannels: {
+												type: 'array',
+												description:
+													'Present only after an automatic apply at Tier 1 that skipped asset entries of the backup: the entries skipped, which were not recovered',
+												items: {
+													type: 'object',
+													properties: {
+														channelId: { type: 'string' },
+														peerPubkey: { type: 'string' },
+														capacitySats: { type: 'integer' }
+													}
+												}
+											}
 										}
 									}
 								}
@@ -3180,7 +3602,8 @@ export function getOpenApiSpec(): Record<string, unknown> {
 					tags: ['Node'],
 					requestBody: bodyContent({
 						confirm: 'boolean',
-						unfenced: 'boolean?'
+						unfenced: 'boolean?',
+						omitAssetChannels: 'boolean?'
 					}),
 					responses: {
 						'200': {
@@ -3229,6 +3652,39 @@ export function getOpenApiSpec(): Record<string, unknown> {
 										properties: {
 											guardians: { type: 'array', items: { type: 'object' } }
 										}
+									},
+									skippedAssetChannels: {
+										type: 'array',
+										description:
+											'Tier 1 without omitAssetChannels: the asset entries of the backup that the recovery skipped, each also in skipped with its reason. Present only when there was one',
+										items: {
+											type: 'object',
+											properties: {
+												channelId: { type: 'string' },
+												peerPubkey: { type: 'string' },
+												capacitySats: { type: 'integer' }
+											}
+										}
+									},
+									omittedAssetChannels: {
+										type: 'array',
+										description:
+											'With omitAssetChannels: the asset channels the capsule held, which were left out of the restore. Present only when there was one',
+										items: {
+											type: 'object',
+											required: ['channelId', 'peerPubkey', 'capacitySats'],
+											properties: {
+												channelId: { type: 'string' },
+												peerPubkey: { type: 'string' },
+												capacitySats: { type: 'integer' }
+											}
+										}
+									},
+									unresolvedPayments: {
+										type: 'array',
+										description:
+											'With omitAssetChannels: the payment hashes of the payments that were in flight on a channel left out. Each stays PENDING and carries `unresolved` on its row. Present only when there was one',
+										items: { type: 'string' }
 									}
 								}
 							})
@@ -4257,7 +4713,7 @@ export function getOpenApiSpec(): Record<string, unknown> {
 			'/events': {
 				get: {
 					summary:
-						'Server-Sent Events stream (payment:received, payment:sent, payment:failed, invoice:settled, the hold-invoice lifecycle events hold:accepted, hold:settled, hold:cancelled (issue #746; each carries paymentHash, state, heldAmountMsat as a decimal string, htlcCount, and the GET /invoices/held expiry fields minFinalCltvExpiry, earliestExpiry, cancelMarginBlocks and cancelHeight (issue #770), hold:cancelled also the reason; hold:accepted fires per new parked part, including partial MPP payments: compare the total with the full expected msat before funding; terminal event totals describe the resolved set), transaction:received, transaction:sent, transaction:confirmed, channel:opening, channel:ready, channel:pending-close, channel:force-closing, channel:closed, channel:resolved, the splice lifecycle splice:complete, splice:aborted, splice:conflicted, splice:reverted (issue #760; channelId plus spliceTxid and conflictTxid where they exist, display order), the channel send stages channel-send:stage (issue #1922; id, compositeId, stage, txid in display order and the abort reason), peer:connect, peer:disconnect (pubkey, plus closedBy peer or us, reason, direction inbound or outbound and uptimeMs when the transport knows the cause), peer:warning (a BOLT 1 warning from a peer: pubkey, channelId or null for a connection-level warning, text; not an error, the connection and channels are unaffected), htlc:forward-refused (a forward the outgoing channel refused to add, failed back with temporary_channel_failure: inChannelId, outChannelId, amountMsat as a decimal string, paymentHash, reason and channelErrorCode when the channel gave one; relayed without htlcEvents, and not raised as node:error), node:error,node:ready, and the Recovery Protocol events recovery:durable, recovery:fenced, recovery:backfill-lost, recovery:reestablish-held, recovery:capsule-retrieved, recovery:guardian_unreachable, recovery:restore-progress, recovery:restored, the guardian hosting events guardian:set-registered, guardian:quota-refused, guardian:session-violation, the rotation events recovery:rotation-progress, recovery:rotated, recovery:rotation-followed, the JIT receive progress events jit:intent, jit:intent-superseded, jit:intercepted, jit:funding, jit:forwarded, jit:failed (LSP side, satoshi figures as decimal strings) and the direct-funding receiver events direct-funding:offer:accepted, direct-funding:offer:declined, direct-funding:offer:failed, direct-funding:offer:completed, the FFOR offline-receive events ffor:state, ffor:settled, ffor:slot-resolved (terminal concurrent slot outcome: channelId, epochId, k, paymentHash, amountMsat as a decimal string, outcome fulfilled or cancelled), ffor:delegated-failed, ffor:enforce (carries restoreRecencyUnproven: true for a capsule hold, reestablishRecencyUnproven: true for an unproven peer claim and reestablishSecretMissing: true for a missing local per-commitment secret, including several when several hold; either requires acceptStaleStateRisk: true on POST /ffor/enforce and on POST /ffor/recover with forceCloseIfUnreachable: true; issues #908 and #907), ffor:witness-provisioned, ffor:witness-recorded, ffor:witness-released, ffor:witness-refused, ffor:witness-closed, ffor:witness-expired, ffor:witness-audit (a fetched record that failed verification: channelId, witnessNodeId, k, reason), ffor:issuer-provisioned, ffor:issuer-issued, ffor:issuer-retired (issue #729; buffers as hex, amounts as decimal strings), the reverse swap provider events swap:created, swap:held, swap:funding, swap:funded, swap:claimed, swap:settled, swap:refund-broadcast, swap:refunded, swap:hold-cancelled, swap:exposed, swap:failed (issue #737), the submarine swap provider events swap:funding-seen, swap:funding-lost, swap:paying, swap:payment-unresolved, swap:preimage, swap:claim-broadcast, swap:claim-confirmed, swap:payment-failed, swap:cancelled (issue #743; every swap event carries direction); plus htlc:forwarded, htlc:fulfilled, htlc:failed when the daemon is started with htlcEvents). Every frame carries an `event:` name and a JSON `data:` object; node:ready has no fields and arrives as {}. node:error carries code, message, timestamp and, when the failure belongs to a channel, channelId: it is the only place a failed open reports its reason. The broadcast codes BROADCAST_FAILED (the chain watcher could not hand a transaction to the backend and will retry it on the next block), BROADCAST_PERMANENT_FAILURE (the watcher gave up after its retries) and SPLICE_BROADCAST_REFUSED (the backend refused a fully signed splice the node re-sends every block; raised once per transaction and reason) also carry txid, the transaction in display order, and retained: true when the node itself still holds that transaction and rebroadcasts it on every block until it confirms (a pending funding, an in-flight or adopted but unconfirmed splice), false when the watcher queue was its only driver, such as a close or a sweep (issue #1062).node:error code REESTABLISH_SECRET_MISSING is raised when this node cannot build its own channel_reestablish for a channel, because its shachain store holds no per-commitment secret at the index its revocation counter names: nothing is sent to the peer (all zeroes there is a protocol violation), the channel is failed and held, and the message names the channel, the revocation index and the acknowledged force close that is the exit. node:error code HTLC_DEADLINE_HELD is raised by each on-chain HTLC deadline backstop (HTLC_CLAIM_FORCE_CLOSE, FORWARD_TIMEOUT_FORCE_CLOSE, HTLC_EXPIRY_FORCE_CLOSE) that declines to force-close a channel held under restoreRecencyUnproven or reestablishRecencyUnproven, naming the channel, the HTLC and its payment hash, its cltv_expiry, the current height, which hold it is and the acknowledged force close (/channel/forceclose with acceptStaleStateRisk: true) that is the exit; throttled per HTLC per backstop, since only an operator can resolve such an HTLC before its deadline. node:error code LISTEN_FAILED is raised when the OS refuses a configured TCP or WebSocket listener bind (the port is taken or not permitted): the message names the listener, the port and the OS error, says inbound peers cannot connect and, for a guardian host, that its guardian is unreachable. It is not fatal and nothing retries it; GET /info carries the same failure as listenError or websocketListenError. A bind failure at startup is raised before this stream is wired, so read it from GET /info or GET /logs?category=error (issue #861)',
+						'Server-Sent Events stream (payment:received, payment:sent, payment:failed, invoice:settled, the hold-invoice lifecycle events hold:accepted, hold:settled, hold:cancelled (issue #746; each carries paymentHash, state, heldAmountMsat as a decimal string, htlcCount, and the GET /invoices/held expiry fields minFinalCltvExpiry, earliestExpiry, cancelMarginBlocks and cancelHeight (issue #770), hold:cancelled also the reason; hold:accepted fires per new parked part, including partial MPP payments: compare the total with the full expected msat before funding; terminal event totals describe the resolved set), transaction:received, transaction:sent, transaction:confirmed, channel:opening, channel:ready, channel:pending-close, channel:force-closing, channel:closed, channel:resolved, the splice lifecycle splice:complete, splice:aborted, splice:conflicted, splice:reverted (issue #760; channelId plus spliceTxid and conflictTxid where they exist, display order), splice:funding-conflicted (issue #2248: an adopted zero-conf splice can never confirm, a competing spend of an input six deep; channelId, spliceTxid, conflictTxid, inputIndex, height and previousFundingTxid when known, display order) and splice:funding-conflict-cleared (the chain shows the held splice after all; channelId, spliceTxid, conflictTxid), the channel send stages channel-send:stage (issue #1922; id, compositeId, stage, txid in display order and the abort reason), peer:connect, peer:disconnect (pubkey, plus closedBy peer or us, reason, direction inbound or outbound and uptimeMs when the transport knows the cause), peer:warning (a BOLT 1 warning from a peer: pubkey, channelId or null for a connection-level warning, text; not an error, the connection and channels are unaffected), htlc:forward-refused (a forward the outgoing channel refused to add, failed back with temporary_channel_failure: inChannelId, outChannelId, amountMsat as a decimal string, paymentHash, reason and channelErrorCode when the channel gave one, and auxiliary: true for a forward with an asset leg; relayed without htlcEvents, and not raised as node:error), node:error,node:ready, and the Recovery Protocol events recovery:durable, recovery:fenced, recovery:backfill-lost, recovery:reestablish-held, recovery:capsule-retrieved, recovery:guardian_unreachable, recovery:restore-progress, recovery:restored, the guardian hosting events guardian:set-registered, guardian:quota-refused, guardian:session-violation, the rotation events recovery:rotation-progress, recovery:rotated, recovery:rotation-followed, the JIT receive progress events jit:intent, jit:intent-superseded, jit:intercepted, jit:funding, jit:forwarded, jit:failed (LSP side, satoshi figures as decimal strings) and the direct-funding receiver events direct-funding:offer:accepted, direct-funding:offer:declined, direct-funding:offer:failed, direct-funding:offer:completed, the FFOR offline-receive events ffor:state, ffor:settled, ffor:slot-resolved (terminal concurrent slot outcome: channelId, epochId, k, paymentHash, amountMsat as a decimal string, outcome fulfilled or cancelled), ffor:delegated-failed, ffor:enforce (carries restoreRecencyUnproven: true for a capsule hold, reestablishRecencyUnproven: true for an unproven peer claim and reestablishSecretMissing: true for a missing local per-commitment secret, including several when several hold; either requires acceptStaleStateRisk: true on POST /ffor/enforce and on POST /ffor/recover with forceCloseIfUnreachable: true; issues #908 and #907), ffor:witness-provisioned, ffor:witness-recorded, ffor:witness-released, ffor:witness-refused, ffor:witness-closed, ffor:witness-expired, ffor:witness-audit (a fetched record that failed verification: channelId, witnessNodeId, k, reason), ffor:issuer-provisioned, ffor:issuer-issued, ffor:issuer-retired (issue #729; buffers as hex, amounts as decimal strings), the reverse swap provider events swap:created, swap:held, swap:funding, swap:funded, swap:claimed, swap:settled, swap:refund-broadcast, swap:refunded, swap:hold-cancelled, swap:exposed, swap:failed (issue #737), the submarine swap provider events swap:funding-seen, swap:funding-lost, swap:paying, swap:payment-unresolved, swap:preimage, swap:claim-broadcast, swap:claim-confirmed, swap:payment-failed, swap:cancelled (issue #743; every swap event carries direction); plus htlc:forwarded (for a forward with an asset leg, auxiliary: true and the ForwardingEvent fields beside it), htlc:fulfilled, htlc:failed when the daemon is started with htlcEvents). Every frame carries an `event:` name and a JSON `data:` object; node:ready has no fields and arrives as {}. node:error carries code, message, timestamp and, when the failure belongs to a channel, channelId: it is the only place a failed open reports its reason. The broadcast codes BROADCAST_FAILED (the chain watcher could not hand a transaction to the backend and will retry it on the next block), BROADCAST_PERMANENT_FAILURE (the watcher gave up after its retries) and SPLICE_BROADCAST_REFUSED (the backend refused a fully signed splice the node re-sends every block; raised once per transaction and reason) also carry txid, the transaction in display order, and retained: true when the node itself still holds that transaction and rebroadcasts it on every block until it confirms (a pending funding, an in-flight or adopted but unconfirmed splice), false when the watcher queue was its only driver, such as a close or a sweep (issue #1062).node:error code SPLICE_FUNDING_CONFLICT is raised once per splice and conflict when a zero-conf splice the channel adopted at zero confirmations can never confirm (issue #2248): the message names the splice, the input, the competing spend and its height, says the node no longer rebroadcasts it and the channel signs no new commitments until the chain shows the splice, and gives the exit: none from this node while no commitment on the earlier funding is safe for it to publish. BROADCAST_PERMANENT_FAILURE and SPLICE_BROADCAST_REFUSED stop recurring for such a splice, and its retained is false. While held the channel refuses new HTLCs, settles, fee updates, commitments, splices and every close with a reason naming the splice, the input, the conflict and its height, and warns the peer once per connection.node:error code REESTABLISH_SECRET_MISSING is raised when this node cannot build its own channel_reestablish for a channel, because its shachain store holds no per-commitment secret at the index its revocation counter names: nothing is sent to the peer (all zeroes there is a protocol violation), the channel is failed and held, and the message names the channel, the revocation index and the acknowledged force close that is the exit. node:error code HTLC_DEADLINE_HELD is raised by each on-chain HTLC deadline backstop (HTLC_CLAIM_FORCE_CLOSE, FORWARD_TIMEOUT_FORCE_CLOSE, HTLC_EXPIRY_FORCE_CLOSE) that declines to force-close a channel held under restoreRecencyUnproven or reestablishRecencyUnproven, naming the channel, the HTLC and its payment hash, its cltv_expiry, the current height, which hold it is and the acknowledged force close (/channel/forceclose with acceptStaleStateRisk: true) that is the exit; throttled per HTLC per backstop, since only an operator can resolve such an HTLC before its deadline. A channel held on an adopted zero-conf splice that can never confirm (issue #2248) raises it too, naming the funding-conflict hold and the exit of that hold instead: no commitment of that channel can be mined, so no acknowledged force close is offered. node:error code LISTEN_FAILED is raised when the OS refuses a configured TCP or WebSocket listener bind (the port is taken or not permitted): the message names the listener, the port and the OS error, says inbound peers cannot connect and, for a guardian host, that its guardian is unreachable. It is not fatal and nothing retries it; GET /info carries the same failure as listenError or websocketListenError. A bind failure at startup is raised before this stream is wired, so read it from GET /info or GET /logs?category=error (issue #861)',
 					tags: ['Node'],
 					responses: {
 						'200': {
@@ -4282,7 +4738,24 @@ export function getOpenApiSpec(): Record<string, unknown> {
 								type: 'object',
 								properties: {
 									stopped: { type: 'boolean' },
-									drained: { type: 'boolean' }
+									drained: { type: 'boolean' },
+									timedOut: {
+										type: 'boolean',
+										description:
+											'With drain: the wait ended at drainTimeoutMs with work still pending'
+									},
+									held: {
+										type: 'array',
+										description:
+											'With drain: the channels of the private splice profile that still held the drain when it ended',
+										items: {
+											type: 'object',
+											properties: {
+												channelId: { type: 'string' },
+												holds: { type: 'array', items: { type: 'string' } }
+											}
+										}
+									}
 								}
 							})
 						}
@@ -4575,6 +5048,11 @@ export function getOpenApiSpec(): Record<string, unknown> {
 									properties: {
 										pubkey: { type: 'string' },
 										amountSats: { type: 'number' },
+										finalTaproot: {
+											type: 'boolean',
+											description:
+												'Request a private final type-80 opening between freshly enrolled regtest wallets.'
+										},
 										fundingFeeratePerkw: { type: 'number' },
 										commitmentFeeratePerkw: { type: 'number' },
 										locktime: { type: 'number' },
@@ -4760,6 +5238,34 @@ export function getOpenApiSpec(): Record<string, unknown> {
 								'INVALID_PARAMS: malformed channelId, invalid or wrong-network address, or a feeratePerkw outside 1..100000'
 						},
 						'404': { description: 'CHANNEL_NOT_FOUND' }
+					}
+				}
+			},
+			'/channel/asset-splice': {
+				post: {
+					summary:
+						'Start a private regtest asset splice using the wallet contribution policies',
+					tags: ['Channels'],
+					requestBody: bodyContent({
+						channelId: 'string',
+						fundingFeeratePerkw: 'number',
+						minimumDepth: 'number'
+					}),
+					responses: {
+						'200': {
+							description:
+								'Quiescence started. Wait for splice:complete to confirm the new funding output.',
+							content: jsonContent({
+								type: 'object',
+								required: ['started'],
+								properties: { started: { type: 'boolean', enum: [true] } }
+							})
+						},
+						'400': { description: 'Invalid channel ID, feerate or lock depth' },
+						'409': {
+							description:
+								'The original wallet, peer or active channel cannot start an asset splice, or X-Idempotency-Key was reused with a different request body'
+						}
 					}
 				}
 			},
@@ -5611,6 +6117,27 @@ export function getOpenApiSpec(): Record<string, unknown> {
 							type: 'integer',
 							description:
 								'Splice-in-transit funds (see splicingBalanceSats); rejoins lightning at splice_locked. Excluded from total, which counts only currently spendable funds'
+						},
+						assetChannelSats: {
+							type: 'integer',
+							description:
+								"The sats on this wallet's side of its asset channels that are neither closing nor over, whatever their state: still opening (from the broadcast of its funding transaction for a channel this wallet funds, from the confirmation of it for one the peer funds), open, waiting for the peer, or failed and not yet closed. An opening whose funding transaction has not been broadcast is not counted: its coins are still in onchain. Present only while it has one. They carry asset outputs and cannot be sent or received as bitcoin over Lightning. Excluded from lightning and from total. Every asset channel that is not over is in this figure or in assetChannelClosingSats, never in both"
+						},
+						assetChannelClosingSats: {
+							type: 'integer',
+							description:
+								"The sats on this wallet's side of its asset channels that are closing: shutting down, negotiating a close, or force closed with its balance output not yet spent in a block. Present only while it has one. A closing asset channel is in no other figure, pendingCloseBalanceSats included: its bitcoin stays under the asset outputs the close or the sweep pays. Excluded from lightning and from total"
+						},
+						conflictedSats: {
+							type: 'integer',
+							description:
+								"The sats on this wallet's side of channels held on an adopted zero-conf splice that can never confirm (issue #2248, the channel's fundingConflict), the engine's conflictedBalanceMsat. Present only while one is held. Excluded from lightning and from total: the balance sits on a funding the chain cannot take. Counted on the funding the splice spent, the lower side for a splice-in, whose other coins come back on chain as their pledges lapse"
+						},
+						conflictedIncludesSplice: {
+							type: 'boolean',
+							enum: [true],
+							description:
+								"Present when a held channel's splice was adopted before the offsets were kept: its figure is then the live balance, which still counts what the splice moved"
 						}
 					}
 				},
@@ -5699,7 +6226,7 @@ export function getOpenApiSpec(): Record<string, unknown> {
 				ForwardingEvent: {
 					type: 'object',
 					description:
-						'One settled forward. Msat values are decimal strings (JSON-safe bigint).',
+						'One settled forward. Msat values are decimal strings (JSON-safe bigint). A forward with an asset leg (issue #2098) carries auxiliary: true, its amounts are what each leg was worth and never a carrier (the reverse of a payment, whose amount is the carrier), and the fields beside them say what its asset legs carried and the next hop the onion named.',
 					properties: {
 						id: { type: 'integer' },
 						settledAt: { type: 'integer' },
@@ -5709,15 +6236,56 @@ export function getOpenApiSpec(): Record<string, unknown> {
 						outScid: { type: 'string' },
 						amountInMsat: { type: 'string' },
 						amountOutMsat: { type: 'string' },
-						feeMsat: { type: 'string' }
+						feeMsat: { type: 'string' },
+						auxiliary: {
+							type: 'boolean',
+							enum: [true],
+							description:
+								'Present, and true, only on a forward with an asset leg. No bitcoin total of the summary counts it.'
+						},
+						inAuxiliaryAmount: {
+							type: 'string',
+							description:
+								'The units the incoming HTLC carried, as a decimal string: an incoming asset leg only.'
+						},
+						inWireAmountMsat: {
+							type: 'string',
+							description:
+								'The bitcoin the incoming HTLC carried on the wire, its carrier: an incoming asset leg only.'
+						},
+						outAuxiliaryAmount: {
+							type: 'string',
+							description:
+								'The units the outgoing HTLC carried, as a decimal string: an outgoing asset leg only.'
+						},
+						outWireAmountMsat: {
+							type: 'string',
+							description:
+								'The bitcoin the outgoing HTLC carried on the wire, its carrier: an outgoing asset leg only.'
+						},
+						nextHopScid: {
+							type: 'string',
+							description:
+								'The next hop the onion named, hex: for a forward by a quote, the short channel id the host claimed. A forward with an asset leg only.'
+						}
 					}
 				},
 				ForwardingSummary: {
 					type: 'object',
+					description:
+						'Totals over ordinary forwards; the forwards with an asset leg are counted apart, in auxiliary, present only when there is one.',
 					properties: {
 						count: { type: 'integer' },
 						volumeOutMsat: { type: 'string' },
-						feesEarnedMsat: { type: 'string' }
+						feesEarnedMsat: { type: 'string' },
+						auxiliary: {
+							type: 'object',
+							properties: {
+								count: { type: 'integer' },
+								volumeOutMsat: { type: 'string' },
+								feesEarnedMsat: { type: 'string' }
+							}
+						}
 					}
 				},
 				WatchtowerInfo: {
@@ -5729,6 +6297,102 @@ export function getOpenApiSpec(): Record<string, unknown> {
 						sessions: { type: 'integer' },
 						pendingBacklog: { type: 'integer' },
 						lastAck: { type: 'integer', nullable: true }
+					}
+				},
+				ExtensionInfo: {
+					type: 'object',
+					required: [
+						'id',
+						'version',
+						'state',
+						'generation',
+						'routes',
+						'events'
+					],
+					properties: {
+						id: {
+							type: 'string',
+							description:
+								'Its route prefix (/x/<id>), event prefix and storage namespace'
+						},
+						version: { type: 'string' },
+						state: {
+							type: 'string',
+							enum: ['pending', 'attached', 'ready', 'failed', 'stopped'],
+							description:
+								'pending before the node is built, attached once its routes are served, ready once its start() returned, failed when attach() or start() threw (the node runs without it), stopped across a rebuild or a shutdown'
+						},
+						generation: {
+							type: 'integer',
+							description:
+								'The node build it is attached to: 1 at boot, one more for each in-process rebuild, 0 before the first'
+						},
+						error: {
+							type: 'string',
+							description: 'Why it failed, when state is failed'
+						},
+						fixedOutputFees: {
+							type: 'object',
+							description:
+								'Present only when the node holds the asset channel provider of this extension and has no fee coin pool. With error: the wallet refused the fee policy the extension supplied, so the node opens and accepts no asset channel and whatever needs a fee coin fails with this error. With supplied false: the attachment gave no fixedOutputFees, so the node does not offer fixed HTLC outputs (feature bit 451) and opens or accepts an asset channel only with a peer the provider allows the older HTLC signatures for, or in the private regtest splice profile, which needs no pool',
+							required: ['available'],
+							properties: {
+								available: { type: 'boolean', enum: [false] },
+								supplied: {
+									type: 'boolean',
+									enum: [false],
+									description:
+										'Present, and false, when the attachment supplied auxiliaryChannels without fixedOutputFees'
+								},
+								error: {
+									type: 'object',
+									required: ['code', 'remedy', 'message'],
+									properties: {
+										code: {
+											type: 'string',
+											description: 'FEE_POLICY_REFUSED'
+										},
+										remedy: {
+											type: 'string',
+											description: 'operator'
+										},
+										message: { type: 'string' }
+									}
+								}
+							}
+						},
+						routes: {
+							type: 'array',
+							items: {
+								type: 'object',
+								required: ['method', 'path', 'scopes', 'idempotent'],
+								properties: {
+									method: { type: 'string', enum: ['GET', 'POST', 'DELETE'] },
+									path: {
+										type: 'string',
+										description: 'As served: /x/<id>/...'
+									},
+									scopes: {
+										type: 'array',
+										items: { type: 'string' },
+										description: 'The API key scopes the route accepts'
+									},
+									idempotent: {
+										type: 'boolean',
+										description: 'Whether it honours X-Idempotency-Key'
+									}
+								}
+							}
+						},
+						events: {
+							type: 'array',
+							items: { type: 'string' },
+							description: 'Event names as relayed on GET /events: <id>:<name>'
+						},
+						status: {
+							description:
+								'The summary the extension reports about itself, when it is running and has one'
+						}
 					}
 				},
 				HealthInfo: {
@@ -5790,6 +6454,7 @@ export function getOpenApiSpec(): Record<string, unknown> {
 								'NONE',
 								'AWAITING_FUNDING_CONFIRMED',
 								'AWAITING_CHANNEL_READY',
+								'CHANNEL_READY',
 								'NORMAL',
 								'SHUTTING_DOWN',
 								'NEGOTIATING_CLOSING',
@@ -5886,6 +6551,68 @@ export function getOpenApiSpec(): Record<string, unknown> {
 							description:
 								'This node could not produce the your_last_per_commitment_secret its OWN channel_reestablish owes the peer: the shachain store held no secret at the index its revocation counter names, and BOLT 2 permits all zeroes only at next_revocation_number 0, so nothing was sent. Local storage is damaged or incomplete. The channel is ERRORED under the same hold as restoreRecencyUnproven: no automatic close, no new HTLCs, no router edge, and the peer is asked to close on every reconnect. The exits are the peer closing or /channel/forceclose with acceptStaleStateRisk: true. Permanent, since the store cannot recover the secret'
 						},
+						auxiliary: {
+							type: 'boolean',
+							description:
+								'Present, and true, only on an asset channel. Its sats are not spendable or receivable as bitcoin over Lightning and no total counts them. Absent on every other channel.'
+						},
+						conversion: {
+							type: 'object',
+							description:
+								"A final channel's asset conversion status (#2151 E1b), of its newest attempt; absent while it has no conversion attempt. It is this node's live attempt (pending), else its last start that ended before its record (withdrawn), else read from the stored records, so it is right after a restart. Ids and txids are lowercase hex, the txids in display order; the current type is channelType.",
+							required: ['state'],
+							properties: {
+								state: {
+									type: 'string',
+									enum: [
+										'pending',
+										'withdrawn',
+										'released',
+										'funded',
+										'cancelled',
+										'adopted',
+										'reverted',
+										'parent-closed',
+										'stuck',
+										'unreadable'
+									],
+									description:
+										'funded: this side holds the signed candidate; unreadable: the records do not read'
+								},
+								attempt: { type: 'string' },
+								direction: { type: 'string', enum: ['to-plain', 'to-asset'] },
+								giver: { type: 'string', enum: ['opener', 'acceptor'] },
+								isInitiator: { type: 'boolean' },
+								agreementDigest: {
+									type: 'string',
+									description: 'The digest this side sent in its layout_ack'
+								},
+								candidateTxid: { type: 'string' },
+								reason: {
+									type: 'string',
+									description:
+										"withdrawn only; a peer's decline is untrusted text"
+								},
+								orphan: {
+									type: 'boolean',
+									description: 'pending only: an open record no attempt holds'
+								},
+								unanswered: { type: 'boolean' },
+								conflicted: {
+									type: 'boolean',
+									description:
+										'released, funded or cancelled only: a cancel is refused'
+								},
+								bumpTxid: { type: 'string' },
+								cancelTxid: { type: 'string' },
+								held: {
+									type: 'boolean',
+									description:
+										"the conversion holds the channel, so it is listed ERRORED: after a reconcile, also once stuck, or a reverted candidate's residual"
+								},
+								revertedConfirmed: { type: 'boolean' }
+							}
+						},
 						restoreRevokedRisk: {
 							type: 'boolean',
 							description:
@@ -5919,6 +6646,57 @@ export function getOpenApiSpec(): Record<string, unknown> {
 										type: 'integer',
 										description: 'ms since the epoch'
 									}
+								}
+							}
+						},
+						fundingConflict: {
+							type: 'object',
+							description:
+								"Present while the channel is held because a zero-conf splice it adopted at zero confirmations can never confirm: a competing spend of one of its inputs, this node's own wallet coins included, is six deep (issue #2248). htlcUsable is then false and maxSendableSats 0; state is unchanged; the splice is no longer rebroadcast and the balance moves to conflictedSats on GET /balance. Lifted only when the chain shows the splice, in the mempool or in a block. Txids in display order",
+							required: [
+								'spliceTxid',
+								'conflictTxid',
+								'inputIndex',
+								'height',
+								'exit'
+							],
+							properties: {
+								spliceTxid: {
+									type: 'string',
+									description: 'The held splice, the earliest dead one'
+								},
+								conflictTxid: {
+									type: 'string',
+									description:
+										'The confirmed transaction that spent one of its inputs'
+								},
+								inputIndex: { type: 'integer' },
+								height: {
+									type: 'integer',
+									description: 'The height of the block holding the conflict'
+								},
+								previousFundingTxid: {
+									type: 'string',
+									description:
+										'The funding the held splice spent; absent only for a row that names none'
+								},
+								previousFundingOutputIndex: { type: 'integer' },
+								closeOnSplice: {
+									type: 'boolean',
+									enum: [true],
+									description:
+										'The channel is already force closed by a commitment on a dead splice output, which can never confirm'
+								},
+								exit: {
+									type: 'string',
+									enum: ['none', 'earlier-funding-close'],
+									description:
+										'The exit this node can take on its own: earlier-funding-close while our commitment on the funding the held splice spent is provably safe to publish, which every force close of the channel then publishes; none otherwise'
+								},
+								exitBlockedBy: {
+									type: 'string',
+									description:
+										'Why no commitment on the earlier funding is safe to publish, with exit none'
 								}
 							}
 						},
@@ -6127,6 +6905,11 @@ export function getOpenApiSpec(): Record<string, unknown> {
 							nullable: true,
 							description:
 								'earliestExpiry minus cancelMarginBlocks: the first height the sweeper fails the parked parts back; null before any part is committed'
+						},
+						auxiliary: {
+							type: 'boolean',
+							description:
+								'Present, and true, only while a parked part of the set is an asset HTLC and after such a set settled. heldAmountMsat is then what the node holds for those HTLCs, which is what the asset provider said they are worth. Absent on every other row.'
 						}
 					}
 				},

@@ -2,8 +2,8 @@
   "name": "@beignet/portable-engine",
   "version": "0.1.0",
   "description": "Portable Beignet Bitcoin and Lightning engine for browser workers and React Native",
-  "upstreamVersion": "0.41.0",
-  "upstreamCommit": "fbdd109ec47f7e479cc6cae9cdf9c69c1d132465",
+  "upstreamVersion": "0.47.11",
+  "upstreamCommit": "1e8800914d1b6f5f1e43bf3952847de289c0201b",
   "main": "dist/portable.cjs",
   "scripts": {
     "build": "node scripts/build-portable.cjs",

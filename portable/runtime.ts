@@ -30,6 +30,7 @@ import { drainCoordinator } from './drain.cjs';
 import { drainFence } from './drain-fence.cjs';
 import { closeNotStarted } from './drain-close-state.cjs';
 import { reconcileSpliceRow, watchBroadcastErrors } from './splice-status.cjs';
+import { createHeldSplices, readFundingChecks } from './held-splices.cjs';
 import { engineDiagnostics } from './engine-diagnostics.cjs';
 import { peerDiagnostic } from './peer-diagnostics.cjs';
 import { reestablishWatchdog } from './reestablish-watchdog.cjs';
@@ -165,6 +166,10 @@ export async function createPortableRuntime(options: any) {
 	let closing: Promise<void> | undefined;
 	let released = false;
 	let activity: any[] = load('/wallet/activity.json', []);
+	const heldSplices = createHeldSplices({
+		load: () => load('/wallet/held-splices.json', []),
+		save: (entries: any[]) => save('/wallet/held-splices.json', entries)
+	});
 	let startPromise: Promise<any> | undefined;
 	let stopPromise: Promise<any> | undefined;
 	// A stop or close releases requests waiting for graph restore or primary transport.
@@ -1119,6 +1124,32 @@ export async function createPortableRuntime(options: any) {
 			unpairedFunding = null;
 			lastSplice = null;
 		});
+		const noteHeldSplice = (held: boolean) => (data: any) => {
+			if (!data?.channelId || !data.spliceTxid) return;
+			try {
+				const rows = liveNode.listChannels();
+				heldSplices.learn(rows);
+				if (!rows.some((r: any) => r.channelId === data.channelId)) {
+					heldSplices.learn([
+						{
+							channelId: data.channelId,
+							fundingTxid: data.spliceTxid,
+							...(held ? { fundingConflict: data } : {})
+						}
+					]);
+				}
+			} catch {
+				// Best effort on event notification; next channel poll retries.
+			}
+			options.onDiagnostic?.({
+				phase: held
+					? 'splice:funding-conflicted'
+					: 'splice:funding-conflict-cleared',
+				message: ''
+			});
+		};
+		liveNode.on('splice:funding-conflicted', noteHeldSplice(true));
+		liveNode.on('splice:funding-conflict-cleared', noteHeldSplice(false));
 		timer = setInterval(() => {
 			if (closed || !node) return;
 			if (recoveryHold()) return;
@@ -1204,6 +1235,14 @@ export async function createPortableRuntime(options: any) {
 						recoveryConfig.mode === 'peer-storage' ? recoveryImport.autoApply : false,
 					autoReconnect: true,
 					forwardingEnabled: false,
+					// Asset conversion and asset/profile payments stay off on a phone.
+					extensions: undefined,
+					finalTaprootWallet: false,
+					finalCommitmentUpdates: false,
+					dualFundedAssets: false,
+					assetSplice: false,
+					assetSpliceRecovery: false,
+					assetConversion: false,
 					skipAnchorCpfp: (id: string) => drain.ownsForceClose(id),
 					newChannelsRefused: () => drain.blocksWallet()
 						? 'New funding is paused while this wallet is being emptied'
@@ -1358,8 +1397,25 @@ export async function createPortableRuntime(options: any) {
 			.catch(() => {});
 	};
 	/** Channels, each annotated with what is known about its funding on chain. */
-	const channelsWithFunding = (list: any[]) =>
-		list.map((channel) => {
+	const channelsWithFunding = (list: any[]) => {
+		try {
+			heldSplices.learn(list);
+		} catch {
+			// Best effort: durabilityFailed is set if volume.write failed.
+		}
+		let checks = new Map<string, any>();
+		try {
+			if (node) {
+				checks = readFundingChecks(list, () =>
+					node!.getActionLog({ category: 'splice', limit: 200 })
+				);
+			}
+		} catch {
+			// Best effort: leave rows without fundingCheck if action log read fails.
+		}
+		return list.map((channel) => {
+			if (checks.has(channel.channelId))
+				channel = { ...channel, fundingCheck: checks.get(channel.channelId) };
 			if (offlineReceive?.reservedIds().has(channel.channelId) && channel.ffor?.concurrent !== true)
 				channel = { ...channel, htlcUsable: false };
 			if (typeof channel?.fundingTxid !== 'string') return channel;
@@ -1373,6 +1429,7 @@ export async function createPortableRuntime(options: any) {
 				? channel
 				: { ...channel, fundingConfirmed: known };
 		});
+	};
 
 	/**
 	 * The engine's payer state, read the way the umbrel app reads it: a witness
@@ -1410,8 +1467,41 @@ export async function createPortableRuntime(options: any) {
 		try {
 			let changed = false;
 			const channels = node.listChannels();
+			try {
+				heldSplices.learn(channels);
+			} catch {
+				// Best effort.
+			}
+			const cancelledSplices = heldSplices.txids();
 			let fundings: any[] | undefined;
 			for (const row of activity) {
+				if (row.method !== 'direct-funding') {
+					// Paid out of a channel on top of a deposit that was cancelled, it can
+					// no longer confirm either.
+					if (row.txid && cancelledSplices.has(row.txid)) {
+						if (row.status !== 'failed' || row.cancelled !== true) {
+							Object.assign(row, {
+								status: 'failed',
+								title: 'Bitcoin payment cancelled',
+								statusNote:
+									'Cancelled because a deposit on this channel did not confirm.',
+								cancelled: true
+							});
+							changed = true;
+						}
+						continue;
+					}
+					if (row.cancelled) {
+						delete row.cancelled;
+						Object.assign(row, {
+							status: 'pending',
+							title: 'Bitcoin payment pending',
+							statusNote:
+								'Payment submitted. Confirmation has not yet been verified.'
+						});
+						changed = true;
+					}
+				}
 				if (!['pending', 'uncertain'].includes(row.status)) continue;
 				if (row.method === 'direct-funding') {
 					// A direct funding pays into the recipient's channel, so there
@@ -1704,8 +1794,19 @@ export async function createPortableRuntime(options: any) {
 			// What this wallet received by direct funding: a payment funds the
 			// home channel, so it settles no invoice and pays no address, and this
 			// record is how the client tells which request it paid (issue #49).
-			case 'GET /direct-funding/received':
-				return n.listDirectFundingReceived();
+			case 'GET /direct-funding/received': {
+				try {
+					heldSplices.learn(n.listChannels());
+				} catch {
+					// Best effort.
+				}
+				const cancelled = heldSplices.txids();
+				return n
+					.listDirectFundingReceived()
+					.map((row: any) =>
+						cancelled.has(row.fundingTxid) ? { ...row, cancelled: true } : row
+					);
+			}
 			case 'GET /direct-funding/config':
 				return n.getDirectFundingConfig();
 			case 'POST /wallet/refresh':
@@ -2154,7 +2255,9 @@ export async function createPortableRuntime(options: any) {
 									? 'Direct funding sent'
 									: 'Bitcoin sent'
 								: row.status === 'failed'
-									? 'Payment declined'
+									? row.cancelled
+										? 'Bitcoin payment cancelled'
+										: 'Payment declined'
 									: row.status === 'uncertain'
 										? 'Payment result unknown'
 										: row.method === 'direct-funding'

@@ -18,6 +18,7 @@ import * as fs from 'fs';
 import { createHash } from 'crypto';
 import { Console } from 'console';
 import type { BeignetNodeOptions } from './beignet-node';
+import type { IEarlierSignatureOperatorValues } from '../lightning/channel/earlier-signature';
 import {
 	BeignetNode,
 	jitReceiveRefusal,
@@ -56,7 +57,12 @@ import type { RateLimitOptions } from './http-rate-limiter';
 import { HttpRateLimiter, clientKeyForRequest } from './http-rate-limiter';
 import { encodeBip21 } from '../utils/transaction';
 import { unpatchedNodeWarning } from '../utils/node-version';
-import type { ApiKeyDefinition, AuthSuccess, StoredKeyOverride } from './auth';
+import type {
+	ApiKeyDefinition,
+	ApiScope,
+	AuthSuccess,
+	StoredKeyOverride
+} from './auth';
 import {
 	ApiKeyAuthenticator,
 	AUTH_KEY_OVERRIDES_STORAGE_KEY,
@@ -64,6 +70,18 @@ import {
 	scopesAllowRoute
 } from './auth';
 import type { HandledRouteKey } from './routes';
+import type {
+	IBeignetExtension,
+	IExtensionRefusal,
+	IExtensionRoute
+} from './extension';
+import {
+	EXTENSION_API,
+	extensionRefusal,
+	extensionRouteKey,
+	validateExtensions,
+	withExtensionOperations
+} from './extension';
 import { dispatchTable, routeKeysWhere } from './routes';
 
 /** The daemon keeps its keys, webhooks and queue in SQLite, so it takes no storage. */
@@ -174,14 +192,18 @@ function spliceOrRefuse(result: SpliceResult): ApiResponse<SpliceResult> {
 }
 
 /** 403 message: which scopes the route accepts (admin always qualifies). */
-function insufficientScopeMessage(auth: AuthSuccess, routeKey: string): string {
-	const accepted = [...getRouteScopes(routeKey), 'admin'].join(', ');
+function insufficientScopeMessage(
+	auth: AuthSuccess,
+	routeScopes: readonly ApiScope[]
+): string {
+	const accepted = [...routeScopes, 'admin'].join(', ');
 	const who = auth.keyName === null ? 'API key' : `API key "${auth.keyName}"`;
 	return `${who} lacks the required scope (accepted: ${accepted})`;
 }
 
 export async function parseBody(
-	req: http.IncomingMessage
+	req: http.IncomingMessage,
+	maxBytes: number = MAX_BODY_BYTES
 ): Promise<Record<string, unknown>> {
 	return new Promise((resolve, reject) => {
 		const chunks: Buffer[] = [];
@@ -190,7 +212,7 @@ export async function parseBody(
 		req.on('data', (chunk: Buffer) => {
 			if (overLimit) return;
 			totalBytes += chunk.length;
-			if (totalBytes > MAX_BODY_BYTES) {
+			if (totalBytes > maxBytes) {
 				// The rest is read and dropped rather than the socket destroyed,
 				// which reset the connection before the 413 could be written.
 				// Closing right after the answer does the same to a client
@@ -200,7 +222,7 @@ export async function parseBody(
 				reject(
 					new BeignetError(
 						'BODY_TOO_LARGE',
-						`Request body exceeds ${MAX_BODY_BYTES} bytes`
+						`Request body exceeds ${maxBytes} bytes`
 					)
 				);
 				return;
@@ -229,7 +251,7 @@ export async function parseBody(
 			reject(
 				new BeignetError(
 					'BODY_TOO_LARGE',
-					`Request body exceeds ${MAX_BODY_BYTES} bytes`
+					`Request body exceeds ${maxBytes} bytes`
 				)
 			);
 		});
@@ -387,6 +409,10 @@ const STATUS_BY_ERROR_CODE: Partial<Record<BeignetErrorCodeValue, number>> = {
 	// Unknown channel / wrong state / nothing recorded to rebroadcast are all
 	// problems with the caller's request, not node faults: never a 5xx.
 	REBROADCAST_FAILED: 400,
+	// Issue #2248, d: the channel's own state or the file refuses; nothing
+	// was written, and the same request is refused until that changes.
+	EARLIER_SIGNATURE_EXPORT_REFUSED: 409,
+	EARLIER_SIGNATURE_IMPORT_REFUSED: 409,
 	// A channel whose peer has shown it holds the revocation for the stored
 	// commitment (issues #905 and #915): the node's state conflicts with
 	// the request and no parameter changes the answer, so 409, not 400.
@@ -468,6 +494,18 @@ const STATUS_BY_ERROR_CODE: Partial<Record<BeignetErrorCodeValue, number>> = {
 	// channel can spare. None is a node fault and none changes on a retry.
 	SPLICE_REFUSED: 409,
 	SPLICING_NOT_NEGOTIATED: 409,
+	// A conversion cancel the engine refused (#2151 Step 6c1): the
+	// conversion's state, or the host's answer. A conflict with the
+	// channel's state, as a refused splice is.
+	CONVERSION_CANCEL_REFUSED: 409,
+	// A conversion bump the engine refused (#2151 Step 6d): the
+	// conversion's state, the side's role, or the host's answer, as the
+	// cancel's.
+	CONVERSION_BUMP_REFUSED: 409,
+	// A conversion start the engine refused (#2151 E1): a gate, the
+	// channel's state, the host's terms or an end before they were sent,
+	// as the cancel's.
+	CONVERSION_START_REFUSED: 409,
 	// Its transient sibling (issue #633): the splice was held off by a state
 	// that ends on its own, so waiting genuinely changes the answer.
 	SPLICE_BUSY: 503,
@@ -551,7 +589,21 @@ const STATUS_BY_ERROR_CODE: Partial<Record<BeignetErrorCodeValue, number>> = {
 	// A storage write that did not land. Retryable on purpose: the request was
 	// refused precisely so it could be, and the next attempt reaches a
 	// different world.
-	NOT_PERSISTED: 503
+	NOT_PERSISTED: 503,
+	// Host extensions (docs/EXTENSIONS.md). An extension's refusal carries
+	// its own status, and this is the one it gets when it names none.
+	EXTENSION_ERROR: 400,
+	EXTENSION_UNAVAILABLE: 503,
+	// Asset channels (issue #2093). Refusals to start a node: they end a
+	// boot, and reach HTTP only from a route that rebuilds the node. 409,
+	// not 503: the same request meets the same refusal until the operator
+	// changes which extensions the daemon is started with.
+	ASSET_PROVIDER_REQUIRED: 409,
+	ASSET_PROVIDER_CONFLICT: 409,
+	ASSET_PROVIDER_FAILED: 409,
+	ASSET_RESTORE_REFUSED: 409,
+	PAYMENT_UNRESOLVED: 409,
+	ASSET_GUARDIAN_START_REFUSED: 409
 	// Left unmapped on purpose, so they keep the 500 default:
 	// WALLET_CREATE_FAILED, ADDRESS_FAILED, REFRESH_FAILED and
 	// DESCRIPTOR_EXPORT_FAILED are node faults, and SEND_FAILED, CLOSE_FAILED,
@@ -690,6 +742,10 @@ export function getRelayedEvents(
 		'splice:aborted',
 		'splice:conflicted',
 		'splice:reverted',
+		// An adopted zero-conf splice that can never confirm holds its channel,
+		// and the chain showing the splice lifts it (issue #2248).
+		'splice:funding-conflicted',
+		'splice:funding-conflict-cleared',
 		// A channel send (issue #1922): a client that executed a quote watches
 		// its composite through RELEASED, BROADCAST and LOCKED, or learns why it
 		// aborted.
@@ -817,6 +873,51 @@ export function formatSseFrame(eventName: string, data: unknown): string {
 	return `event: ${eventName}\ndata: ${JSON.stringify(data ?? {})}\n\n`;
 }
 
+/**
+ * The failure envelope for a refusal from an extension's route: the one
+ * code EXTENSION_ERROR, with the extension's id and its own code beside it.
+ * Details that do not serialize are left out instead of failing the answer.
+ */
+function extensionFailureJson(id: string, refusal: IExtensionRefusal): string {
+	const envelope = (details?: unknown): string =>
+		JSON.stringify({
+			ok: false,
+			error: {
+				code: 'EXTENSION_ERROR',
+				message: refusal.message,
+				extension: {
+					id,
+					code: refusal.code,
+					...(details !== undefined ? { details } : {})
+				}
+			}
+		});
+	try {
+		return envelope(refusal.details);
+	} catch {
+		return envelope();
+	}
+}
+
+/**
+ * Whatever an extension's handler threw, carried to the route's catch apart
+ * from what the daemon throws around it (a body it could not parse, an
+ * extension that is not running). Only the extension's code can produce
+ * one, so the catch classifies it by the extension's contract alone: a
+ * refusal by shape is the caller's to read, and anything else is a fault,
+ * a BeignetError included. The engine's own codes and messages are not the
+ * extension's to answer with.
+ */
+class ExtensionHandlerThrow extends Error {
+	readonly thrown: unknown;
+
+	constructor(thrown: unknown) {
+		super('An extension handler threw');
+		this.name = 'ExtensionHandlerThrow';
+		this.thrown = thrown;
+	}
+}
+
 /** What a boot has taken so far, so a failed start can hand it all back. */
 interface IStartedResources {
 	node?: BeignetNode;
@@ -892,6 +993,46 @@ async function bootDaemon(
 	// Validates apiKeys (names/keys/scopes) up front; throws INVALID_PARAMS
 	// on bad config before the node is created.
 	const authenticator = new ApiKeyAuthenticator(opts.apiToken, opts.apiKeys);
+	// Host extensions (docs/EXTENSIONS.md). The descriptions are static, so
+	// the route table is built, and a clash with the node's own events
+	// refused, before the node is created.
+	const extensions: readonly IBeignetExtension[] = opts.extensions ?? [];
+	validateExtensions(extensions);
+	const extensionRoutes = new Map<
+		string,
+		{
+			extension: IBeignetExtension;
+			route: IExtensionRoute;
+			scopes: readonly ApiScope[];
+		}
+	>();
+	const nodeEventPrefixes = new Set(
+		getRelayedEvents(true).map((name) => name.split(':')[0])
+	);
+	for (const extension of extensions) {
+		// Its events are relayed as `<id>:<name>`, where a subscriber would
+		// take them for the node's.
+		if (nodeEventPrefixes.has(extension.id)) {
+			throw new BeignetError(
+				'INVALID_PARAMS',
+				`Extension id "${extension.id}" is the prefix of the node's own events`
+			);
+		}
+		for (const route of extension.routes ?? []) {
+			extensionRoutes.set(extensionRouteKey(extension.id, route), {
+				extension,
+				route,
+				scopes: route.scopes ?? []
+			});
+		}
+	}
+	// Admin always qualifies; an extension route that lists no scope and a
+	// route in neither table are admin only.
+	const acceptedScopes = (key: string): readonly ApiScope[] =>
+		extensionRoutes.get(key)?.scopes ?? getRouteScopes(key);
+	const scopesAllow = (scopes: ReadonlySet<ApiScope>, key: string): boolean =>
+		scopes.has('admin') ||
+		acceptedScopes(key).some((scope) => scopes.has(scope));
 	// Refuse plainly dangerous configurations before the node is created. A
 	// wallet daemon reachable beyond loopback with no authentication hands
 	// /send, /channel/forceclose and /mnemonic to the whole network segment;
@@ -1586,6 +1727,8 @@ async function bootDaemon(
 		'GET /spend-limit': () => success(node.getDailySpendInfo()),
 		'GET /liquidity': () => success(node.getLiquiditySnapshot()),
 		'GET /watchtowers': () => success({ towers: node.listWatchtowers() }),
+		'GET /extensions': () =>
+			success({ api: EXTENSION_API, extensions: node.describeExtensions() }),
 		'POST /watchtower/add': (body) => {
 			const { uri } = body as { uri?: string };
 			if (!uri) return failure('INVALID_PARAMS', 'uri required');
@@ -2025,6 +2168,89 @@ async function bootDaemon(
 					result.error || 'Rebroadcast failed'
 				);
 			return success({ txid: result.txid, broadcastOk: result.broadcastOk });
+		},
+		// This node's cached signature over the peer's commitment, for a held
+		// peer's import (issue #2248, d). Read only. The node checks the id
+		// (INVALID_PARAMS) and the channel (CHANNEL_NOT_FOUND); the engine's
+		// refusals are EARLIER_SIGNATURE_EXPORT_REFUSED.
+		'POST /channel/export-earlier-signature': (body) => {
+			const { channelId } = body as { channelId?: string };
+			if (!channelId) return failure('INVALID_PARAMS', 'channelId required');
+			return success(node.exportEarlierSignature(channelId));
+		},
+		// Import the peer's export onto a channel held on a splice adopted
+		// before the earlier funding's record was kept (issue #2248, d). The
+		// operator's values ride beside the file, never in it; the engine's
+		// refusals are EARLIER_SIGNATURE_IMPORT_REFUSED.
+		'POST /channel/import-earlier-signature': async (body) => {
+			const { channelId, file, earlierFundingSatoshis, localOffsetMsat } =
+				body as {
+					channelId?: string;
+					file?: unknown;
+					earlierFundingSatoshis?: unknown;
+					localOffsetMsat?: unknown;
+				};
+			if (!channelId) return failure('INVALID_PARAMS', 'channelId required');
+			const operator: Record<string, unknown> = {};
+			if (earlierFundingSatoshis !== undefined)
+				operator.earlierFundingSatoshis = earlierFundingSatoshis;
+			if (localOffsetMsat !== undefined)
+				operator.localOffsetMsat = localOffsetMsat;
+			return success(
+				await node.importEarlierSignature(
+					channelId,
+					file,
+					operator as IEarlierSignatureOperatorValues
+				)
+			);
+		},
+		// Start converting a generation 6 channel to its other type under the
+		// host's agreement (#2151 E1). The node checks the id and the
+		// reference (INVALID_PARAMS) and the channel (CHANNEL_NOT_FOUND); the
+		// engine's refusals are CONVERSION_START_REFUSED. It answers once the
+		// terms are sent.
+		'POST /channel/conversion-start': async (body): Promise<unknown> => {
+			const { channelId, reference } = body as {
+				channelId?: string;
+				reference?: unknown;
+			};
+			if (!channelId) return failure('INVALID_PARAMS', 'channelId required');
+			return success(
+				await node.startConversion(channelId, reference as string)
+			);
+		},
+		// Cancel the channel's released asset conversion (#2151 Step 6c1):
+		// this side's own double-spend of its reserved input. The node checks
+		// the id and the rate (INVALID_PARAMS) and the channel
+		// (CHANNEL_NOT_FOUND); the engine's refusals are
+		// CONVERSION_CANCEL_REFUSED. A repeat answers the recorded cancel.
+		'POST /channel/conversion-cancel': async (body): Promise<unknown> => {
+			const { channelId, satsPerVbyte } = body as {
+				channelId?: string;
+				satsPerVbyte?: unknown;
+			};
+			if (!channelId) return failure('INVALID_PARAMS', 'channelId required');
+			return success(
+				await node.cancelConversion(
+					channelId,
+					satsPerVbyte as number | undefined
+				)
+			);
+		},
+		// Raise the fee of the channel's released asset conversion with a
+		// child of this side's own candidate output (#2151 Step 6d). The node
+		// checks the id and the rate (INVALID_PARAMS) and the channel
+		// (CHANNEL_NOT_FOUND); the engine's refusals are
+		// CONVERSION_BUMP_REFUSED. A repeat answers the recorded child.
+		'POST /channel/conversion-bump': async (body): Promise<unknown> => {
+			const { channelId, satsPerVbyte } = body as {
+				channelId?: string;
+				satsPerVbyte?: unknown;
+			};
+			if (!channelId) return failure('INVALID_PARAMS', 'channelId required');
+			return success(
+				await node.bumpConversion(channelId, satsPerVbyte as number | undefined)
+			);
 		},
 		// Sets the channel's COMMITMENT transaction feerate (BOLT 2 update_fee).
 		// This is not the routing fee policy (base fee / proportional millionths);
@@ -2686,9 +2912,13 @@ async function bootDaemon(
 				) {
 					throw err;
 				}
+				// Returned with its failureCode, which the status is read from:
+				// without it a PERM failure answers a retryable 502 (#2291).
+				if (err instanceof BeignetError) {
+					return { ok: false, error: err.toJSON() };
+				}
 				const msg = err instanceof Error ? err.message : String(err);
-				const code = err instanceof BeignetError ? err.code : 'PAYMENT_FAILED';
-				return failure(code, msg);
+				return failure('PAYMENT_FAILED', msg);
 			}
 		},
 		'POST /keysend/safe': async (body) => {
@@ -2902,37 +3132,16 @@ async function bootDaemon(
 
 		// ── Dual-Funding (v2 Channels) ──
 		'POST /channel/open-v2': (body) => {
-			const {
-				pubkey,
-				amountSats,
-				fundingFeeratePerkw,
-				commitmentFeeratePerkw,
-				locktime,
-				requestFunds,
-				maxLeaseRates
-			} = body as {
-				pubkey: string;
-				amountSats: number;
-				fundingFeeratePerkw?: number;
-				commitmentFeeratePerkw?: number;
-				locktime?: number;
-				/** Liquidity ads buyer (issue #532 1B): lease this much inbound
-				 *  into the channel being opened. Shape and ranges are enforced
-				 *  in BeignetNode.openChannelV2; the pairing rule (requestFunds
-				 *  needs maxLeaseRates) stays with the library. */
-				requestFunds?: { requestedSats: number; blockheight: number };
-				/** Buyer's own price ceiling for the lease; never echo the
-				 *  seller's advertised rates here. */
-				maxLeaseRates?: import('../lightning/gossip/types').ILeaseRates;
-			};
+			const { pubkey, amountSats, requestFunds, maxLeaseRates, ...options } =
+				body as {
+					pubkey: string;
+				} & Parameters<BeignetNode['openChannelV2']>[1];
 			if (!pubkey || amountSats === undefined)
 				return failure('INVALID_PARAMS', 'pubkey and amountSats required');
 			return success(
 				node.openChannelV2(pubkey, {
+					...options,
 					amountSats,
-					fundingFeeratePerkw,
-					commitmentFeeratePerkw,
-					locktime,
 					requestFunds,
 					maxLeaseRates
 				})
@@ -2972,6 +3181,20 @@ async function bootDaemon(
 				);
 			return success(
 				node.spliceQuote(channelId, direction, feeratePerkw, address)
+			);
+		},
+		'POST /channel/asset-splice': async (body) => {
+			const { channelId, fundingFeeratePerkw, minimumDepth } = body as {
+				channelId: string;
+				fundingFeeratePerkw: number;
+				minimumDepth: number;
+			};
+			return success(
+				await node.startAssetSplice(
+					channelId,
+					fundingFeeratePerkw,
+					minimumDepth
+				)
 			);
 		},
 		'POST /channel/splice-in': (body) => {
@@ -3253,11 +3476,25 @@ async function bootDaemon(
 
 		// ── Database Backup ──
 		'POST /backup': async (body) => {
-			const { destPath, overwrite } = body as {
+			const { destPath, channelId, overwrite } = body as {
 				destPath: string;
+				channelId?: string;
 				overwrite?: boolean;
 			};
-			if (!destPath) return failure('INVALID_PARAMS', 'destPath required');
+			if (typeof destPath !== 'string' || !destPath)
+				return failure('INVALID_PARAMS', 'destPath required');
+			if (channelId !== undefined) {
+				if (typeof channelId !== 'string' || !/^[0-9a-f]{64}$/.test(channelId))
+					return failure(
+						'INVALID_PARAMS',
+						'Expected a lowercase hex channel ID'
+					);
+				if (overwrite !== undefined && overwrite !== false)
+					return failure(
+						'INVALID_PARAMS',
+						'Channel frames require a new destination'
+					);
+			}
 			if (
 				destPath.includes('..') ||
 				destPath.includes('%2e%2e') ||
@@ -3271,6 +3508,10 @@ async function bootDaemon(
 				overwrite === true
 			);
 			if ('refusal' in dest) return failure('INVALID_PARAMS', dest.refusal);
+			if (channelId !== undefined) {
+				await node.backupAssetChannelFrame(channelId, dest.path);
+				return success({ backed_up: true, path: dest.path, channelId });
+			}
 			await node.backup(dest.path);
 			return success({
 				backed_up: true,
@@ -3558,9 +3799,10 @@ async function bootDaemon(
 			// peers returned (spec 5.4). Local durability has no fencing, so
 			// an old device still running would keep acting on the same
 			// channels; a bare POST must not start that by accident.
-			const { confirm, unfenced } = body as {
+			const { confirm, unfenced, omitAssetChannels } = body as {
 				confirm?: boolean;
 				unfenced?: boolean;
+				omitAssetChannels?: boolean;
 			};
 			if (confirm !== true) {
 				return failure(
@@ -3573,7 +3815,18 @@ async function bootDaemon(
 			if (unfenced !== undefined && typeof unfenced !== 'boolean') {
 				return failure('INVALID_PARAMS', 'unfenced must be a boolean');
 			}
-			return success(await node.restoreFromCapsules({ unfenced }));
+			if (
+				omitAssetChannels !== undefined &&
+				typeof omitAssetChannels !== 'boolean'
+			) {
+				return failure('INVALID_PARAMS', 'omitAssetChannels must be a boolean');
+			}
+			return success(
+				await node.restoreFromCapsules({
+					unfenced,
+					...(omitAssetChannels !== undefined ? { omitAssetChannels } : {})
+				})
+			);
 		},
 		'POST /recovery/capsule-guardians': (body) => {
 			// The one place a retrieved capsule's guardian credentials leave
@@ -3730,7 +3983,9 @@ async function bootDaemon(
 	};
 
 	// Serialized once: the route needs no credential, and the spec is 155 kB.
-	const openApiJson = Buffer.from(JSON.stringify(getOpenApiSpec()));
+	const openApiJson = Buffer.from(
+		JSON.stringify(withExtensionOperations(getOpenApiSpec(), extensions))
+	);
 
 	const corsOrigin =
 		opts.cors === true ? '*' : typeof opts.cors === 'string' ? opts.cors : null;
@@ -3903,7 +4158,10 @@ async function bootDaemon(
 					res.statusCode = 403;
 					res.end(
 						JSON.stringify(
-							failure('FORBIDDEN', insufficientScopeMessage(auth, routeKey))
+							failure(
+								'FORBIDDEN',
+								insufficientScopeMessage(auth, getRouteScopes(routeKey))
+							)
 						)
 					);
 					return;
@@ -3974,11 +4232,14 @@ async function bootDaemon(
 				);
 				return;
 			}
-			if (!scopesAllowRoute(auth.scopes, routeKey)) {
+			if (!scopesAllow(auth.scopes, routeKey)) {
 				res.statusCode = 403;
 				res.end(
 					JSON.stringify(
-						failure('FORBIDDEN', insufficientScopeMessage(auth, routeKey))
+						failure(
+							'FORBIDDEN',
+							insufficientScopeMessage(auth, acceptedScopes(routeKey))
+						)
 					)
 				);
 				return;
@@ -4062,25 +4323,77 @@ async function bootDaemon(
 					? ((stopBody as Record<string, unknown>).drainTimeoutMs as number)
 					: 60_000;
 
+			// #2187 Step 6d (1.4 with v1.1 SHOULD-1): the last poll's answer
+			// says whether the wait ended at its timeout, and `held` which
+			// channels of the private splice profile still held it.
+			let pending = false;
 			if (drainRequested) {
 				node.setDraining(true);
 				// Poll for pending payments to settle
 				const drainStart = Date.now();
-				while (
-					node.hasPendingPayments() &&
-					Date.now() - drainStart < drainTimeoutMs
-				) {
+				pending = node.hasPendingPayments();
+				while (pending && Date.now() - drainStart < drainTimeoutMs) {
 					await new Promise((r) => setTimeout(r, 2000));
+					pending = node.hasPendingPayments();
 				}
 			}
 			res.end(
-				JSON.stringify(success({ stopped: true, drained: drainRequested }))
+				JSON.stringify(
+					success(
+						drainRequested
+							? {
+									stopped: true,
+									drained: true,
+									timedOut: pending,
+									held: node.drainHolds()
+							  }
+							: { stopped: true, drained: false }
+					)
+				)
 			);
 			await stop();
 			return;
 		}
 
-		const handler = routes.get(routeKey);
+		// A route of a host extension (docs/EXTENSIONS.md) runs through the
+		// same parking, body parsing, idempotency and error mapping as the
+		// daemon's own. Its handler is looked up per request: an in-process
+		// rebuild attaches the extension again, and one that is not running
+		// answers EXTENSION_UNAVAILABLE.
+		const extensionRoute = extensionRoutes.get(routeKey);
+		const idempotentRoute =
+			IDEMPOTENT_ROUTES.has(routeKey) ||
+			extensionRoute?.route.idempotent === true;
+		const handler: RouteHandler | undefined = extensionRoute
+			? async (requestBody): Promise<unknown> => {
+					const { extension, route } = extensionRoute;
+					const extensionHost = node.extensionHost;
+					if (!extensionHost) {
+						throw new BeignetError(
+							'EXTENSION_UNAVAILABLE',
+							`Extension "${extension.id}" is not loaded`
+						);
+					}
+					const run = extensionHost.handler(
+						extension.id,
+						`${route.method} ${route.path}`
+					);
+					const key = req.headers['x-idempotency-key'];
+					let result: unknown;
+					try {
+						result = await run({
+							body: requestBody as Record<string, unknown>,
+							query,
+							...(route.idempotent && typeof key === 'string'
+								? { idempotencyKey: key }
+								: {})
+						});
+					} catch (err: unknown) {
+						throw new ExtensionHandlerThrow(err);
+					}
+					return success(result ?? null);
+			  }
+			: routes.get(routeKey);
 		if (!handler) {
 			res.statusCode = 404;
 			res.end(JSON.stringify(failure('NOT_FOUND', `No route: ${routeKey}`)));
@@ -4106,7 +4419,7 @@ async function bootDaemon(
 		}
 
 		try {
-			const body = await parseBody(req);
+			const body = await parseBody(req, extensionRoute?.route.maxBodyBytes);
 
 			// ── Idempotency key support ──
 			const idempotencyKey = req.headers['x-idempotency-key'] as
@@ -4115,11 +4428,7 @@ async function bootDaemon(
 			// A key the route would drop leaves the caller believing a retry is
 			// safe when it is not, so refuse before the handler runs. GET and
 			// DELETE are idempotent by method, where a key misleads no one.
-			if (
-				idempotencyKey &&
-				req.method === 'POST' &&
-				!IDEMPOTENT_ROUTES.has(routeKey)
-			) {
+			if (idempotencyKey && req.method === 'POST' && !idempotentRoute) {
 				endWithResult(
 					res,
 					failure(
@@ -4130,7 +4439,7 @@ async function bootDaemon(
 				);
 				return;
 			}
-			if (idempotencyKey && IDEMPOTENT_ROUTES.has(routeKey)) {
+			if (idempotencyKey && idempotentRoute) {
 				const cacheKey = `${routeKey}:${idempotencyKey}`;
 				// A digest, so a stored timeout marker stays small whatever the body.
 				const bodyHash = createHash('sha256')
@@ -4232,7 +4541,26 @@ async function bootDaemon(
 			const result = await handler(body, query);
 			endWithResult(res, result);
 		} catch (err: unknown) {
-			if (err instanceof BeignetError) {
+			if (err instanceof ExtensionHandlerThrow && extensionRoute) {
+				// What the extension's handler threw, and nothing else: the
+				// daemon's own handlers and its own refusals on an extension's
+				// route (the body, the hold, an extension that is not running)
+				// take the arms below.
+				const refusal = extensionRefusal(err.thrown);
+				if (refusal) {
+					res.statusCode = refusal.status;
+					res.end(extensionFailureJson(extensionRoute.extension.id, refusal));
+				} else {
+					// A fault, whatever its class. A BeignetError from inside an
+					// extension would otherwise answer with its message, which
+					// may hold a path or a key the caller must not see.
+					reportFault(`Unhandled error on ${routeKey}`, err.thrown);
+					res.statusCode = 500;
+					res.end(
+						JSON.stringify(failure('INTERNAL_ERROR', 'Internal server error'))
+					);
+				}
+			} else if (err instanceof BeignetError) {
 				res.statusCode = statusForFailure(err.code, err.failureCode);
 				// toJSON carries failureCode, which the caller needs to tell a
 				// permanent BOLT 4 failure from one worth retrying.
@@ -4362,6 +4690,17 @@ async function bootDaemon(
 			webhookManager.dispatch(eventName, data);
 		});
 	}
+
+	// Events of host extensions, named `<id>:<event>`, go to the same
+	// subscribers. The host outlives a rebuild, so this is wired once.
+	node.extensionHost?.onEvent((eventName, data) => {
+		webhookManager.dispatch(eventName, data);
+		if (sseClients.size === 0) return;
+		const message = formatSseFrame(eventName, data);
+		for (const client of sseClients.keys()) {
+			sseWrite(client, message);
+		}
+	});
 
 	return new Promise((resolve, reject) => {
 		server.on('error', reject);

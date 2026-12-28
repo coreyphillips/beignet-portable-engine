@@ -92,6 +92,7 @@ import {
 	encodeSwapStatus
 } from './messages';
 import { reverseSwapFee } from './client';
+import { sizeFloorVbytes } from '../../wallet/constants';
 
 export interface IReverseSwapProviderConfig {
 	/**
@@ -136,6 +137,11 @@ export interface IReverseSwapProviderConfig {
 	 */
 	maxRequestsPerSecond: number;
 	requestBurstMultiplier: number;
+	/**
+	 * The funding transaction's size the miner fee is quoted on. Below
+	 * 2 sat/vB the quote uses the wallet's 256 vB minimum when this is
+	 * smaller (issue #2249).
+	 */
 	fundingVbytesEstimate: number;
 	refundVbytesEstimate: number;
 	/**
@@ -333,12 +339,19 @@ function owesHoldCancel(record: ISwapRecord): boolean {
 	);
 }
 
+interface IClaimWatch {
+	off?: () => void;
+	reading: boolean;
+	changed: boolean;
+}
+
 export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 	readonly config: IReverseSwapProviderConfig;
 	private readonly unsubscribe: Array<() => void> = [];
 	private readonly requestBudget: PeerRateLimiter;
 	private queue: Promise<void> = Promise.resolve();
 	private stopped = false;
+	private readonly claimWatches = new Map<string, IClaimWatch>();
 
 	constructor(
 		private readonly deps: IReverseSwapProviderDeps,
@@ -419,6 +432,7 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 
 	stop(): void {
 		this.stopped = true;
+		for (const id of this.claimWatches.keys()) this.retireClaimWatch(id);
 		for (const off of this.unsubscribe) off();
 		this.unsubscribe.length = 0;
 		this.requestBudget.clear();
@@ -608,6 +622,12 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 		}
 	}
 
+	/**
+	 * The fees for a swap of `amountSat` at the funding estimate. The wallet
+	 * prices the funding send at no less than its size floor, 256 vB below
+	 * 2 sat/vB, so the miner fee is priced on that floor when the estimate is
+	 * smaller (issue #2249).
+	 */
 	private async quoteFee(amountSat: bigint): Promise<{
 		feeRate: number;
 		minerFeeSat: bigint;
@@ -615,9 +635,11 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 	} | null> {
 		const feeRate = await this.safeEstimate(this.config.fundingFeeTargetBlocks);
 		if (feeRate === null) return null;
-		const minerFeeSat = BigInt(
-			Math.ceil(feeRate * this.config.fundingVbytesEstimate)
+		const fundingVbytes = Math.max(
+			this.config.fundingVbytesEstimate,
+			sizeFloorVbytes(feeRate)
 		);
+		const minerFeeSat = BigInt(Math.ceil(feeRate * fundingVbytes));
 		const totalFeeSat = reverseSwapFee(amountSat, {
 			flatFeeSat: this.config.flatFeeSat,
 			feePpm: this.config.feePpm,
@@ -634,6 +656,23 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 		} catch {
 			return null;
 		}
+	}
+
+	/**
+	 * The rate a funding builds at when no estimate is available: the rate
+	 * the swap was quoted at. Its miner fee no longer gives that rate back,
+	 * since below 2 sat/vB the quote prices at least the wallet's 256 vB
+	 * (issue #2249). A row written before the rate was kept was quoted on
+	 * fundingVbytesEstimate alone, so its miner fee still does.
+	 */
+	private fallbackFundingRate(record: ISwapRecord): number {
+		const quoted = record.quotedFeeRateSatPerVbyte;
+		if (typeof quoted === 'number' && Number.isFinite(quoted) && quoted > 0)
+			return Math.max(1, quoted);
+		return Math.max(
+			1,
+			Math.ceil(Number(record.minerFeeSat) / this.config.fundingVbytesEstimate)
+		);
 	}
 
 	private refundDelta(preferred: number | undefined): number {
@@ -867,6 +906,7 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 			invoiceMsat: invoiceMsat.toString(),
 			totalFeeSat: fee.totalFeeSat.toString(),
 			minerFeeSat: fee.minerFeeSat.toString(),
+			quotedFeeRateSatPerVbyte: fee.feeRate,
 			createdAt: this.now(),
 			createdHeight: height
 		});
@@ -1116,6 +1156,7 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 					}
 				}
 			}
+			this.retireClaimWatch(record.id);
 		}
 	}
 
@@ -1227,7 +1268,107 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 				trigger,
 				error: err instanceof Error ? err.message : String(err)
 			});
+		} finally {
+			this.syncClaimWatch(swapIdHex);
 		}
+	}
+
+	private retireClaimWatch(id: string): void {
+		const watch = this.claimWatches.get(id);
+		this.claimWatches.delete(id);
+		try {
+			watch?.off?.();
+		} catch {
+			this.deps.log('swap_watch_cleanup_failed', { swapId: id });
+		}
+	}
+
+	/** Subscribe outside the work queue. Block processing remains authoritative
+	 * and retries a failed registration, including after a restart. */
+	private syncClaimWatch(id: string): void {
+		const current = this.deps.ledger.get(id);
+		if (this.stopped || !current || !CLAIMABLE_STATES.includes(current.state)) {
+			this.retireClaimWatch(id);
+			return;
+		}
+		if (this.claimWatches.has(id)) return;
+		const watch: IClaimWatch = { reading: false, changed: false };
+		this.claimWatches.set(id, watch);
+		const active = (): boolean =>
+			!this.stopped && this.claimWatches.get(id) === watch;
+		const changed = (): void => {
+			if (!active()) return;
+			// Coalesce changes received while this swap's history is in flight.
+			if (watch.reading) {
+				watch.changed = true;
+				return;
+			}
+			watch.reading = true;
+			watch.changed = false;
+			void this.readClaimHint(current, active)
+				.catch(() => {
+					if (active()) this.deps.log('swap_watch_read_failed', { swapId: id });
+				})
+				.finally(() => {
+					watch.reading = false;
+					if (watch.changed) changed();
+				});
+		};
+		// Subscribe first, then scan once to close the registration race.
+		void Promise.resolve()
+			.then(async () => {
+				if (!active()) return;
+				const registration = this.deps.resolver.watchOutput(
+					Buffer.from(current.outputScriptHex, 'hex'),
+					changed
+				);
+				if (!registration) {
+					this.claimWatches.delete(id);
+					return;
+				}
+				const off = await registration;
+				if (!active()) return off();
+				watch.off = off;
+				changed();
+			})
+			.catch(() => {
+				if (!active()) return;
+				this.claimWatches.delete(id);
+				this.deps.log('swap_watch_failed', { swapId: id });
+			});
+	}
+
+	/** A slow notification read must never delay the block and expiry queue.
+	 * Only a seen claim can enter it, and only for the same live outpoint. */
+	private async readClaimHint(
+		record: ISwapRecord,
+		active: () => boolean
+	): Promise<void> {
+		if (!record.fundingTxid || record.fundingVout === undefined) return;
+		const observation = await this.deps.resolver.observe({
+			htlc: htlcOf(record),
+			funding: { txid: record.fundingTxid, vout: record.fundingVout }
+		});
+		const claim = observation.spends.find(
+			(s) => s.kind === 'claim' && s.preimage
+		);
+		if (!claim || !active()) return;
+		await this.enqueue(async () => {
+			if (!active()) return;
+			const live = this.deps.ledger.get(record.id);
+			if (
+				!live ||
+				!CLAIMABLE_STATES.includes(live.state) ||
+				live.fundingTxid !== record.fundingTxid ||
+				live.fundingVout !== record.fundingVout
+			)
+				return;
+			// The read above ran outside the queue, so a block processed
+			// since may have mined a conflicting refund. It only says a
+			// claim is worth looking for: the pass that settles is the
+			// block path's own, on a fresh read.
+			await this.processRecord(record.id, 'claim notification');
+		});
 	}
 
 	private async processCreated(record: ISwapRecord): Promise<void> {
@@ -1443,12 +1584,7 @@ export class ReverseSwapProvider extends TypedEmitter<ReverseSwapEvents> {
 			current = counted.record!;
 			const feeRate =
 				(await this.safeEstimate(this.config.fundingFeeTargetBlocks)) ??
-				Math.max(
-					1,
-					Math.ceil(
-						Number(current.minerFeeSat) / this.config.fundingVbytesEstimate
-					)
-				);
+				this.fallbackFundingRate(current);
 			let built: { txHex: string; txid: Buffer; vout: number };
 			try {
 				built = await this.deps.fundOutput(

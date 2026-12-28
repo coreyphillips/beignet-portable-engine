@@ -195,6 +195,41 @@ export interface IRecoveryCommitResult {
 
 // ─────────────── Phase 2: the recovery journal (spec 5.3) ───────────────
 
+/** Original-device inputs for repairing an enrolled channel. Opening values remain sealed under the channel's storage keys. */
+export interface IOriginalDeviceAssetChannel {
+	channelId: string;
+	channelIndex: number;
+	fundingOutpoint: string;
+	openingRecord: string;
+	openingNonces: string;
+	spliceSequence: number;
+	spliceHash: string;
+	/** A generation 6 frame's other stream heads (#2151 Step 7); absent in the older form. */
+	streams?: IOriginalDeviceStreamHeads;
+}
+
+/** One device journal stream's head at the frame: its record count and the hash the next record chains to. */
+export interface IOriginalDeviceStreamHead {
+	sequence: number;
+	hash: string;
+}
+
+/**
+ * The heads a generation 6 frame authenticates beside the asset splice
+ * journal's (#2151 Step 7). Each key is the device journal's scope name,
+ * `channelType` camel-cased, and `update` is the plain update log; the
+ * asset splice journal's head is the older `spliceSequence` and
+ * `spliceHash`. The device-recorded frame hash already binds them, so they
+ * add consistency and reporting, not authority.
+ */
+export interface IOriginalDeviceStreamHeads {
+	/** The plain update log, one chain across plain eras. */
+	update: IOriginalDeviceStreamHead;
+	splice: IOriginalDeviceStreamHead;
+	channelType: IOriginalDeviceStreamHead;
+	conversion: IOriginalDeviceStreamHead;
+}
+
 /**
  * One append-only journal record: everything an Important or SafetyCritical
  * transition changed, hash-chained to its predecessor.
@@ -210,7 +245,9 @@ export interface IRecoveryCommitResult {
  * frame's mutations list is empty; the snapshot IS the state.
  */
 export interface RecoveryFrame {
-	version: 1 | 2 | 3 | 4;
+	version: 1 | 2 | 3 | 4 | 5 | 6;
+	/** A local version 6 checkpoint can be applied only to its enrolled original device. */
+	originalDeviceChannel?: IOriginalDeviceAssetChannel;
 	/** Changes only when a restored device takes ownership (Phase 5). */
 	writerEpoch: bigint;
 	/** Globally monotonic across the node, starting at 1. */

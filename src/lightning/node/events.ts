@@ -29,6 +29,8 @@ import type {
  * LISTEN_FAILED, which BeignetNode raises through the node's own funnel.
  */
 export type NodeErrorCode =
+	| 'ASSET_HTLC_CLAIM_LOST'
+	| 'ASSET_HTLC_CLAIM_UNCONFIRMED_AT_EXPIRY'
 	| 'AUTO_FUNDING_FAILED'
 	| 'AUTO_RECONNECT_FAILED'
 	| 'BARRIER_DISPATCH_FAILED'
@@ -69,6 +71,7 @@ export type NodeErrorCode =
 	| 'REESTABLISH_TIMEOUT_FORCE_CLOSED'
 	| 'SEND_TX_SIGNATURES_FAILED'
 	| 'SPLICE_BROADCAST_REFUSED'
+	| 'SPLICE_FUNDING_CONFLICT'
 	| 'SPLICE_INPUT_CONFLICT'
 	| 'SPLICE_IN_FAILED'
 	| 'SPLICE_OUT_FAILED'
@@ -116,6 +119,8 @@ export interface LightningNodeEvents
 		paymentHash: Buffer;
 		bolt11: string;
 		amountMsat: bigint;
+		/** Paid by asset HTLCs; present, and true, only then. */
+		auxiliary?: true;
 	}) => void;
 
 	// ─── Hold invoices ───
@@ -183,8 +188,15 @@ export interface LightningNodeEvents
 		channelId: Buffer;
 		initiator: 'local' | 'remote';
 	}) => void;
-	/** Channel closed. */
-	'channel:closed': (data: { channelId: Buffer }) => void;
+	/**
+	 * Channel closed. `unrecordedCloseTxid` is present only for an asset
+	 * channel whose funding output was spent by a transaction the node took
+	 * for the cooperative close and holds no close payload for.
+	 */
+	'channel:closed': (data: {
+		channelId: Buffer;
+		unrecordedCloseTxid?: string;
+	}) => void;
 	/** All on-chain outputs of the close resolved. */
 	'channel:resolved': (data: { channelId: Buffer }) => void;
 	/** A negotiated but unfunded open was torn down. */
@@ -215,6 +227,21 @@ export interface LightningNodeEvents
 		inputIndex: number;
 		height: number;
 	}) => void;
+	/** A zero-conf splice this channel adopted at zero confirmations can never confirm: an input of it, this node's own wallet coins included, was spent by another transaction now six deep (issue #2248). The record is kept on the channel, read back at every start, and the node raises `node:error` code `SPLICE_FUNDING_CONFLICT` once per splice and conflict. It no longer rebroadcasts the splice or any later one, nor a close of this node that spends their outputs, and the channel lists `fundingConflict`, `htlcUsable` false and no sendable balance, its balance counted in `getBalance().conflictedBalanceMsat`. Nothing is rolled back. `previousFundingTxid` (display order) is the funding the splice spent, absent when the row names none. */
+	'splice:funding-conflicted': (data: {
+		channelId: Buffer;
+		spliceTxid: string;
+		conflictTxid: string;
+		inputIndex: number;
+		height: number;
+		previousFundingTxid?: string;
+	}) => void;
+	/** The chain shows a held splice after all (issue #2248): in the mempool, in a block, or confirmed by the funding watch. The hold is lifted, the splice is rebroadcast again, and its inputs are watched afresh, so a competing spend confirmed again is reported again. */
+	'splice:funding-conflict-cleared': (data: {
+		channelId: Buffer;
+		spliceTxid: string;
+		conflictTxid: string;
+	}) => void;
 	/** A conflicted splice was unwound by agreement: both sides verified the conflict on their own chain view and returned to the pre-splice funding, which both still hold valid commitments for. The channel is NORMAL on the old outpoint, its watch re-armed; a `spliceInAndWait` on that splice rejects, and a direct-funding request behind it is failed (`direct-funding:offer:failed`, "the payer spent the offered coin elsewhere"), or, when its receipt already went out, its received record is marked REVERTED. */
 	'splice:reverted': (data: {
 		channelId: Buffer;
@@ -231,13 +258,28 @@ export interface LightningNodeEvents
 		amountMsat: bigint,
 		paymentHash: Buffer
 	) => void;
-	/** A forwarded HTLC settled: the fee was earned. */
+	/**
+	 * A forwarded HTLC settled: the fee was earned. For a forward with an
+	 * asset leg (issue #2098, step 7) it carries `auxiliary: true`, its
+	 * amounts are what each leg was worth and never a carrier, and the
+	 * fields beside them are those of IForwardingEvent, the next hop as a
+	 * Buffer.
+	 */
 	'htlc:forwarded': (data: {
 		inChannelId: Buffer;
 		outChannelId: Buffer;
 		amountInMsat: bigint;
 		amountOutMsat: bigint;
 		feeMsat: bigint;
+		auxiliary?: true;
+		inAuxiliaryAmount?: bigint;
+		inWireAmountMsat?: bigint;
+		outAuxiliaryAmount?: bigint;
+		outWireAmountMsat?: bigint;
+		nextHopScid?: Buffer;
+		/** #2187 Step 5a: a leg of the private splice profile's units by issuance. */
+		inAllocations?: readonly { assetId: string; units: bigint }[];
+		outAllocations?: readonly { assetId: string; units: bigint }[];
 	}) => void;
 	/** A forwarded HTLC failed downstream. */
 	'htlc:forward-failed': (data: {
@@ -252,6 +294,8 @@ export interface LightningNodeEvents
 		paymentHash: Buffer;
 		reason: string;
 		channelErrorCode?: ChannelErrorCode;
+		/** Issue #2098, step 7: the forward has an asset leg. */
+		auxiliary?: true;
 	}) => void;
 	/** The peer fulfilled an HTLC this node offered: a part of its own payment or the outgoing leg of a forward. Raised once per HTLC: a reconnect or restart raises it again only when this node had not yet stored what the fulfil settled (the preimage, the forward or the payment record). */
 	'htlc:fulfilled': (data: { channelId: Buffer; htlcId: bigint }) => void;
@@ -293,6 +337,12 @@ export interface LightningNodeEvents
 		pubkey: string;
 		channelId: Buffer | null;
 		text: string;
+	}) => void;
+	/** A registered experimental wire message, without an envelope. Networking supplies the authenticated Noise peer identity; external transports must authenticate handlePeerMessage's peer argument. */
+	'raw-custom-message': (message: {
+		peerPubkey: string;
+		type: number;
+		payload: Buffer;
 	}) => void;
 	/** A beignet custom message (type 44069) arrived from a peer. */
 	'custom-message': (message: {

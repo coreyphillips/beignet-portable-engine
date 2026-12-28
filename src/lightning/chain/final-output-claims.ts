@@ -1,0 +1,924 @@
+import { Transaction } from 'bitcoinjs-lib';
+import { getPerCommitmentPoint } from '../channel/channel-helpers';
+import {
+	buildFinalOpeningCommitment,
+	buildFinalCommitmentView,
+	type IFinalCommitmentView
+} from '../channel/final-opening-commitment';
+import type { IFinalOpeningRuntime } from '../channel/final-opening-runtime';
+import { derivePrivateKey, deriveRevocationPrivkey } from '../keys/derivation';
+import { deriveChannelKeys } from '../keys/wallet-keys';
+import {
+	buildTaprootToLocalOutput,
+	buildTaprootSecondLevelOutput,
+	tweakTaprootKeyPathPrivkey,
+	buildTaprootToRemoteOutput,
+	type ITaprootLeafSpend
+} from '../script/commitment-taproot';
+import { signTaprootHtlcLeaf, tapleafHash } from '../script/htlc-taproot';
+import { decodeCommitmentSignedMessage } from '../message/channel-commitment';
+import { sha256 } from '../crypto/provider';
+import type { IFinalFundingReference } from '../channel/final-splice-candidate';
+import type { IFundingProvider } from '../node/types';
+import { attachFeeInputsToZeroFeeHtlcTx } from './sweep';
+import { satPerVbyteToSatPerKw } from './types';
+import { isDustOutput } from './closing';
+import type { IAuxiliaryDualFunding } from '../channel/asset-opening-provider';
+import type { IFinalCommitmentType } from '../channel/final-opening-commitment';
+import {
+	finalBranchReaders,
+	type FinalResolutionStates,
+	type IFinalChannelFunding
+} from '../storage/final-branch-readers';
+import {
+	finalSpendBranch,
+	hasFinalBranchRows,
+	spendsBranch
+} from './final-spend-branch';
+
+type AssetClaimBuilder =
+	typeof import('./asset-opening-claims').assetOpeningOutputClaims;
+type ProfileClaims = import('./asset-htlc-claims').IProfileClaims;
+
+/**
+ * The depth at which an offered asset HTLC of the private splice profile
+ * ends failed on the chain (#2187 Step 6a, section 4.1): the node's
+ * ASSET_FORWARD_FAIL_BACK_DEPTH.
+ */
+export const ASSET_HTLC_FAIL_BACK_DEPTH = 6;
+
+export interface IFinalOutputClaim {
+	outputIndex: number;
+	relativeDelay: number;
+	absoluteHeight: number;
+	/** Absent when the output is uneconomic at the current rate but its spend still settles a payment. */
+	tx: Transaction | null;
+	/** Builds an asset-preserving payout only once the exact outpoint is spendable. */
+	recover?: (sponsored?: Transaction) => Promise<Transaction | null>;
+	/** Asset HTLC proofs must bind a confirmed block and its observed parent. */
+	confirmedOnly?: boolean;
+	/** The reconstructed local balance output of a dual-funded asset opening. */
+	assetBalanceOutput?: boolean;
+	/** Recognizes the authorized payout of this balance outpoint after restart. */
+	matchesAssetPayout?: (spend: Transaction) => boolean;
+	/** Import an exact confirmed terminal payout using its original-device receipt. */
+	confirmAssetPayout?: (spend: Transaction) => Promise<boolean>;
+	/**
+	 * #2360 review SHOULD-1: beside `confirmAssetPayout`, whether a spend is
+	 * a payout of this node's by txid; undefined when it cannot tell. Read
+	 * only by the watcher's recovered-close verdict.
+	 */
+	ownAssetPayout?: (spend: Transaction) => boolean | undefined;
+	sponsor?: boolean;
+	paymentHash?: Buffer;
+	htlcId?: bigint;
+	/** The depth at which a spend of this offered asset HTLC's output that shows no preimage ends it failed (#2187 Step 6a). */
+	failBackDepth?: number;
+	/**
+	 * A received asset HTLC of the private splice profile on a commitment
+	 * that is not revoked (#2187 Step 6b, section 5.1): a spend of its
+	 * output ends it, fulfilled with the preimage or failed without, at
+	 * `failBackDepth` (6) deep. A revoked commitment's received HTLCs are
+	 * not marked: they end failed, absent, 6 deep.
+	 */
+	received?: true;
+	/**
+	 * Raises a claim the wallet's coins paid while it waits in the mempool
+	 * (#2187 Step 6b2): given the claim as the watcher reads it from the
+	 * output's history, the height of the output's transaction and the tip,
+	 * the wallet child of the claim's change to broadcast, or null. Called
+	 * only for a spend at height 0 or below.
+	 */
+	raise?: (
+		spend: Transaction,
+		at: { sourceHeight: number; tip: number }
+	) => Promise<Transaction | null>;
+	child?: (tx: Transaction, inputIndex: number) => IFinalOutputClaim | null;
+	/**
+	 * The coins this claim of the private splice profile may still take
+	 * from the fee wallet (#2187 Step 6c1, section 1.4): the spend with a
+	 * deadline and its child coin, one less once its own coin is kept. Read
+	 * when the watcher passes the output.
+	 */
+	need?: number;
+	/**
+	 * Marks the end of a claim of the private splice profile (#2187 Step
+	 * 6c1, section 2.1): given a spend of its output 6 deep, the coins its
+	 * claims hold are released. Throws when the mark is not written; the
+	 * watcher calls it again at its next pass.
+	 */
+	ended?: (spend: Transaction) => void;
+	/**
+	 * #2187 Step 6c4: a wallet child of this node's anchor on a commitment
+	 * of the private splice profile in the mempool (CPFP): given the tip
+	 * and the funding output's value, a new child, or the top again, to
+	 * broadcast, or null. Called once a pass while the commitment is at
+	 * height 0; at a height above, the claim's `ended` marks the end.
+	 */
+	anchor?: (at: {
+		tip: number;
+		fundingValue: number;
+	}) => Promise<Transaction | null>;
+}
+
+/**
+ * Price the exact witness and destination before signing a wallet-owned
+ * leaf. With `whole` (#2187 Step 6b, section 2.1) an output that cannot pay
+ * its own fee gives the unsigned template at its whole value, for a wallet
+ * coin to pay.
+ */
+export function finalLeafClaim(
+	parent: Transaction,
+	index: number,
+	outputScript: Buffer,
+	leaf: ITaprootLeafSpend,
+	privateKey: Buffer,
+	destination: Buffer,
+	feeRate: number,
+	delay: number,
+	height = 0,
+	stack: Buffer[] = [],
+	whole = false
+): IFinalOutputClaim | null {
+	const output = parent.outs[index];
+	if (
+		!output?.script.equals(outputScript) ||
+		!Number.isFinite(feeRate) ||
+		feeRate <= 0
+	)
+		return null;
+	const tx = new Transaction();
+	tx.version = 2;
+	tx.locktime = height;
+	tx.addInput(parent.getHash(), index, delay);
+	tx.addOutput(destination, output.value);
+	const tail = [...stack, leaf.script, leaf.controlBlock];
+	tx.setWitness(0, [Buffer.alloc(64), ...tail]);
+	const amount = output.value - Math.ceil(tx.virtualSize() * feeRate);
+	if (
+		!Number.isSafeInteger(amount) ||
+		amount <= 0 ||
+		isDustOutput(destination, BigInt(amount))
+	)
+		return whole
+			? { outputIndex: index, relativeDelay: delay, absoluteHeight: height, tx }
+			: null;
+	tx.outs[0].value = amount;
+	const digest = tx.hashForWitnessV1(
+		0,
+		[output.script],
+		[output.value],
+		Transaction.SIGHASH_DEFAULT,
+		tapleafHash(leaf.script, leaf.leafVersion)
+	);
+	tx.setWitness(0, [signTaprootHtlcLeaf(digest, privateKey), ...tail]);
+	return {
+		outputIndex: index,
+		relativeDelay: delay,
+		absoluteHeight: height,
+		tx
+	};
+}
+
+/** Sweep a breached HTLC or its delayed child through the Taproot internal
+ * revocation key; with `whole`, as finalLeafClaim's (#2187 Step 6b, 2.1). */
+function keyPathClaim(
+	parent: Transaction,
+	index: number,
+	output: { output: Buffer; merkleRoot: Buffer },
+	secret: Buffer,
+	destination: Buffer,
+	feeRate: number,
+	whole = false
+): IFinalOutputClaim | null {
+	const coin = parent.outs[index];
+	if (!coin?.script.equals(output.output)) return null;
+	const tx = new Transaction();
+	tx.version = 2;
+	tx.addInput(parent.getHash(), index, 0xfffffffd);
+	tx.addOutput(destination, coin.value);
+	tx.setWitness(0, [Buffer.alloc(64)]);
+	const amount = coin.value - Math.ceil(tx.virtualSize() * feeRate);
+	if (
+		!Number.isSafeInteger(amount) ||
+		amount <= 0 ||
+		isDustOutput(destination, BigInt(amount))
+	)
+		return whole
+			? { outputIndex: index, relativeDelay: 0, absoluteHeight: 0, tx }
+			: null;
+	tx.outs[0].value = amount;
+	const key = tweakTaprootKeyPathPrivkey(secret, output.merkleRoot);
+	const digest = tx.hashForWitnessV1(
+		0,
+		[coin.script],
+		[coin.value],
+		Transaction.SIGHASH_DEFAULT
+	);
+	tx.setWitness(0, [signTaprootHtlcLeaf(digest, key)]);
+	return { outputIndex: index, relativeDelay: 0, absoluteHeight: 0, tx };
+}
+
+/**
+ * Claims for one final channel, by that channel's own kind: a plain channel
+ * from the plain builder, an asset channel from the asset builder, and an
+ * unknown channel from neither. A wallet that runs both kinds of channel
+ * decides per channel, not once per wallet.
+ *
+ * A channel with a `channel-type` record or a conversion exit is claimed by
+ * the branch the commitment spends (#2151 step 2b): the type and era of that
+ * funding output decide the builder and its views, and an outpoint the
+ * channel never had gives no claim. Every other channel takes today's path
+ * after one row count.
+ */
+export function finalChannelOutputClaims(
+	runtime: IFinalOpeningRuntime,
+	id: Buffer,
+	parent: Transaction,
+	destination: Buffer,
+	feeRate: number,
+	provider: IAuxiliaryDualFunding | undefined,
+	trimmed:
+		| ((hash: Buffer, htlcId: bigint, preimage?: Buffer) => void)
+		| undefined,
+	kindOf: (channelId: string) => 'plain' | 'asset' | null,
+	builders: {
+		plain?: typeof finalOpeningOutputClaims;
+		asset?: AssetClaimBuilder;
+	} = {},
+	branch?: IFinalChannelFunding | null,
+	/** A forward's preimage owed on a received HTLC (#2187 Step 1, section 5). */
+	owedPreimage?: (hash: Buffer, htlcId: bigint) => Buffer | undefined,
+	/** The profile's claim by decision and absent report (#2187 Step 6a, section 3). */
+	payments?: ProfileClaims
+): IFinalOutputClaim[] {
+	const channelId = id.toString('hex');
+	const spend =
+		branch !== undefined
+			? branch
+			: hasFinalBranchRows(runtime.storage, channelId)
+			? finalSpendBranch(runtime.storage, channelId, parent)
+			: undefined;
+	if (spend === null) return [];
+	// One claim build reads each source of peer secrets once.
+	const readers = spend && finalBranchReaders(runtime.storage);
+	if (readers)
+		return readers.finalPeerSecretScope(() =>
+			dispatch(
+				spend,
+				kindOf,
+				builders,
+				runtime,
+				id,
+				parent,
+				destination,
+				feeRate,
+				provider,
+				trimmed,
+				owedPreimage,
+				payments
+			)
+		);
+	return dispatch(
+		spend,
+		kindOf,
+		builders,
+		runtime,
+		id,
+		parent,
+		destination,
+		feeRate,
+		provider,
+		trimmed,
+		owedPreimage,
+		payments
+	);
+}
+
+function dispatch(
+	spend: IFinalChannelFunding | undefined,
+	kindOf: (channelId: string) => 'plain' | 'asset' | null,
+	builders: {
+		plain?: typeof finalOpeningOutputClaims;
+		asset?: AssetClaimBuilder;
+	},
+	runtime: IFinalOpeningRuntime,
+	id: Buffer,
+	parent: Transaction,
+	destination: Buffer,
+	feeRate: number,
+	provider: IAuxiliaryDualFunding | undefined,
+	trimmed:
+		| ((hash: Buffer, htlcId: bigint, preimage?: Buffer) => void)
+		| undefined,
+	owedPreimage?: (hash: Buffer, htlcId: bigint) => Buffer | undefined,
+	payments?: ProfileClaims
+): IFinalOutputClaim[] {
+	const kind = spend ? spend.type : kindOf(id.toString('hex'));
+	// The branch goes positionally, possibly undefined, so the owed preimage
+	// and the profile's claims never land in it (#2187 Step 1, NIT 3).
+	if (kind === 'plain')
+		return (builders.plain ?? finalOpeningOutputClaims)(
+			runtime,
+			id,
+			parent,
+			destination,
+			feeRate,
+			trimmed,
+			spend,
+			owedPreimage
+		);
+	if (kind === 'asset')
+		return (
+			builders.asset ??
+			// Loaded on use: the asset builder imports this module's leaf claims.
+			(
+				require('./asset-opening-claims') as typeof import('./asset-opening-claims')
+			).assetOpeningOutputClaims
+		)(
+			runtime,
+			id,
+			parent,
+			destination,
+			feeRate,
+			provider,
+			trimmed,
+			spend,
+			payments
+		);
+	return [];
+}
+
+/**
+ * A channel with a `channel-type` record is claimed by branch (#2151 step
+ * 2b): a builder called without a branch gives it no claims, as in step 2a.
+ */
+export function recordedChannelType(
+	storage: IFinalOpeningRuntime['storage'],
+	channelId: string
+): boolean {
+	const records = (
+		storage as {
+			loadFinalChannelTypeRecords?: (id: string) => readonly unknown[];
+		}
+	).loadFinalChannelTypeRecords;
+	return (
+		typeof records === 'function' && records.call(storage, channelId).length > 0
+	);
+}
+
+/** Rebuild only a journaled commitment, including every eligible output of revoked remote states. */
+export function finalOpeningOutputClaims(
+	runtime: IFinalOpeningRuntime,
+	id: Buffer,
+	parent: Transaction,
+	destination: Buffer,
+	feeRate: number,
+	trimmed?: (hash: Buffer, htlcId: bigint, preimage?: Buffer) => void,
+	branch?: IFinalChannelFunding,
+	/** A forward's preimage owed on a received HTLC (#2187 Step 1, section 5). */
+	owedPreimage?: (hash: Buffer, htlcId: bigint) => Buffer | undefined
+): IFinalOutputClaim[] {
+	const storage = runtime.storage;
+	if (
+		!storage.canUpdateFinalCommitments ||
+		!Number.isFinite(feeRate) ||
+		feeRate <= 0
+	)
+		return [];
+	const channelId = id.toString('hex'),
+		session = storage.loadFinalOpeningSession(channelId);
+	let ledger: ReturnType<typeof storage.loadFinalResolutionStates>;
+	let as: IFinalCommitmentType | undefined;
+	let peerSecret:
+		| ((s: { height: bigint; point: Buffer }) => Buffer | undefined)
+		| undefined;
+	let ownRevoked = (_height: bigint): boolean => false;
+	if (!branch) {
+		if (recordedChannelType(storage, channelId)) return [];
+		// Plain channels only: an asset channel is claimed by assetOpeningOutputClaims.
+		if (!session || session.assetEvidence) return [];
+		ledger = storage.loadFinalResolutionStates(channelId);
+	} else {
+		// A plain branch of any era: its views, its type, and the store's secrets.
+		const readers = finalBranchReaders(storage);
+		if (
+			!session ||
+			!readers ||
+			branch.type !== 'plain' ||
+			!spendsBranch(parent, branch)
+		)
+			return [];
+		if (branch.source === 'conversion') {
+			ledger = conversionResolutionStates(
+				storage,
+				channelId,
+				readers.finalConversion(channelId, branch.digest ?? ''),
+				'candidate'
+			);
+			// A candidate branch at N is revoked as the parent's commitments
+			// at N are (#2151 Step 6a, v1.1 item 10): the peer's by the store's
+			// secret at N, ours once the parent's local height passed N. While
+			// a candidate is released no round passes N, and an adopted one is
+			// claimed as its record's branch.
+			peerSecret = (s): Buffer | undefined =>
+				readers.loadFinalPeerSecret(channelId, s.height, s.point).secret ??
+				undefined;
+			// A failed read counts as unrevoked: our claim is built (v1.5 item 1).
+			ownRevoked = (height): boolean =>
+				readers.candidateOwnRevoked(channelId, height);
+		} else {
+			const era = branch.era ?? 0;
+			ledger = readers.loadFinalEraResolutionStates(channelId, era);
+			// A plain parent's commitment at a conversion's N, which the era's
+			// rows do not hold (#2151 Step 5c1, section 2 and v1.2 item 2): a
+			// splice writes no plain journal row, so after a splice with no
+			// round since, only the conversion's retained parent holds it. It
+			// goes through the secret lookup and the revoked check below.
+			if (!ledger || !holdsCommitment(ledger, parent)) {
+				const retained = conversionResolutionStates(
+					storage,
+					channelId,
+					readers.finalConversionOfParent(
+						channelId,
+						{ txid: branch.txid, outputIndex: branch.outputIndex },
+						parent.getId()
+					),
+					'parent'
+				);
+				if (retained) ledger = retained;
+			}
+			peerSecret = (s): Buffer | undefined =>
+				readers.loadFinalPeerSecret(channelId, s.height, s.point).secret ??
+				undefined;
+			ownRevoked = (height): boolean =>
+				readers.finalOwnCommitmentRevoked(channelId, era, height);
+		}
+		as = readers.finalPlainBranchType(channelId, branch);
+		if (!ledger && (branch.source !== 'opening' || session.assetEvidence))
+			return [];
+	}
+	// The exit is not selected here: a commitment is claimed also while the
+	// requested exit cannot be (#2363).
+	const opening =
+		ledger || !storage.loadFinalFundingTransaction(channelId)
+			? null
+			: storage.loadFinalOpening(channelId);
+	if (!ledger && !opening) return [];
+	type Resolution = NonNullable<typeof ledger>;
+	const openingView = (side: 'local' | 'remote'): Resolution['local'] => {
+		const candidate = opening!;
+		const terms = session.terms;
+		const rootKeys = deriveChannelKeys(
+			runtime.root,
+			1,
+			session.channelKeyIndex
+		);
+		const point =
+			side === 'local'
+				? getPerCommitmentPoint(rootKeys.perCommitmentSeed, 0n)
+				: Buffer.from(terms.remoteBasepoints.firstPerCommitmentPoint, 'hex');
+		const tx = buildFinalOpeningCommitment(candidate, terms, side);
+		return {
+			height: 0n,
+			feeratePerKw: terms.commitmentFeeratePerKw,
+			point,
+			tx: tx.toBuffer(),
+			htlcs: [],
+			localBalanceMsat: BigInt(candidate.localContributionSats) * 1000n,
+			remoteBalanceMsat: BigInt(candidate.remoteContributionSats) * 1000n,
+			secret: undefined,
+			commitmentSigned: undefined
+		};
+	};
+	const states: Resolution = ledger ?? {
+		candidate: opening!,
+		terms: session.terms,
+		local: openingView('local'),
+		locals: [],
+		remote: [openingView('remote')],
+		revoked: [],
+		preimages: []
+	};
+	const matches = (s: typeof states.local): boolean =>
+		Transaction.fromBuffer(s.tx).getId() === parent.getId();
+	const local = (states.locals?.length ? states.locals : [states.local]).find(
+		matches
+	);
+	let state:
+		| (typeof states.local & { funding?: IFinalFundingReference })
+		| undefined =
+		local ?? states.revoked.find(matches) ?? states.remote.find(matches);
+	if (!state) return [];
+	// A branch's peer commitment is revoked when any ledger holds its height's
+	// secret; our own commitment revoked since by a later era is never claimed.
+	if (local && ownRevoked(state.height)) return [];
+	if (!local && peerSecret) {
+		const secret = peerSecret(state) ?? state.secret;
+		if (secret) state = { ...state, secret };
+	}
+	const { candidate, terms } = states;
+	const view = buildFinalCommitmentView(
+		candidate,
+		{ ...terms, commitmentFeeratePerKw: state.feeratePerKw },
+		local ? 'local' : 'remote',
+		state.point,
+		state.height,
+		state,
+		state.htlcs,
+		state.funding,
+		...(as ? [as] : [])
+	);
+	if (view.tx.getId() !== parent.getId())
+		throw new Error('Final commitment does not match its resolution data');
+	if (trimmed) {
+		const offeredOutputs = new Set(
+			view.htlcs
+				.filter((h) => h.htlc.offeredBy === 'local')
+				.map((h) => h.htlc.id)
+		);
+		for (const htlc of state.htlcs) {
+			if (htlc.offeredBy !== 'local' || offeredOutputs.has(htlc.id)) continue;
+			const preimage = states.preimages.find((p) =>
+				sha256(p).equals(htlc.paymentHash)
+			);
+			trimmed(htlc.paymentHash, htlc.id, preimage);
+		}
+	}
+	const keys = deriveChannelKeys(runtime.root, 1, session.channelKeyIndex);
+	const delayedKey = derivePrivateKey(
+		keys.delayedPaymentBasepointSecret,
+		state.point,
+		keys.channelBasepoints.delayedPaymentBasepoint
+	);
+	const htlcKey = derivePrivateKey(
+		keys.htlcBasepointSecret,
+		state.point,
+		keys.channelBasepoints.htlcBasepoint
+	);
+	const revoked =
+		state.secret &&
+		deriveRevocationPrivkey(
+			keys.revocationBasepointSecret,
+			state.secret,
+			keys.channelBasepoints.revocationBasepoint,
+			state.point
+		);
+	const toLocal = buildTaprootToLocalOutput(
+		view.keys.revocationPubkey,
+		view.keys.localDelayedPubkey,
+		view.toSelfDelay,
+		undefined,
+		'final'
+	);
+	const toRemote = buildTaprootToRemoteOutput(
+		keys.channelBasepoints.paymentBasepoint,
+		undefined,
+		'final'
+	);
+	const second = buildTaprootSecondLevelOutput(
+		view.keys.revocationPubkey,
+		view.keys.localDelayedPubkey,
+		view.toSelfDelay,
+		undefined,
+		'final'
+	);
+	const claims: IFinalOutputClaim[] = [];
+	const add = (c: IFinalOutputClaim | null): void => {
+		if (c) claims.push(c);
+	};
+	const index = (script: Buffer): number =>
+		parent.outs.findIndex((out) => out.script.equals(script));
+	if (local)
+		add(
+			finalLeafClaim(
+				parent,
+				index(toLocal.output),
+				toLocal.output,
+				toLocal.delay,
+				delayedKey,
+				destination,
+				feeRate,
+				view.toSelfDelay
+			)
+		);
+	else {
+		add(
+			finalLeafClaim(
+				parent,
+				index(toRemote.output),
+				toRemote.output,
+				toRemote.spend,
+				keys.paymentBasepointSecret,
+				destination,
+				feeRate,
+				1
+			)
+		);
+		if (revoked)
+			add(
+				finalLeafClaim(
+					parent,
+					index(toLocal.output),
+					toLocal.output,
+					toLocal.revoke,
+					revoked,
+					destination,
+					feeRate,
+					0
+				)
+			);
+	}
+	const sigs =
+		local?.commitmentSigned &&
+		decodeCommitmentSignedMessage(local.commitmentSigned).htlcSignatures;
+	for (const [n, h] of view.htlcs.entries()) {
+		// A received HTLC also takes a preimage owed upstream on it.
+		const preimage =
+			states.preimages.find((p): boolean =>
+				sha256(p).equals(h.htlc.paymentHash)
+			) ??
+			(h.htlc.offeredBy === 'peer'
+				? owedPreimage?.(h.htlc.paymentHash, h.htlc.id)
+				: undefined);
+		const claim = finalHtlcClaim({
+			h,
+			parent,
+			local: !!local,
+			revoked,
+			delayedKey,
+			htlcKey,
+			destination,
+			feeRate,
+			preimage,
+			peerSignature: sigs?.[n],
+			second,
+			toSelfDelay: view.toSelfDelay
+		});
+		if (claim) claims.push(claim);
+	}
+	return claims;
+}
+
+/** Whether `states` hold `parent` as the claim below looks it up: our commitment, or the peer's revoked or current one. */
+function holdsCommitment(
+	states: NonNullable<FinalResolutionStates>,
+	parent: Transaction
+): boolean {
+	const matches = (s: { tx: Buffer }): boolean =>
+		Transaction.fromBuffer(s.tx).getId() === parent.getId();
+	return (
+		(states.locals?.length ? states.locals : [states.local]).some(matches) ||
+		states.revoked.some(matches) ||
+		states.remote.some(matches)
+	);
+}
+
+/**
+ * A retained plain branch's views: a pending candidate's, or since #2151
+ * Step 5c1 (section 2) a conversion's parent, with its local and remote
+ * commitments at the conversion's height, and no revoked state.
+ */
+function conversionResolutionStates(
+	storage: IFinalOpeningRuntime['storage'],
+	channelId: string,
+	exits: ReturnType<
+		NonNullable<ReturnType<typeof finalBranchReaders>>['finalConversion']
+	>,
+	side: 'parent' | 'candidate'
+): ReturnType<typeof storage.loadFinalResolutionStates> {
+	const candidate = storage.loadFinalOpening(channelId),
+		session = storage.loadFinalOpeningSession(channelId);
+	const branch = exits?.[side];
+	if (!candidate || !session || !exits || branch?.type !== 'plain') return null;
+	const height = BigInt(exits.stateNumber);
+	type View = NonNullable<
+		ReturnType<typeof storage.loadFinalResolutionStates>
+	>['local'];
+	const view = (holder: 'local' | 'remote'): View => {
+		const r = holder === 'local' ? branch.localRecovery : branch.remoteRecovery;
+		return {
+			feeratePerKw: r.feeratePerKw,
+			height,
+			funding: branch.funding,
+			point: Buffer.from(r.point, 'hex'),
+			tx: Buffer.from(
+				holder === 'local' ? branch.localCommitment : branch.remoteCommitment,
+				'hex'
+			),
+			localBalanceMsat: BigInt(r.localBalanceMsat),
+			remoteBalanceMsat: BigInt(r.remoteBalanceMsat),
+			htlcs: [],
+			commitmentSigned: undefined as Buffer | undefined,
+			secret: undefined as Buffer | undefined
+		};
+	};
+	const local = view('local');
+	return {
+		candidate,
+		terms: session.terms,
+		local,
+		locals: [local],
+		remote: [view('remote')],
+		revoked: [],
+		preimages: []
+	};
+}
+
+export function finalHtlcClaim(params: {
+	h: IFinalCommitmentView['htlcs'][number];
+	parent: Transaction;
+	local: boolean;
+	revoked?: Buffer;
+	delayedKey: Buffer;
+	htlcKey: Buffer;
+	destination: Buffer;
+	feeRate: number;
+	preimage?: Buffer;
+	peerSignature?: Buffer;
+	second: ReturnType<typeof buildTaprootSecondLevelOutput>;
+	toSelfDelay: number;
+	/** #2187 Step 6b (2.1): a claim the output cannot pay is the whole template. */
+	whole?: boolean;
+	/**
+	 * #2360: a second-level output of ours that the rate cannot sweep now
+	 * is still a child claim, with nothing to build (the profile's rules).
+	 */
+	keepSecondLevel?: boolean;
+}): IFinalOutputClaim | null {
+	const {
+		h,
+		parent,
+		local,
+		revoked,
+		delayedKey,
+		htlcKey,
+		destination,
+		feeRate,
+		preimage,
+		peerSignature,
+		second,
+		toSelfDelay,
+		whole = false,
+		keepSecondLevel = false
+	} = params;
+	const { outputIndex, htlc, tree } = h;
+	const offered = htlc.offeredBy === 'local';
+	let claim: IFinalOutputClaim | null;
+	if (revoked) {
+		claim = keyPathClaim(
+			parent,
+			outputIndex,
+			tree,
+			revoked,
+			destination,
+			feeRate,
+			whole
+		);
+	} else if (!offered && !preimage) {
+		return null;
+	} else if (!local) {
+		const leaf = offered ? tree.timeout : tree.success;
+		claim = finalLeafClaim(
+			parent,
+			outputIndex,
+			tree.output,
+			leaf,
+			htlcKey,
+			destination,
+			feeRate,
+			1,
+			offered ? htlc.cltvExpiry : 0,
+			offered ? [] : [preimage!],
+			whole
+		);
+	} else {
+		if (!peerSignature)
+			throw new Error('Missing authenticated peer HTLC signature');
+		const flag = Buffer.of(0x83);
+		const remoteSig = Buffer.concat([peerSignature, flag]),
+			ours = Buffer.concat([signTaprootHtlcLeaf(h.digest, htlcKey), flag]);
+		const child = h.secondLevelTx.clone();
+		child.setWitness(0, [
+			remoteSig,
+			ours,
+			...(!offered ? [preimage!] : []),
+			h.leaf.script,
+			h.leaf.controlBlock
+		]);
+		claim = {
+			outputIndex,
+			relativeDelay: 1,
+			absoluteHeight: offered ? htlc.cltvExpiry : 0,
+			tx: child,
+			sponsor: true
+		};
+	}
+	if (!claim) {
+		if (!offered && !revoked) return null;
+		claim = { outputIndex, absoluteHeight: 0, relativeDelay: 0, tx: null };
+	}
+	if (offered) {
+		claim.paymentHash = htlc.paymentHash;
+		if (!revoked) claim.htlcId = htlc.id;
+	}
+	if (local || revoked)
+		claim.child = (spender, inputIndex): IFinalOutputClaim | null => {
+			// SIGHASH_SINGLE fixes the delayed output at the spending input's index,
+			// including transactions aggregated with other HTLCs and wallet inputs.
+			if (
+				!spender.outs[inputIndex]?.script.equals(second.output) ||
+				spender.outs[inputIndex].value !== parent.outs[outputIndex].value
+			)
+				return null;
+			const built = revoked
+				? keyPathClaim(
+						spender,
+						inputIndex,
+						second,
+						revoked,
+						destination,
+						feeRate,
+						whole
+				  )
+				: finalLeafClaim(
+						spender,
+						inputIndex,
+						second.output,
+						second.delay,
+						delayedKey,
+						destination,
+						feeRate,
+						toSelfDelay,
+						0,
+						[],
+						whole
+				  );
+			// #2360: the watcher builds nothing for it, and a recovered close
+			// waits for its spend.
+			if (built || !keepSecondLevel) return built;
+			return {
+				outputIndex: inputIndex,
+				relativeDelay: revoked ? 0 : toSelfDelay,
+				absoluteHeight: 0,
+				tx: null
+			};
+		};
+	return claim;
+}
+
+/**
+ * A zero-fee HTLC spend of a final channel funded by a wallet coin and
+ * retained under its template's key, the first record winning. With
+ * `record` (#2187 Step 6c2, 4.2: a channel of the private splice profile),
+ * each selected coin's previous transaction is written first under its own
+ * txid, the first record winning, so the spend's raises can price it,
+ * and the smallest kept sponsor coin that pays alone is taken first
+ * (#2187 Step 6c3, 1.3). `key` is the record's key, the template's id
+ * unless a generation's (#2187 Step 6c3, 2.3 step 3).
+ */
+export async function sponsorFinalClaim(
+	runtime: IFinalOpeningRuntime,
+	wallet: Pick<
+		IFundingProvider,
+		'selectFeeBumpInputs' | 'pledgeTransactionInputs'
+	> | null,
+	id: Buffer,
+	child: Transaction,
+	rate: number,
+	record?: boolean,
+	key = child.getId()
+): Promise<Transaction> {
+	const channel = id.toString('hex');
+	const retained = runtime.storage.finalSponsoredClaim(channel, key);
+	if (retained) {
+		await wallet?.pledgeTransactionInputs?.(retained.toString('hex'));
+		return Transaction.fromBuffer(retained);
+	}
+	if (!wallet?.selectFeeBumpInputs)
+		throw new Error('No fee wallet available for final HTLC child');
+	const { inputs, changeScript } = await wallet.selectFeeBumpInputs(
+		BigInt(Math.ceil(child.virtualSize() * rate)),
+		satPerVbyteToSatPerKw(rate),
+		{
+			confirmedOnly: true,
+			excludeTxids: [Buffer.from(child.ins[0].hash).reverse().toString('hex')],
+			...(record && { sponsorCoins: 'first' as const })
+		}
+	);
+	const { tx } = attachFeeInputsToZeroFeeHtlcTx({
+		htlcTx: child,
+		htlcWitness: child.ins[0].witness,
+		walletInputs: inputs,
+		changeScript,
+		feeratePerVbyte: rate
+	});
+	if (record)
+		for (const input of inputs) {
+			const prev = Transaction.fromBuffer(input.prevTx);
+			runtime.storage.finalSponsoredClaim(channel, prev.getId(), prev.toHex());
+		}
+	const raw = runtime.storage.finalSponsoredClaim(channel, key, tx.toHex());
+	if (!raw) throw new Error('Could not retain signed final HTLC child');
+	return Transaction.fromBuffer(raw);
+}

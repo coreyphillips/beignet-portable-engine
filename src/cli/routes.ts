@@ -75,6 +75,8 @@ const ROUTE_TABLE = [
 	{ method: 'GET', path: '/spend-limit', scopes: ['readonly'] },
 	{ method: 'GET', path: '/liquidity', scopes: ['readonly'] },
 	{ method: 'GET', path: '/watchtowers', scopes: ['readonly'] },
+	// Which host extensions run in this daemon, and the routes they serve.
+	{ method: 'GET', path: '/extensions', scopes: ['readonly'] },
 	// The links are what GET /info already hands out for the seed's link.
 	{ method: 'GET', path: '/porch/links', scopes: ['readonly'] },
 	{ method: 'GET', path: '/advisor/recommendations', scopes: ['readonly'] },
@@ -337,8 +339,32 @@ const ROUTE_TABLE = [
 	{ method: 'POST', path: '/channel/close-quote', scopes: ['readonly'] },
 	{ method: 'POST', path: '/channel/forceclose', scopes: [] },
 	{ method: 'POST', path: '/channel/rebroadcast-close', scopes: [] },
+	// Issue #2248, d: the export hands out this node's signature over the
+	// peer's commitment and the import writes the record a close is
+	// published from, so both are admin only. A repeated import is refused
+	// as already kept, so it needs no idempotency key.
+	{ method: 'POST', path: '/channel/export-earlier-signature', scopes: [] },
+	{ method: 'POST', path: '/channel/import-earlier-signature', scopes: [] },
+	// #2151 E1: it starts a conversion that ends with a funding transaction,
+	// so admin only, as the cancel and the bump. A retry while one runs is
+	// refused as in progress, so it needs no idempotency key.
+	{ method: 'POST', path: '/channel/conversion-start', scopes: [] },
+	// #2151 Step 6c1: it spends this side's own coin, so admin only, as a
+	// force close. The engine answers a repeat with the recorded cancel, so
+	// it needs no idempotency key.
+	{ method: 'POST', path: '/channel/conversion-cancel', scopes: [] },
+	// #2151 Step 6d: it spends this side's own candidate output, so admin
+	// only, as the cancel. A repeat answers the recorded child, so it needs
+	// no idempotency key.
+	{ method: 'POST', path: '/channel/conversion-bump', scopes: [] },
 	{ method: 'POST', path: '/channel/funding-quote', scopes: ['readonly'] },
 	{ method: 'POST', path: '/channel/splice-quote', scopes: ['readonly'] },
+	{
+		method: 'POST',
+		path: '/channel/asset-splice',
+		scopes: [],
+		idempotent: true
+	},
 	{ method: 'POST', path: '/channel/splice-in', scopes: [] },
 	// A retried splice-out moves the funds twice, to an external address: a
 	// real spend.

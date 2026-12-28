@@ -3,6 +3,8 @@
  */
 
 import { FeatureFlags, Feature } from '../features/flags';
+import type { CustomRecords } from '../message/custom-records';
+import type { ForwardingRow } from '../storage/types';
 
 /**
  * Check whether a negotiated channel_type includes option_anchors_zero_fee_htlc_tx.
@@ -15,21 +17,121 @@ export function isAnchorChannel(channelType: Buffer | null): boolean {
 	// channel_type contains ONLY the taproot bit (not the anchor bit), so treat
 	// taproot as implying anchors here — every internal anchor branch (to_remote
 	// 1-CSV, anchor outputs, zero-fee HTLC, CSV sweep sequence) must still fire.
+	// The asset overlay is a taproot commitment as well, and its type carries
+	// neither bit (see isOverlayChannel).
 	return (
 		flags.hasFeature(Feature.ANCHOR_ZERO_FEE_HTLC) ||
-		flags.hasFeature(Feature.OPTION_TAPROOT)
+		flags.hasFeature(Feature.OPTION_TAPROOT) ||
+		isOverlayChannel(channelType)
 	);
 }
 
 /**
- * Check whether a negotiated channel_type includes option_taproot (simple
- * taproot channels). Returns true if bit 80/81 (OPTION_TAPROOT) is set.
+ * Check whether a negotiated channel_type has taproot commitments: simple
+ * taproot channels (staging 180/181, OPTION_TAPROOT) and the asset overlay, which
+ * is the same commitment format with auxiliary leaves.
  */
 export function isTaprootChannel(channelType: Buffer | null): boolean {
+	if (!channelType || channelType.length === 0) return false;
+	return hasSimpleTaprootBit(channelType) || isOverlayChannel(channelType);
+}
+
+/**
+ * Admission check for a new open. Stored types retain the commitment format
+ * that was selected when the channel was created.
+ */
+export function finalTaprootOpenRefusal(
+	channelType?: Buffer | null
+): string | null {
+	if (
+		channelType &&
+		FeatureFlags.fromBuffer(channelType).hasFeature(
+			Feature.OPTION_SIMPLE_TAPROOT
+		)
+	) {
+		return 'Final Taproot channel opening is not enabled';
+	}
+	return null;
+}
+
+/**
+ * Whether a channel_type carries the simple taproot bit itself. For code
+ * that reads a type a peer has only proposed, where the overlay must not be
+ * taken for an ordinary taproot channel.
+ */
+export function hasSimpleTaprootBit(
+	channelType: Buffer | null | undefined
+): boolean {
 	if (!channelType || channelType.length === 0) return false;
 	return FeatureFlags.fromBuffer(channelType).hasFeature(
 		Feature.OPTION_TAPROOT
 	);
+}
+
+/**
+ * Whether a channel_type is the taproot asset overlay, which marks an
+ * auxiliary (asset) channel: the overlay bit (2026) with neither
+ * static_remotekey nor option_taproot beside it, which is how LND and tapd
+ * write the type.
+ *
+ * The exclusion is what keeps this false for every channel a node could hold
+ * from before asset channels existed. An open was only ever accepted with
+ * static_remotekey or option_taproot in its type, so a stored type that
+ * carries one of them is that kind of channel whatever else a peer added,
+ * and stays that kind of channel.
+ */
+export function isOverlayChannel(
+	channelType: Buffer | null | undefined
+): boolean {
+	if (!channelType || channelType.length === 0) return false;
+	const flags = FeatureFlags.fromBuffer(channelType);
+	return (
+		flags.hasFeature(Feature.OPTION_TAPROOT_OVERLAY) &&
+		!flags.hasFeature(Feature.STATIC_REMOTE_KEY) &&
+		!flags.hasFeature(Feature.OPTION_TAPROOT)
+	);
+}
+
+/**
+ * Whether an asset channel fixed its HTLC outputs when it opened (bit 450
+ * in its type). The mode never changes for the life of the channel.
+ */
+export function isFixedAssetHtlcChannel(
+	channelType: Buffer | null | undefined
+): boolean {
+	return (
+		isOverlayChannel(channelType) &&
+		FeatureFlags.fromBuffer(channelType!).hasBit(
+			Feature.OPTION_ASSET_FIXED_HTLC_OUTPUTS
+		)
+	);
+}
+
+/**
+ * Whether an asset channel gives the asset-bearing children of a revoked
+ * commitment their own revocation key (bit 452 in its type, which requires
+ * bit 450).
+ */
+export function isRevokedChildCustodyChannel(
+	channelType: Buffer | null | undefined
+): boolean {
+	return (
+		isFixedAssetHtlcChannel(channelType) &&
+		FeatureFlags.fromBuffer(channelType!).hasBit(
+			Feature.OPTION_ASSET_CHILD_CUSTODY
+		)
+	);
+}
+
+/**
+ * The sighash type of the second-level HTLC signatures a channel exchanges:
+ * SINGLE|ANYONECANPAY (0x83) for every channel, except an asset channel with
+ * fixed HTLC outputs, which signs ALL|ANYONECANPAY (0x81).
+ */
+export function assetHtlcSighashType(
+	channelType: Buffer | null | undefined
+): 0x81 | 0x83 {
+	return isFixedAssetHtlcChannel(channelType) ? 0x81 : 0x83;
 }
 
 /**
@@ -190,6 +292,8 @@ export enum ChannelState {
 	SENT_FUNDING_SIGNED = 'SENT_FUNDING_SIGNED',
 	AWAITING_FUNDING_CONFIRMED = 'AWAITING_FUNDING_CONFIRMED',
 	AWAITING_CHANNEL_READY = 'AWAITING_CHANNEL_READY',
+	/** Final peers exchanged channel_ready; payments remain gated. */
+	CHANNEL_READY = 'CHANNEL_READY',
 	NORMAL = 'NORMAL',
 	SHUTTING_DOWN = 'SHUTTING_DOWN',
 	NEGOTIATING_CLOSING = 'NEGOTIATING_CLOSING',
@@ -217,6 +321,51 @@ export enum HtlcState {
 	COMMITTED = 'COMMITTED',
 	FULFILLED = 'FULFILLED',
 	FAILED = 'FAILED'
+}
+
+/**
+ * Issue #2098, step 7: the terms of a forward with an asset leg as the node
+ * kept them on the HTLC entries of its legs (IHtlcEntry.forwardTerms).
+ */
+export interface IHtlcForwardTerms {
+	/**
+	 * The next hop the onion named: for a forward by a quote, the short
+	 * channel id the host claimed for it.
+	 */
+	shortChannelId: Buffer;
+	/** What the onion asked the node to forward: what the outgoing leg is worth. */
+	amountToForwardMsat: bigint;
+	/**
+	 * What the incoming leg is worth: the host's value of an incoming asset
+	 * leg (incomingValueMsat), else the amount of the incoming HTLC. Absent
+	 * until the host's terms are read, and when they were refused as
+	 * malformed.
+	 */
+	incomingValueMsat?: bigint;
+}
+
+/** Whether two kept terms of a forward say the same. */
+export function sameForwardTerms(
+	a: IHtlcForwardTerms | undefined,
+	b: IHtlcForwardTerms | undefined
+): boolean {
+	if (a === undefined || b === undefined) return a === b;
+	return (
+		a.shortChannelId.equals(b.shortChannelId) &&
+		a.amountToForwardMsat === b.amountToForwardMsat &&
+		a.incomingValueMsat === b.incomingValueMsat
+	);
+}
+
+/** A copy of kept terms, so that no caller shares the entry's Buffer. */
+export function copyForwardTerms(terms: IHtlcForwardTerms): IHtlcForwardTerms {
+	return {
+		shortChannelId: Buffer.from(terms.shortChannelId),
+		amountToForwardMsat: terms.amountToForwardMsat,
+		...(terms.incomingValueMsat !== undefined
+			? { incomingValueMsat: terms.incomingValueMsat }
+			: {})
+	};
 }
 
 export interface IHtlcEntry {
@@ -353,6 +502,58 @@ export interface IHtlcEntry {
 	 */
 	forwardEmitted?: boolean;
 	/**
+	 * Issue #2098: the node wrote that it is asking its host about forwarding
+	 * this received HTLC over an asset channel (prepareForward), before it
+	 * asked. Persisted with the channel's row, so a node that stopped before
+	 * it kept the host's answer knows it asked: it asks again only while the
+	 * forward still passes the checks made before the ask, and otherwise tells
+	 * the host that the outgoing leg was never offered. Only on a received
+	 * HTLC, and only while the switch for asset forwards is on. A build that
+	 * does not know the field drops it.
+	 */
+	forwardAsked?: boolean;
+	/**
+	 * Issue #2098, step 5: on a received HTLC, its host took on forwarding it
+	 * (prepareForward answered with terms), or was told that the outgoing
+	 * leg was never offered, and is to be told how this leg ends
+	 * (onForwardLegResolved). Written only for a host that supplies that
+	 * hook, and taken away once the leg's end is kept in the channel's row
+	 * (IChannelState.forwardLegEnds). A build that does not know the field
+	 * drops it.
+	 */
+	forwardTaken?: boolean;
+	/**
+	 * Issue #2098, step 5: on an offered HTLC, the incoming HTLC of the
+	 * forward with an asset leg it is the outgoing leg of, for a host that is
+	 * to be told how this leg ends (onForwardLegResolved). Kept until that end
+	 * is kept in the channel's row. A build that does not know the field
+	 * drops it.
+	 */
+	forwardOf?: { channelId: Buffer; htlcId: bigint };
+	/**
+	 * Issue #2098, step 7: what the node kept of the terms of the forward
+	 * with an asset leg this HTLC is a leg of, to tell its host with the
+	 * leg's end and to write the forward into the forwarding history. On a
+	 * received HTLC, the next hop and the amount to forward are written with
+	 * the mark that the node asks (forwardAsked), and what the incoming leg
+	 * is worth with the mark that its host took the forward on
+	 * (forwardTaken). On an offered HTLC all three are written with the add,
+	 * whatever hooks the host supplies. A build that does not know the field
+	 * drops it.
+	 */
+	forwardTerms?: IHtlcForwardTerms;
+	/**
+	 * Issue #2240: on an offered HTLC, the forwarding history row of the
+	 * forward with an asset leg it is the outgoing leg of, kept when the
+	 * incoming leg settled before the peer's fulfil of this one stood here: a
+	 * restart settles from the stored preimage, and the peer sends its fulfil
+	 * again only at the reestablish. The row is written with that fulfil, in
+	 * the write that turns this into 'written', which stays until the HTLC
+	 * leaves: the incoming leg may still have to settle, and writes no second
+	 * row. A build that does not know the field drops it.
+	 */
+	forwardRowOwed?: ForwardingRow | 'written';
+	/**
 	 * FFOR Variant D (section 9.5.1 step 3): this HTLC is a voucher of the
 	 * channel's epoch, recognised from the book by (id, amount, hash, cltv).
 	 * On R it is parked: never dispatched to the node's onion path, never
@@ -407,6 +608,13 @@ export interface IHtlcEntry {
 	 */
 	funderFeeFailback?: boolean;
 	/**
+	 * Asset channels: the host's provider refused this HTLC of the peer
+	 * (validateHtlc threw). Stamped at admission and stored, like the stamps
+	 * above, so that a restart gives the same answer: the node fails the
+	 * HTLC back once it is committed and never settles it.
+	 */
+	auxiliaryRefused?: boolean;
+	/**
 	 * Admission-time provenance (issue #469): this received HTLC entered the
 	 * channel while a restriction that disarms its on-chain enforcement was
 	 * already standing: the recency hold (restoreRecencyUnproven, or the
@@ -430,6 +638,24 @@ export interface IHtlcEntry {
 	 * so the refusal survives a crash between the commit and the fail-back.
 	 */
 	addedWhileFundingUnaccounted?: boolean;
+	/**
+	 * Admission-time provenance (issue #2248): this received HTLC entered the
+	 * channel while an adopted zero-conf splice it stands on was held on a
+	 * confirmed competing spend, soft or full. The node fails it back once
+	 * committed and never forwards or settles it, even if the hold has lifted
+	 * by then: the hold is decided on the chain alone and may come back, and a
+	 * fail-back costs us nothing. Persisted for the same reason as the two
+	 * fields above.
+	 */
+	addedWhileFundingConflicted?: boolean;
+	/**
+	 * Custom records (TLV types at or above 65536) that came with the add,
+	 * kept until the HTLC resolves. Only ever present on a channel with
+	 * auxiliary state, where they carry the asset side of the HTLC.
+	 */
+	customRecords?: CustomRecords;
+	/** The asset amount of this HTLC, as the auxiliary provider read it from the records. */
+	auxiliaryAmount?: bigint;
 }
 
 /**
@@ -534,6 +760,12 @@ export interface ChannelResult {
 	ok: boolean;
 	actions: import('./channel-actions').ChannelAction[];
 	error?: string;
+	/**
+	 * Set on a refused addHtlc that admitted nothing: no HTLC id was spent
+	 * and the channel is as it was. A caller that reserved something for the
+	 * exact HTLC id it expected releases it on this.
+	 */
+	admissionRejected?: boolean;
 	/**
 	 * The batch's messages did not reach the wire. Either a failed persist
 	 * withheld them, which only a reconnect retries, or the quorum durability

@@ -32,10 +32,14 @@ export interface ChannelManagerEvents {
 	'channel:ready': (channelId: Buffer) => void;
 	/** A zero-conf channel is usable before its funding confirms. */
 	'channel:zero-conf-ready': (channelId: Buffer) => void;
-	/** A channel RESTORED FROM PERSISTENCE in this process completed reestablishment. Fires at most once per channel, never for a channel that stayed live. */
+	/** A channel RESTORED FROM PERSISTENCE in this process completed reestablishment. Fires at most once per channel, never for a channel that stayed live. With the asset splice payments switch on, it also fires once per start for an asset channel of the private splice profile, which has no Channel, at its first reestablish with its live funding verified, or once that funding is verified after it (#2187 Step 4b; Step 7, 7c). */
 	'channel:restore-ready': (channelId: Buffer) => void;
 	/** A channel completed reestablishment back to NORMAL. Fires on EVERY reconnect, so listeners must gate on durable facts. */
 	'channel:reestablished': (channelId: Buffer) => void;
+	/** A plain final channel's commitment updates are ready: after channel_ready, after each reestablish, and at a conversion's adoption to plain. Fires on every such event. */
+	'channel:final-usable': (channelId: Buffer) => void;
+	/** An asset channel of the private splice profile is ready, with the asset splice payments switch on: after channel_ready, after each reestablish once its live funding takes updates, and at a conversion's adoption to asset. Fires on every such event. */
+	'channel:asset-usable': (channelId: Buffer) => void;
 	/** The connection to a peer ended; its channels are being marked for reestablish. Emitted before any of them is. */
 	'peer:disconnected': (peerPubkey: string) => void;
 	/** A protocol violation was answered with a warning and the connection must close. Emitted only when no PeerManager holds the peer's connection. */
@@ -72,6 +76,8 @@ export interface ChannelManagerEvents {
 	'channel:aborted': (temporaryChannelId: Buffer, reason: string) => void;
 	/** An unfunded open was removed outright (a v2 open aborted, or dead on disconnect). */
 	'channel:abandoned': (channelId: Buffer, reason: string) => void;
+	/** A remembered final opening ended before this side signed its funding. */
+	'opening:abandoned': (channelId: Buffer, reason: string) => void;
 	/** The channel failed. */
 	'channel:errored': (channelId: Buffer, reason: string) => void;
 	/** A cooperative close started. */
@@ -90,6 +96,8 @@ export interface ChannelManagerEvents {
 	'channel:resolved': (channelId: Buffer) => void;
 	/** A remote revoke_and_ack completed a commitment round. */
 	'commitment:revoked': (channelId: Buffer) => void;
+	/** A round of an asset channel of the private splice profile became irrevocable on both sides: its removals are final (#2187 Step 7, 7c). */
+	'channel:asset-round-irrevocable': (channelId: Buffer) => void;
 
 	// ─── Funding and chain ───
 
@@ -111,6 +119,16 @@ export interface ChannelManagerEvents {
 		fundingOutputIndex: number,
 		minimumDepth: number
 	) => void;
+	/** Watch the authenticated funding output of a final opening. */
+	'watch:final-opening': (
+		channelId: Buffer,
+		txid: string,
+		index: number,
+		minimumDepth: number,
+		script: Buffer,
+		valueSat: number,
+		splice?: boolean
+	) => void;
 	/** Arm spend detection on the outpoints a splice superseded. */
 	'watch:presplice-spend': (channelId: Buffer) => void;
 	/** Watch this output for a spend. */
@@ -119,6 +137,12 @@ export interface ChannelManagerEvents {
 	'watch:tx': (txid: string) => void;
 	/** Transaction to broadcast on chain. */
 	'broadcast:tx': (tx: Buffer) => void;
+	/**
+	 * Transactions that can no longer confirm and are no longer offered: the
+	 * commitment of an asset channel and its children, once another
+	 * transaction spent the funding output in a block.
+	 */
+	'broadcast:void': (txids: string[]) => void;
 	/** A force close's commitment transaction. */
 	'force:close': (channelId: Buffer, commitmentTx: Buffer) => void;
 	/** A tracked output resolved irrevocably on chain. */
@@ -172,7 +196,7 @@ export interface ChannelManagerEvents {
 		reason: Buffer,
 		malformedCode: number | undefined
 	) => void;
-	/** A confirmed spend of a received HTLC output revealed its preimage; repeats when the spend is re-reported. */
+	/** Our confirmed claim of a received HTLC output revealed its preimage; repeats when the spend is re-reported. */
 	'htlc:claimed-onchain': (
 		channelId: Buffer,
 		paymentHash: Buffer,
@@ -184,6 +208,8 @@ export interface ChannelManagerEvents {
 		channelId: Buffer,
 		adds: IAbandonedLocalAdd[]
 	) => void;
+	/** One of this node's own asset HTLCs on a channel of the private splice profile ended before it was offered: its round never reached this side's commitment_signed (#2187). Delivered once, after the close is on disk. */
+	'htlc:never-offered': (channelId: Buffer, htlcId: bigint) => void;
 	/** Preimage recorded. */
 	'preimage:learned': (paymentHash: Buffer, preimage: Buffer) => void;
 
@@ -204,7 +230,7 @@ export interface ChannelManagerEvents {
 	// ─── Splices and quiescence ───
 
 	/** splice_locked exchanged both ways. */
-	'splice:complete': (channelId: Buffer) => void;
+	'splice:complete': (channelId: Buffer, finalFundingTxid?: Buffer) => void;
 	/** A splice negotiation was unwound by tx_abort. */
 	'splice:aborted': (channelId: Buffer, reason: string) => void;
 	/** The quiescence handshake behind a splice conflict revert request completed with this node as initiator. */

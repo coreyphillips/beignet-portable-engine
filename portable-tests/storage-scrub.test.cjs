@@ -11,7 +11,7 @@ const { build } = require('esbuild');
 const root = path.join(__dirname, '..');
 const aliases = {
 	crypto: 'crypto', fs: 'fs', net: 'net', tls: 'tls', dns: 'unsupported',
-	http: 'unsupported', https: 'unsupported', os: 'unsupported', zlib: 'zlib',
+	http: 'unsupported', https: 'unsupported', os: 'unsupported', util: 'unsupported', v8: 'unsupported', zlib: 'zlib',
 	'better-sqlite3': 'better-sqlite3'
 };
 for (const name in aliases) aliases[name] = path.join(root, 'portable', aliases[name] + '.ts');
