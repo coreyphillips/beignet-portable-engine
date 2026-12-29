@@ -7,7 +7,11 @@ const { directFundingConfig } = require('../portable/lfbw.cjs');
 // database constructor stays external because this test supplies a small store.
 const source = buildSync({
 	stdin: {
-		contents: `export { BeignetNode } from './src/cli/beignet-node'; export { LightningNode } from './src/lightning/node/lightning-node';`,
+		contents: `export { BeignetNode } from './src/cli/beignet-node'; export { LightningNode } from './src/lightning/node/lightning-node';
+			export { DirectFundingRequestStore } from './src/lightning/direct-funding/requests';
+			export { chainHashForNetwork, DfTransportType } from './src/lightning/direct-funding/types';
+			export { decodeAndVerifyRequestEnvelope } from './src/lightning/direct-funding/envelope';
+			export { getPublicKey } from './src/lightning/crypto/ecdh';`,
 		resolveDir: require('node:path').join(__dirname, '..'),
 		loader: 'ts'
 	},
@@ -18,8 +22,11 @@ const source = buildSync({
 	write: false
 }).outputFiles[0].text;
 const mod = { exports: {} };
-new Function('module', 'exports', 'require', source)(mod, mod.exports, (name) =>
-	name === 'better-sqlite3' ? class UnusedDatabase {} : require(name)
+new Function('module', 'exports', 'require', source)(
+	mod,
+	mod.exports,
+	(name) =>
+		name === 'better-sqlite3' ? class UnusedDatabase {} : require(name)
 );
 const { BeignetNode, LightningNode } = mod.exports;
 
@@ -64,4 +71,57 @@ test('switching to Iroh-only and clearing fallback removes the stored address ac
 	node.restoreDirectFundingPolicy();
 	assert.equal(api.getDirectFundingConfig().lspHost, null);
 	assert.equal(api.getDirectFundingConfig().lspPort, null);
+});
+
+test('a ranked Iroh primary without a fallback signs a usable, private request', () => {
+	const {
+		DirectFundingRequestStore,
+		chainHashForNetwork,
+		DfTransportType,
+		decodeAndVerifyRequestEnvelope,
+		getPublicKey
+	} = mod.exports;
+	const { entryToEngine } = require('../portable/primaries-record.cjs');
+	const { node, api } = fixture(new Map());
+	node.network = 'regtest';
+	node.nodePrivkey = Buffer.alloc(32, 1);
+	node.nodeId = getPublicKey(node.nodePrivkey).toString('hex');
+	node.directFunding.requests = new DirectFundingRequestStore({});
+	const pubkey = getPublicKey(Buffer.alloc(32, 2)).toString('hex');
+	const endpointId = 'ab'.repeat(32);
+	const relayUrl = 'https://relay.example/';
+	const uri =
+		pubkey + '@iroh:' + endpointId + '?relay=' + encodeURIComponent(relayUrl);
+	api.configureDirectFunding(
+		directFundingConfig(
+			{ mode: 'external', trusted: true },
+			{ pubkey, relayPort: 0 }
+		)
+	);
+	api.primariesStore = () => ({
+		get: () => ({ primaries: [entryToEngine({ uri })], fillThresholdSat: null })
+	});
+	api.primaryBalances = () => new Map();
+	api.log = () => {};
+	for (const publicIrohUri of [undefined, uri + 'x', uri]) {
+		const { request } = api.createDirectFundingRequest({
+			amountSats: 60000,
+			publicIrohUri
+		});
+		const env = decodeAndVerifyRequestEnvelope(request, {
+			expectedChainHash: chainHashForNetwork('regtest')
+		});
+		assert.equal(env.amountSat, 60000n);
+		assert.deepEqual(
+			env.transports.map((t) => t.type),
+			[DfTransportType.IROH_ONION]
+		);
+		for (const t of env.transports) {
+			assert.equal((t.introNodeId ?? t.relayNodeId).toString('hex'), pubkey);
+			assert.deepEqual(
+				t.iroh,
+				publicIrohUri === uri ? { endpointId, relayUrl } : null
+			);
+		}
+	}
 });

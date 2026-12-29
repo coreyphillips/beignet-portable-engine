@@ -165,3 +165,7 @@ The endpoint identity is derived by Beignet from the wallet seed. BOLT 8 still a
 The engine dials the link with its own WebSocket client over the host's sockets, so the connection reaches `socketFactory` as `{ host, port, tls }` for the relay and takes whatever route the host gives that name. A socket factory with one fixed upstream (`createRelaySocketFactory`) cannot reach a second relay: a Porch primary is refused there with `PORCH_UNSUPPORTED`, and `GET /api/config` reports `porchPrimaryAvailable`. A Porch primary takes no onion fallback.
 
 BOLT 8 still authenticates the Lightning key, and the relay carries only ciphertext. The relay sees the address the device dials from and when it connects; the node sees the relay. The relay's host is never supplied as the node's TCP address in direct-funding descriptors. `npm run test:regtest:porch` runs a link end to end on regtest.
+
+## Iroh direct funding on regtest
+
+Set `BEIGNET_SOURCE_DIR` to a built Beignet checkout containing [#2436](https://github.com/coreyphillips/beignet/pull/2436) with the native Iroh module installed and `BEIGNET_WALLET_CORE_DIR` to the wallet core checkout. With the usual regtest Bitcoin and Electrum fixtures running, run `npm run test:regtest:iroh-funding`. It mines local test blocks, creates disposable wallets and checks that a primary can pay the signed request and the phone can use the resulting channel. The test supplies local addresses directly to Iroh and uses no public relay or Tor.
